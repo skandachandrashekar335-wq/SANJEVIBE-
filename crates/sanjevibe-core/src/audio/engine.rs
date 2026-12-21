@@ -616,7 +616,11 @@ impl AudioEngine {
                     sched.plan.mix_start_a
                 };
 
-                if pos_a >= target - 0.015 || (dur_a > 0.0 && pos_a >= dur_a - 0.05) {
+                // Never arm or swap on unknown/zero-duration tracks (prevents instant song skipping)
+                if dur_a > 1.0
+                    && sched.plan.mix_start_a.is_finite()
+                    && (pos_a >= target - 0.015 || pos_a >= dur_a - 0.05)
+                {
                     let sched = inner.scheduled.take().unwrap();
                     self.load_and_play_locked(
                         &mut inner,
@@ -773,6 +777,12 @@ impl AudioEngine {
             duration_sec: prepared.analysis.duration,
         };
 
+        tracing::info!(
+            "Deck {idx} loading song={} start_sec={start_sec:.2} dur={:.2} path={}",
+            prepared.song_id,
+            prepared.analysis.duration,
+            prepared.audio_path.display()
+        );
         let _ = self.decoder_txs[idx].send(DecoderCmd::Load {
             path: prepared.audio_path.clone(),
             start_sec,

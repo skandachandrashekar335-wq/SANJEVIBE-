@@ -260,9 +260,18 @@ fn decoder_loop(
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
-                    active = open_stream(&path, start_sec).ok();
-                    if active.is_none() {
-                        atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                    match open_stream(&path, start_sec) {
+                        Ok(stream) => {
+                            active = Some(stream);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                "Deck {deck_idx} failed to open audio {}: {err}",
+                                path.display()
+                            );
+                            active = None;
+                            atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                        }
                     }
                     continue;
                 }

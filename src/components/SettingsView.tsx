@@ -30,10 +30,20 @@ export function SettingsView({
 }: SettingsViewProps) {
   return (
     <div className="mx-auto max-w-[960px] space-y-6">
-      <div className="border-b border-[#272D38] pb-4">
-        <p className="text-sm text-[#9299A6]">
-          Local-first audio engine, privacy controls, and backup archives.
-        </p>
+      <div className="flex items-center gap-4 border-b border-[#272D38] pb-5">
+        <img
+          src="/logo.png"
+          alt="SanjeVibe logo"
+          className="h-12 w-12 rounded-full object-cover ring-1 ring-[#272D38]"
+        />
+        <div>
+          <h2 className="font-display text-base font-semibold text-[#F1F2F5]">
+            SanjeVibe v0.1.0
+          </h2>
+          <p className="mt-0.5 text-sm text-[#9299A6]">
+            Local-first Rust audio engine, privacy controls, and backup archives.
+          </p>
+        </div>
       </div>
 
       <section className="space-y-3">

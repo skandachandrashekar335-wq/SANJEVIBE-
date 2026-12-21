@@ -62,14 +62,29 @@ impl CacheLru {
         self.dir.join(format!("{song_id}.m4a"))
     }
 
+    pub fn aac_audio_path(&self, song_id: &str) -> PathBuf {
+        self.dir.join(format!("{song_id}.aac"))
+    }
+
+    pub fn existing_audio_path(&self, song_id: &str) -> Option<PathBuf> {
+        let m4a = self.audio_path(song_id);
+        if m4a.exists() {
+            return Some(m4a);
+        }
+        let aac = self.aac_audio_path(song_id);
+        if aac.exists() {
+            return Some(aac);
+        }
+        None
+    }
+
     pub fn analysis_path(&self, song_id: &str) -> PathBuf {
         self.dir.join(format!("{song_id}.analysis.json"))
     }
 
     /// Touches an existing cached audio file's mtime so LRU recognizes it as recently accessed.
     pub fn touch(&self, song_id: &str) {
-        let p = self.audio_path(song_id);
-        if p.exists() {
+        if let Some(p) = self.existing_audio_path(song_id) {
             if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&p) {
                 let _ = file.set_modified(SystemTime::now());
             }
@@ -82,7 +97,7 @@ impl CacheLru {
         for dir_entry in std::fs::read_dir(&self.dir)? {
             let Ok(dir_entry) = dir_entry else { continue };
             let path = dir_entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("m4a" | "aac")) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

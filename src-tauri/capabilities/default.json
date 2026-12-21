@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for SanjeVibe main and external vinyl display windows",
-  "windows": ["main", "external-display"],
+  "windows": ["main", "external-display", "google-signin"],
   "permissions": [
     "core:default",
     "core:window:allow-create",

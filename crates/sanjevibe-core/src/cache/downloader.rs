@@ -337,6 +337,182 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
+/// Strips one or more leading ID3v2 tags from an HLS ADTS AAC segment so concatenated
+/// segments form a clean raw `.aac` stream for Symphonia's `AdtsReader`.
+pub fn strip_leading_id3v2(mut data: &[u8]) -> &[u8] {
+    while data.len() >= 10 && &data[0..3] == b"ID3" {
+        let size = (((data[6] & 0x7f) as usize) << 21)
+            | (((data[7] & 0x7f) as usize) << 14)
+            | (((data[8] & 0x7f) as usize) << 7)
+            | ((data[9] & 0x7f) as usize);
+        let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
+        let total = 10 + size + footer;
+        if total >= data.len() {
+            return &[];
+        }
+        data = &data[total..];
+    }
+    data
+}
+
+/// Selects the best audio-only media playlist URI from a YouTube HLS master manifest.
+/// Prefers `GROUP-ID="234"` (128 kbps AAC-LC), then `"233"`, then first `TYPE=AUDIO` entry.
+pub fn parse_hls_audio_playlist_url(master_m3u8: &str) -> Option<String> {
+    let mut best_233: Option<String> = None;
+    let mut first_audio: Option<String> = None;
+
+    for line in master_m3u8.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#EXT-X-MEDIA:") || !trimmed.contains("TYPE=AUDIO") {
+            continue;
+        }
+        let Some(after_uri) = trimmed.split("URI=\"").nth(1) else {
+            continue;
+        };
+        let Some((uri, _)) = after_uri.split_once('"') else {
+            continue;
+        };
+        if uri.is_empty() || uri.contains("hls_timedtext") {
+            continue;
+        }
+        if trimmed.contains("GROUP-ID=\"234\"") || uri.contains("/itag/234/") {
+            return Some(uri.to_string());
+        }
+        if (trimmed.contains("GROUP-ID=\"233\"") || uri.contains("/itag/233/"))
+            && best_233.is_none()
+        {
+            best_233 = Some(uri.to_string());
+        }
+        if first_audio.is_none() {
+            first_audio = Some(uri.to_string());
+        }
+    }
+    best_233.or(first_audio)
+}
+
+/// Extracts ordered HTTP segment URLs from an HLS audio media playlist.
+pub fn parse_hls_segment_urls(media_m3u8: &str) -> Vec<String> {
+    media_m3u8
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Downloads a YouTube HLS audio stream (`itag 234`/`233` ADTS AAC segments), strips each
+/// segment's leading ID3v2 timestamp header, and streams raw ADTS AAC frames directly to disk.
+pub async fn download_hls_audio(
+    http: &reqwest::Client,
+    master_url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    dest: &Path,
+    on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
+) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part_path = dest.with_extension("part");
+    let _ = tokio::fs::remove_file(&part_path).await;
+
+    let master_resp = http
+        .get(master_url)
+        .headers(build_media_headers(user_agent, origin))
+        .send()
+        .await?;
+    let m_status = master_resp.status().as_u16();
+    if m_status != 200 {
+        let diag = format_response_diag(master_resp.headers());
+        return Err(CoreError::Http {
+            status: m_status,
+            message: format!("HLS master manifest failed ({diag})"),
+        });
+    }
+    let master_text = master_resp.text().await?;
+    let audio_pl_url = parse_hls_audio_playlist_url(&master_text).ok_or_else(|| {
+        CoreError::NotFound("No audio-only playlist found in HLS master manifest".into())
+    })?;
+
+    let pl_resp = http
+        .get(&audio_pl_url)
+        .headers(build_media_headers(user_agent, origin))
+        .send()
+        .await?;
+    let p_status = pl_resp.status().as_u16();
+    if p_status != 200 {
+        let diag = format_response_diag(pl_resp.headers());
+        return Err(CoreError::Http {
+            status: p_status,
+            message: format!("HLS audio playlist failed ({diag})"),
+        });
+    }
+    let pl_text = pl_resp.text().await?;
+    let segments = parse_hls_segment_urls(&pl_text);
+    if segments.is_empty() {
+        return Err(CoreError::NotFound("HLS audio playlist contained 0 segments".into()));
+    }
+
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let total = segments.len() as f64;
+    let mut written: u64 = 0;
+
+    for (idx, seg_url) in segments.iter().enumerate() {
+        let mut last_err: Option<CoreError> = None;
+        let mut seg_bytes: Option<Vec<u8>> = None;
+        for attempt in 0..2 {
+            match http
+                .get(seg_url)
+                .headers(build_media_headers(user_agent, origin))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let s = resp.status().as_u16();
+                    if s == 200 || s == 206 {
+                        seg_bytes = Some(resp.bytes().await?.to_vec());
+                        break;
+                    }
+                    let diag = format_response_diag(resp.headers());
+                    last_err = Some(CoreError::Http {
+                        status: s,
+                        message: format!("HLS segment {idx} failed ({diag})"),
+                    });
+                }
+                Err(e) => {
+                    last_err = Some(CoreError::Network(e));
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        let Some(raw) = seg_bytes else {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into())));
+        };
+        let stripped = strip_leading_id3v2(&raw);
+        file.write_all(stripped).await?;
+        written += stripped.len() as u64;
+        if let Some(ref cb) = on_progress {
+            cb(((idx + 1) as f64 / total).min(1.0));
+        }
+    }
+
+    if written == 0 {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(CoreError::InvalidState("HLS audio stream produced 0 bytes".into()));
+    }
+
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(&part_path, dest).await?;
+    tracing::info!("Downloaded HLS ADTS AAC ({} segments, {written} bytes)", segments.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +662,25 @@ mod tests {
 
         srv.await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[test]
+    fn parses_hls_audio_playlist_and_strips_id3v2() {
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233",TYPE=AUDIO,GROUP-ID="233"
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234",TYPE=AUDIO,GROUP-ID="234"
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_timedtext_playlist/foo",TYPE=SUBTITLES
+"#;
+        assert_eq!(
+            parse_hls_audio_playlist_url(master).as_deref(),
+            Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234")
+        );
+
+        let pl = "#EXTM3U\n#EXTINF:3.0,\nhttps://rr1.googlevideo.com/seg0\n#EXTINF:4.0,\nhttps://rr1.googlevideo.com/seg1\n";
+        assert_eq!(parse_hls_segment_urls(pl).len(), 2);
+
+        // Synthetic ID3v2 header of 4 bytes payload (size=4) followed by ADTS syncword 0xFF 0xF1
+        let seg = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1, 0x50];
+        assert_eq!(strip_leading_id3v2(&seg), &[0xff, 0xf1, 0x50]);
     }
 }

@@ -221,6 +221,7 @@ export interface PlaybackStateEvent {
 }
 
 export const PLAYBACK_EVENT_NAME = "sanjevibe://playback-state";
+export const AUTH_EVENT_NAME = "sanjevibe://auth-updated";
 
 export const ISO_EQ_FREQUENCIES = [
   31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
@@ -265,6 +266,8 @@ export const sanjeVibeApi = {
   getAuthState: () => call<LocalAuthState>("get_auth_state"),
   setAuthState: (auth: LocalAuthState) => call<void>("set_auth_state", { auth }),
   clearAuthState: () => call<void>("clear_auth_state"),
+  openGoogleSignIn: () => call<void>("open_google_signin"),
+  completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
 
   // Lyrics
   fetchLyrics: (song: Song) => call<LyricLine[]>("fetch_lyrics", { song }),
@@ -358,6 +361,17 @@ export const sanjeVibeApi = {
       return () => {};
     }
     return listen<PlaybackStateEvent>(PLAYBACK_EVENT_NAME, (event) => {
+      handler(event.payload);
+    });
+  },
+
+  onAuthUpdated: async (
+    handler: (auth: LocalAuthState) => void
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<LocalAuthState>(AUTH_EVENT_NAME, (event) => {
       handler(event.payload);
     });
   },

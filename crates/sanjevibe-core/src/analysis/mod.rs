@@ -369,6 +369,9 @@ pub fn plan_transition(a: &TrackAnalysis, b: &TrackAnalysis, position: f64) -> T
     overlap = overlap.min((b.duration - start_b).max(0.0) / 3.0);
 
     let mut start = (a.audio_end - overlap).max(0.0);
+    if a.duration <= 1.0 || a.audio_end <= 1.0 {
+        return gapless_plan(a);
+    }
     if a_beats {
         start = beat_at_or_before(start, a);
     }
@@ -422,8 +425,13 @@ pub fn plan_transition_with_crossfade(
 }
 
 pub fn gapless_plan(a: &TrackAnalysis) -> TransitionPlan {
+    let mix_start_a = if a.duration > 1.0 {
+        a.duration
+    } else {
+        f64::INFINITY
+    };
     TransitionPlan {
-        mix_start_a: a.duration,
+        mix_start_a,
         overlap: 0.0,
         start_b: 0.0,
         rate_b: 1.0,
@@ -557,5 +565,16 @@ mod tests {
         assert!((custom.overlap - 8.0).abs() < 1e-4);
         fallback.overlap = 8.0;
         assert!((fallback.overlap - custom.overlap).abs() < 1e-6);
+
+        // Zero/unknown duration tracks must NEVER trigger an immediate swap at position 0.0
+        let unknown = TrackAnalysis {
+            duration: 0.0,
+            audio_end: 0.0,
+            confidence: 0.0,
+            ..a
+        };
+        let safe_plan = plan_transition_with_crossfade(&unknown, &b, 0.0, 8.0);
+        assert!(!safe_plan.mix_start_a.is_finite());
+        assert_eq!(safe_plan.overlap, 0.0);
     }
 }

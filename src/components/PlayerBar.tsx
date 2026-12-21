@@ -72,9 +72,11 @@ export function PlayerBar({
               className="h-full w-full object-cover"
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center text-[#626B79]">
-              <Disc3 className="h-5 w-5" />
-            </div>
+            <img
+              src="/logo.png"
+              alt="SanjeVibe"
+              className="h-full w-full object-cover opacity-85"
+            />
           )}
         </div>
 

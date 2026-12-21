@@ -128,9 +128,11 @@ export function VinylDisplay({ playback }: VinylDisplayProps) {
                 className="h-full w-full object-cover"
               />
             ) : (
-              <div className="flex h-full w-full items-center justify-center text-xs font-medium text-[#626B79]">
-                SANJEVIBE
-              </div>
+              <img
+                src="/logo.png"
+                alt="SanjeVibe"
+                className="h-full w-full object-cover"
+              />
             )}
             {/* Spindle hole */}
             <div className="absolute top-1/2 left-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#272D38] bg-[#07080B]" />

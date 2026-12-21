@@ -9,8 +9,9 @@ use crate::innertube::client::{
     TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
 };
 use crate::innertube::parser::{
-    parse_browse_page, parse_google_suggestions, parse_innertube_suggestions, parse_search_page,
-    parse_songs, parse_stream_candidates, rank_items_for_short_query,
+    parse_browse_page, parse_google_suggestions, parse_hls_manifest_url,
+    parse_innertube_suggestions, parse_search_page, parse_songs, parse_stream_candidates,
+    rank_items_for_short_query,
 };
 use crate::lyrics::clean_title;
 use crate::models::{
@@ -26,6 +27,7 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
     pub url: String,
+    pub hls_manifest_url: Option<String>,
     pub duration_secs: Option<u32>,
     pub mime_type: String,
     pub client_name: &'static str,
@@ -340,11 +342,13 @@ impl InnerTubeClient {
                 Some(profile.api_origin)
             };
 
+            let hls_manifest_url = parse_hls_manifest_url(&json);
             let candidates = parse_stream_candidates(&json);
             if candidates.is_empty() {
                 tracing::info!(
-                    "No direct audio candidates from client={} for video={video_id}",
-                    profile.client_name
+                    "No direct audio candidates from client={} for video={video_id} (hls={})",
+                    profile.client_name,
+                    hls_manifest_url.is_some()
                 );
             }
             for cand in candidates {
@@ -354,6 +358,7 @@ impl InnerTubeClient {
                 {
                     let resolved = ResolvedStream {
                         url: cand.url.clone(),
+                        hls_manifest_url: hls_manifest_url.clone(),
                         duration_secs: cand.duration_secs,
                         mime_type: cand.mime_type,
                         client_name: profile.client_name,
@@ -385,6 +390,41 @@ impl InnerTubeClient {
         Err(CoreError::NotFound(format!(
             "No playable audio stream resolved for videoId '{video_id}' (excluded={excluded_clients:?})"
         )))
+    }
+
+    /// Resolves a VISIONOS HLS audio manifest (`hlsManifestUrl`) carrying raw ADTS AAC segments
+    /// (`itag 234` 128 kbps / `itag 233`), which do not suffer from direct `googlevideo.com` range 403s.
+    pub async fn resolve_hls_stream(&self, video_id: &str) -> Result<ResolvedStream> {
+        let profile = &VISIONOS;
+        let visitor = self.mint_visitor_id(profile).await.ok();
+        let body = serde_json::json!({
+            "context": self.build_context(profile, false, visitor.as_deref(), None).await,
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let url = format!("{}/youtubei/v1/player", profile.api_origin);
+        let json = self
+            .post_innertube_with_visitor(profile, &url, body, false, visitor.as_deref())
+            .await?;
+        let hls_url = parse_hls_manifest_url(&json).ok_or_else(|| {
+            CoreError::NotFound(format!("No HLS manifest returned for videoId '{video_id}'"))
+        })?;
+        let duration_secs = json
+            .get("videoDetails")
+            .and_then(|v| v.get("lengthSeconds"))
+            .and_then(|l| l.as_str())
+            .and_then(|s| s.parse::<u32>().ok());
+        tracing::info!("Resolved HLS manifest for video={video_id} via client={}", profile.client_name);
+        Ok(ResolvedStream {
+            url: String::new(),
+            hls_manifest_url: Some(hls_url),
+            duration_secs,
+            mime_type: "audio/aac".to_string(),
+            client_name: profile.client_name,
+            user_agent: profile.user_agent,
+            origin: None,
+        })
     }
 
     pub async fn invalidate_stream(&self, video_id: &str) {

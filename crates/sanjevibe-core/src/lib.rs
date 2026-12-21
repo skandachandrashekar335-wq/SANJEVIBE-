@@ -20,6 +20,7 @@ use crate::models::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -51,6 +52,8 @@ pub struct SanjeVibeCore {
     pub lyrics: Arc<LyricsClient>,
     pub audio: Arc<AudioEngine>,
     queue: Arc<Mutex<QueueState>>,
+    /// Monotonic generation token cancelling stale async downloads when users switch tracks rapidly.
+    playback_gen: Arc<AtomicU64>,
 }
 
 impl SanjeVibeCore {
@@ -100,6 +103,7 @@ impl SanjeVibeCore {
                 listened_accum_sec: 0.0,
                 play_recorded_for_current: false,
             })),
+            playback_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -175,6 +179,7 @@ impl SanjeVibeCore {
             return Ok(self.snapshot().await);
         }
         let idx = start_index.min(songs.len() - 1);
+        let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut q = self.queue.lock().await;
             q.items = songs.clone();
@@ -186,7 +191,7 @@ impl SanjeVibeCore {
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
         }
-        self.load_current_and_prefetch().await;
+        self.load_current_and_prefetch(gen).await;
         Ok(self.snapshot().await)
     }
 
@@ -228,6 +233,7 @@ impl SanjeVibeCore {
 
     pub async fn next_track(&self) -> Result<PlaybackStateEvent> {
         if let Some(swapped_id) = self.audio.cut_to_scheduled() {
+            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let mut q = self.queue.lock().await;
             if let Some(pos) = q.items.iter().position(|s| s.id == swapped_id) {
                 q.index = pos;
@@ -236,7 +242,7 @@ impl SanjeVibeCore {
                 q.play_recorded_for_current = false;
             }
             drop(q);
-            self.prefetch_next().await;
+            self.prefetch_next(gen).await;
             return Ok(self.snapshot().await);
         }
 
@@ -259,6 +265,7 @@ impl SanjeVibeCore {
         };
 
         if next_idx_opt.is_some() {
+            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
             {
                 let mut q = self.queue.lock().await;
                 q.is_loading = true;
@@ -266,7 +273,7 @@ impl SanjeVibeCore {
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
             }
-            self.load_current_and_prefetch().await;
+            self.load_current_and_prefetch(gen).await;
         }
         Ok(self.snapshot().await)
     }
@@ -285,6 +292,7 @@ impl SanjeVibeCore {
             }
         };
         if prev_idx_opt.is_some() {
+            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
             {
                 let mut q = self.queue.lock().await;
                 q.is_loading = true;
@@ -292,7 +300,7 @@ impl SanjeVibeCore {
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
             }
-            self.load_current_and_prefetch().await;
+            self.load_current_and_prefetch(gen).await;
         }
         Ok(self.snapshot().await)
     }
@@ -341,6 +349,7 @@ impl SanjeVibeCore {
         for ev in events {
             match ev {
                 EngineTickEvent::Swapped { new_song_id } => {
+                    let gen = self.playback_gen.load(Ordering::SeqCst);
                     {
                         let mut q = self.queue.lock().await;
                         if let Some(pos) = q.items.iter().position(|s| s.id == new_song_id) {
@@ -350,7 +359,7 @@ impl SanjeVibeCore {
                             q.play_recorded_for_current = false;
                         }
                     }
-                    self.prefetch_next().await;
+                    self.prefetch_next(gen).await;
                 }
                 EngineTickEvent::Finished => {
                     let _ = self.next_track().await;
@@ -560,7 +569,7 @@ impl SanjeVibeCore {
         self.cache.db.import_backup_json(json)
     }
 
-    async fn load_current_and_prefetch(&self) {
+    async fn load_current_and_prefetch(&self, gen: u64) {
         let (song_opt, pinned) = {
             let q = self.queue.lock().await;
             let song = q.items.get(q.index).cloned();
@@ -575,30 +584,46 @@ impl SanjeVibeCore {
         };
 
         let Some(song) = song_opt else {
-            let mut q = self.queue.lock().await;
-            q.is_loading = false;
+            if self.playback_gen.load(Ordering::SeqCst) == gen {
+                self.queue.lock().await.is_loading = false;
+            }
             return;
         };
 
         match self.cache.prepare_track(&song, &self.innertube, &pinned).await {
             Ok(prepared) => {
-                self.audio.start_track(&prepared, prepared.analysis.leading_silence);
+                // Drop stale download result if user already clicked a newer song
+                if self.playback_gen.load(Ordering::SeqCst) != gen {
+                    tracing::info!(
+                        "Discarding stale load for song={} (gen={gen} != current)",
+                        song.id
+                    );
+                    return;
+                }
+                self.audio
+                    .start_track(&prepared, prepared.analysis.leading_silence);
                 let mut q = self.queue.lock().await;
                 q.current_prepared = Some(prepared);
                 q.is_loading = false;
                 q.last_error = None;
             }
             Err(err) => {
+                if self.playback_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 let mut q = self.queue.lock().await;
                 q.is_loading = false;
                 q.last_error = Some(err.to_string());
             }
         }
         drop(pinned);
-        self.prefetch_next().await;
+        self.prefetch_next(gen).await;
     }
 
-    async fn prefetch_next(&self) {
+    async fn prefetch_next(&self, gen: u64) {
+        if self.playback_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
         let (cur_opt, next_song_opt, pinned) = {
             let q = self.queue.lock().await;
             let cur = q.current_prepared.clone();
@@ -622,6 +647,13 @@ impl SanjeVibeCore {
             .prepare_track(&next_song, &self.innertube, &pinned)
             .await
         {
+            if self.playback_gen.load(Ordering::SeqCst) != gen {
+                tracing::info!(
+                    "Discarding stale prefetch for song={} (gen={gen})",
+                    next_song.id
+                );
+                return;
+            }
             if let Some(cur_prep) = cur_opt {
                 if self.audio.mixer_config().automix_enabled {
                     let pos = self.audio.current_position_sec();
@@ -632,7 +664,9 @@ impl SanjeVibeCore {
                         pos,
                         xfade,
                     );
-                    self.audio.schedule_next(&next_prep, plan);
+                    if plan.mix_start_a.is_finite() {
+                        self.audio.schedule_next(&next_prep, plan);
+                    }
                 }
             }
             self.queue.lock().await.next_prepared = Some(next_prep);

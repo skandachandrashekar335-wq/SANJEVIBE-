@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub const PLAYBACK_EVENT_NAME: &str = "sanjevibe://playback-state";
+pub const AUTH_EVENT_NAME: &str = "sanjevibe://auth-updated";
 
 struct AppState {
     core: Arc<SanjeVibeCore>,
@@ -83,6 +84,122 @@ async fn set_auth_state(
 #[tauri::command]
 async fn clear_auth_state(state: State<'_, AppState>) -> Result<(), String> {
     state.core.clear_auth().await.map_err(map_err)
+}
+
+#[cfg(desktop)]
+fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
+    let win = app.get_webview_window("google-signin")?;
+    let url = "https://music.youtube.com".parse().ok()?;
+    let cookies = win.cookies_for_url(url).ok()?;
+    let has_sapisid = cookies.iter().any(|c| {
+        let name = c.name();
+        name == "SAPISID" || name == "__Secure-3PAPISID" || name == "__Secure-1PAPISID"
+    });
+    if !has_sapisid {
+        return None;
+    }
+    let header = cookies
+        .iter()
+        .map(|c| format!("{}={}", c.name(), c.value()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if header.is_empty() { None } else { Some(header) }
+}
+
+/// Opens a native Google / YouTube Music sign-in window so users never have to paste raw cookies.
+/// Automatically captures session cookies once Google completes login, saves them only inside
+/// local SQLite, emits `sanjevibe://auth-updated`, and closes the window.
+#[tauri::command]
+async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(existing) = app.get_webview_window("google-signin") {
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        let login_url: tauri::Url =
+            "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+                .parse()
+                .map_err(map_err)?;
+
+        let win = WebviewWindowBuilder::new(
+            &app,
+            "google-signin",
+            WebviewUrl::External(login_url),
+        )
+        .title("Sign in with Google — SanjeVibe")
+        .inner_size(960.0, 720.0)
+        .resizable(true)
+        .center()
+        .visible(true)
+        .build()
+        .map_err(map_err)?;
+        let _ = win.set_focus();
+
+        let app_poll = app.clone();
+        let core_poll = state.core.clone();
+        tauri::async_runtime::spawn(async move {
+            // Poll up to 5 minutes (250 * 1.2s) for YouTube Music SAPISID session cookie
+            for _ in 0..250 {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if app_poll.get_webview_window("google-signin").is_none() {
+                    break;
+                }
+                if let Some(cookie) = extract_ytmusic_cookie_header(&app_poll) {
+                    let auth = LocalAuthState {
+                        cookie: Some(cookie),
+                        visitor_data: None,
+                        data_sync_id: None,
+                        account_name: Some("Google Account".to_string()),
+                    };
+                    if core_poll.set_auth(auth.clone()).await.is_ok() {
+                        let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
+                    }
+                    if let Some(w) = app_poll.get_webview_window("google-signin") {
+                        let _ = w.close();
+                    }
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Err("Google sign-in window is currently supported on desktop targets only.".into())
+    }
+}
+
+/// Immediately reads cookies from an open `google-signin` window and persists the local session.
+#[tauri::command]
+async fn complete_google_signin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LocalAuthState, String> {
+    #[cfg(desktop)]
+    {
+        let cookie = extract_ytmusic_cookie_header(&app).ok_or_else(|| {
+            "No YouTube Music session detected yet. Please complete Google sign-in in the open window first.".to_string()
+        })?;
+        let auth = LocalAuthState {
+            cookie: Some(cookie),
+            visitor_data: None,
+            data_sync_id: None,
+            account_name: Some("Google Account".to_string()),
+        };
+        state.core.set_auth(auth.clone()).await.map_err(map_err)?;
+        let _ = app.emit(AUTH_EVENT_NAME, &auth);
+        if let Some(w) = app.get_webview_window("google-signin") {
+            let _ = w.close();
+        }
+        Ok(auth)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Err("Google sign-in window is currently supported on desktop targets only.".into())
+    }
 }
 
 #[tauri::command]
@@ -535,6 +652,8 @@ pub fn run() {
             get_auth_state,
             set_auth_state,
             clear_auth_state,
+            open_google_signin,
+            complete_google_signin,
             fetch_lyrics,
             search_lyrics_manual,
             play_song,

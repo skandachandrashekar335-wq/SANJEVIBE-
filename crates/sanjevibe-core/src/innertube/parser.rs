@@ -348,6 +348,24 @@ pub fn parse_innertube_suggestions(json: &Value) -> Vec<String> {
     out
 }
 
+/// Extracts the HLS master manifest URL (`streamingData.hlsManifestUrl`) when present.
+/// Used as a reliable ADTS AAC fallback whenever `googlevideo.com` direct adaptive URLs return 403.
+pub fn parse_hls_manifest_url(json: &Value) -> Option<String> {
+    let status = json
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if status != "OK" {
+        return None;
+    }
+    json.get("streamingData")
+        .and_then(|s| s.get("hlsManifestUrl"))
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.is_empty())
+        .map(|s| s.to_string())
+}
+
 /// Parses playable adaptive audio formats from a `/youtubei/v1/player` JSON response.
 /// Ranks Symphonia-friendly AAC/MP4 formats (`itag` 140/141/139) ahead of Opus/WebM formats.
 pub fn parse_stream_candidates(json: &Value) -> Vec<StreamCandidate> {

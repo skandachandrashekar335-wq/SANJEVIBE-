@@ -218,15 +218,10 @@ export function SearchBrowseView({
     const likedSongs = libraryTracks.filter((t) => t.liked).map((t) => t.song);
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="flex items-end justify-between border-b border-[#272D38] pb-5">
-          <div>
-            <h1 className="font-display text-3xl font-semibold tracking-tight text-[#F1F2F5]">
-              Liked Songs
-            </h1>
-            <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
-              {likedSongs.length} saved locally in SQLite
-            </p>
-          </div>
+        <div className="flex items-center justify-between border-b border-[#272D38] pb-4">
+          <p className="text-sm tabular-nums text-[#9299A6]">
+            {likedSongs.length} saved locally in SQLite
+          </p>
           {likedSongs.length > 0 && (
             <button
               type="button"
@@ -255,11 +250,8 @@ export function SearchBrowseView({
     const offlineSongs = downloads.map((d) => d.song);
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="border-b border-[#272D38] pb-5">
-          <h1 className="font-display text-3xl font-semibold tracking-tight text-[#F1F2F5]">
-            Downloads &amp; Storage
-          </h1>
-          <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
+        <div className="border-b border-[#272D38] pb-4">
+          <p className="text-sm tabular-nums text-[#9299A6]">
             {offlineSongs.length} tracks cached locally for offline playback
           </p>
         </div>
@@ -279,15 +271,10 @@ export function SearchBrowseView({
   if (mode === "playlists") {
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#272D38] pb-5">
-          <div>
-            <h1 className="font-display text-3xl font-semibold tracking-tight text-[#F1F2F5]">
-              Playlists
-            </h1>
-            <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
-              {playlists.length} local playlists
-            </p>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272D38] pb-4">
+          <p className="text-sm tabular-nums text-[#9299A6]">
+            {playlists.length} local playlists
+          </p>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -372,11 +359,8 @@ export function SearchBrowseView({
     const upNext = queueSongs.slice(queueIndex + 1);
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="border-b border-[#272D38] pb-5">
-          <h1 className="font-display text-3xl font-semibold tracking-tight text-[#F1F2F5]">
-            Queue
-          </h1>
-          <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
+        <div className="border-b border-[#272D38] pb-4">
+          <p className="text-sm tabular-nums text-[#9299A6]">
             {upNext.length} tracks up next
           </p>
         </div>
@@ -428,11 +412,8 @@ export function SearchBrowseView({
     const likedSongs = libraryTracks.filter((t) => t.liked).map((t) => t.song);
     return (
       <div className="mx-auto max-w-[1200px] space-y-8">
-        <div className="border-b border-[#272D38] pb-5">
-          <h1 className="font-display text-3xl font-semibold tracking-tight text-[#F1F2F5]">
-            Your Library
-          </h1>
-          <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
+        <div className="border-b border-[#272D38] pb-4">
+          <p className="text-sm tabular-nums text-[#9299A6]">
             {likedSongs.length} liked · {downloads.length} offline ·{" "}
             {playlists.length} playlists
           </p>

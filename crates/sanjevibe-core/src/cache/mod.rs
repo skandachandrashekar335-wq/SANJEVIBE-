@@ -3,7 +3,7 @@ pub mod downloader;
 pub mod lru;
 
 pub use db::LibraryDb;
-pub use downloader::{download_range_parallel, download_with_headers};
+pub use downloader::{download_hls_audio, download_range_parallel, download_with_headers};
 pub use lru::{CacheLru, DEFAULT_CACHE_LIMIT_BYTES};
 
 use crate::error::{CoreError, Result};
@@ -67,8 +67,10 @@ impl CacheManager {
         let audio_path = if let Some(offline_path) = local_existing {
             offline_path
         } else {
-            let cached = self.lru.audio_path(&song.id);
-            if !cached.exists() {
+            let existing = self.lru.existing_audio_path(&song.id);
+            let resolved_path = if let Some(p) = existing {
+                p
+            } else {
                 // Coalesce concurrent downloads for the same song
                 let notify = {
                     let mut map = self.inflight.lock().await;
@@ -81,24 +83,39 @@ impl CacheManager {
                 };
                 if let Some(waiter) = notify {
                     waiter.notified().await;
+                    self.lru
+                        .existing_audio_path(&song.id)
+                        .unwrap_or_else(|| self.lru.audio_path(&song.id))
                 } else {
-                    let res = self.download_with_client_fallback(&song.id, innertube, &cached).await;
+                    let m4a_dest = self.lru.audio_path(&song.id);
+                    let aac_dest = self.lru.aac_audio_path(&song.id);
+                    let res = self
+                        .download_with_client_fallback(&song.id, innertube, &m4a_dest, &aac_dest)
+                        .await;
 
                     if let Some(n) = self.inflight.lock().await.remove(&song.id) {
                         n.notify_waiters();
                     }
-                    res?;
+                    res?
                 }
-            }
+            };
             self.lru.touch(&song.id);
             let _ = self.lru.enforce_limit(pinned_ids);
-            cached
+            resolved_path
         };
 
         let analysis_path = self.lru.analysis_path(&song.id);
         let analysis = if let Ok(bytes) = std::fs::read(&analysis_path) {
             if let Ok(parsed) = serde_json::from_slice::<TrackAnalysis>(&bytes) {
-                parsed
+                if parsed.duration > 0.5 && parsed.audio_end > 0.5 {
+                    parsed
+                } else {
+                    tracing::info!(
+                        "Recomputing stale zero-duration analysis for song={}",
+                        song.id
+                    );
+                    self.compute_and_save_analysis(&audio_path, &analysis_path, song.duration)?
+                }
             } else {
                 self.compute_and_save_analysis(&audio_path, &analysis_path, song.duration)?
             }
@@ -121,15 +138,21 @@ impl CacheManager {
     ) -> Result<TrackAnalysis> {
         let analysis = match crate::analysis::analyze_file(audio_path) {
             Ok(a) => a,
-            Err(_) => TrackAnalysis {
-                duration: hint_duration as f64,
-                bpm: 120.0,
-                beat_offset: 0.0,
-                confidence: 0.0,
-                leading_silence: 0.0,
-                audio_end: hint_duration as f64,
-                loudness_dbfs: None,
-            },
+            Err(err) => {
+                tracing::warn!(
+                    "analyze_file failed for {}: {err} (hint_duration={hint_duration})",
+                    audio_path.display()
+                );
+                TrackAnalysis {
+                    duration: hint_duration as f64,
+                    bpm: 120.0,
+                    beat_offset: 0.0,
+                    confidence: 0.0,
+                    leading_silence: 0.0,
+                    audio_end: hint_duration as f64,
+                    loudness_dbfs: None,
+                }
+            }
         };
         if let Ok(json) = serde_json::to_vec(&analysis) {
             let _ = std::fs::write(analysis_path, json);
@@ -146,35 +169,54 @@ impl CacheManager {
     ) -> Result<PathBuf> {
         let downloads_dir = data_dir.join("downloads");
         std::fs::create_dir_all(&downloads_dir)?;
-        let dest = downloads_dir.join(format!("{}.m4a", song.id));
-        if !dest.exists() {
-            let cached = self.lru.audio_path(&song.id);
-            if cached.exists() {
-                tokio::fs::copy(&cached, &dest).await?;
+        let m4a_dest = downloads_dir.join(format!("{}.m4a", song.id));
+        let aac_dest = downloads_dir.join(format!("{}.aac", song.id));
+        let dest = if m4a_dest.exists() {
+            m4a_dest
+        } else if aac_dest.exists() {
+            aac_dest
+        } else if let Some(cached) = self.lru.existing_audio_path(&song.id) {
+            let target = if cached.extension().and_then(|e| e.to_str()) == Some("aac") {
+                aac_dest
             } else {
-                self.download_with_client_fallback(&song.id, innertube, &dest)
-                    .await?;
-            }
-        }
-        self.db
-            .set_downloaded(song, dest.to_str())?;
+                m4a_dest
+            };
+            tokio::fs::copy(&cached, &target).await?;
+            target
+        } else {
+            self.download_with_client_fallback(&song.id, innertube, &m4a_dest, &aac_dest)
+                .await?
+        };
+        self.db.set_downloaded(song, dest.to_str())?;
         Ok(dest)
     }
 
-    /// Resolves and downloads audio with automatic client rotation whenever `googlevideo.com` returns 403.
+    /// Resolves and downloads audio with automatic client rotation on HTTP 403,
+    /// followed by a pure-Rust VISIONOS HLS ADTS AAC (`itag 234`/`233`) manifest fallback
+    /// when direct `googlevideo.com` adaptive streams return 403 or are unavailable.
     async fn download_with_client_fallback(
         &self,
         song_id: &str,
         innertube: &InnerTubeClient,
-        dest: &Path,
-    ) -> Result<()> {
+        m4a_dest: &Path,
+        aac_dest: &Path,
+    ) -> Result<PathBuf> {
         let mut excluded: Vec<&'static str> = Vec::new();
         let mut last_err: Option<CoreError> = None;
+        let mut remembered_hls: Option<(String, &'static str)> = None;
 
         for _attempt in 0..4 {
-            let resolved = innertube
-                .resolve_stream_excluding(song_id, &excluded)
-                .await?;
+            let resolved = match innertube.resolve_stream_excluding(song_id, &excluded).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("Direct stream resolution exhausted for song={song_id}: {e}");
+                    last_err = Some(e);
+                    break;
+                }
+            };
+            if let Some(ref hls_url) = resolved.hls_manifest_url {
+                remembered_hls = Some((hls_url.clone(), resolved.user_agent));
+            }
             tracing::info!(
                 "Downloading song={song_id} using client={} mime={}",
                 resolved.client_name,
@@ -185,12 +227,12 @@ impl CacheManager {
                 &resolved.url,
                 resolved.user_agent,
                 resolved.origin,
-                dest,
+                m4a_dest,
                 None,
             )
             .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(m4a_dest.to_path_buf()),
                 Err(CoreError::Http { status: 403, message }) => {
                     tracing::warn!(
                         "HTTP 403 downloading song={song_id} via client={}: {message}; invalidating and trying next client",
@@ -207,11 +249,22 @@ impl CacheManager {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            CoreError::Http {
-                status: 403,
-                message: format!("all InnerTube clients returned 403 for song '{song_id}'"),
+        // Pure-Rust HLS ADTS AAC fallback (`VISIONOS` `itag 234` 128k / `itag 233`)
+        let (hls_url, hls_ua) = match remembered_hls {
+            Some(pair) => pair,
+            None => {
+                let hls_res = innertube.resolve_hls_stream(song_id).await?;
+                let url = hls_res.hls_manifest_url.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        CoreError::NotFound(format!("No stream for '{song_id}'"))
+                    })
+                })?;
+                (url, hls_res.user_agent)
             }
-        }))
+        };
+
+        tracing::info!("Falling back to HLS ADTS AAC manifest for song={song_id}");
+        download_hls_audio(&self.http, &hls_url, hls_ua, None, aac_dest, None).await?;
+        Ok(aac_dest.to_path_buf())
     }
 }

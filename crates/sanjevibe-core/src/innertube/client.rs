@@ -211,7 +211,7 @@ pub const TVHTML5_SIMPLY_EMBEDDED_PLAYER: ClientProfile = ClientProfile {
     device_make: None,
     device_model: None,
     android_sdk_version: None,
-    api_origin: ORIGIN_YOUTUBE,
+    api_origin: ORIGIN_YOUTUBE_MUSIC,
     api_format_version: "1",
     client_screen: None,
     platform: None,

@@ -122,9 +122,11 @@ export function Sidebar({
           onClick={() => onSelectTab("home")}
           className="flex items-center gap-2.5 text-left"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-[5px] border border-[#272D38] bg-[#191E28] text-[#269FD6]">
-            <Disc3 className="h-4 w-4" />
-          </span>
+          <img
+            src="/logo.png"
+            alt="SanjeVibe"
+            className="h-8 w-8 rounded-full object-cover ring-1 ring-[#272D38]"
+          />
           <span className="font-display text-[15px] font-semibold tracking-tight text-[#F1F2F5]">
             SanjeVibe
           </span>
