@@ -1,0 +1,490 @@
+use crate::error::{CoreError, Result};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT};
+use std::io::SeekFrom;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+const CHUNK_BYTES: u64 = 1 << 20; // 1 MiB sequential chunks avoid googlevideo single-stream throttling
+const MAX_CONCURRENT_CHUNKS: usize = 1; // Sequential paced requests prevent CDN burst 403s
+const CHUNK_PACE_MS: u64 = 35;
+
+/// Downloads a remote audio stream using default headers (kept for compatibility).
+pub async fn download_range_parallel(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
+) -> Result<()> {
+    download_with_headers(
+        http,
+        url,
+        crate::innertube::client::ANDROID_VR.user_agent,
+        None,
+        dest,
+        on_progress,
+    )
+    .await
+}
+
+/// Downloads a remote audio stream directly to disk with matching InnerTube client headers:
+/// 1. Tries sequential, gently paced 1 MiB `Range` requests with `User-Agent`, `Accept: */*`,
+///    and `Connection: keep-alive`.
+/// 2. If `Range` header returns `403`, retries that chunk with `&range=start-end` query parameter.
+/// 3. If ranged fetching still hits `403`, falls back to a streaming single-GET directly to disk.
+/// 4. If single-GET also returns `403`, surfaces `CoreError::Http { status: 403, message }` with
+///    diagnostic header context so `CacheManager` can rotate to the next InnerTube client.
+pub async fn download_with_headers(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    dest: &Path,
+    on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
+) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part_path = dest.with_extension("part");
+    let _ = tokio::fs::remove_file(&part_path).await;
+
+    let first_res = fetch_chunk_with_fallback(http, url, user_agent, origin, 0, CHUNK_BYTES - 1).await;
+
+    let (first_bytes, total_opt) = match first_res {
+        Ok(res) => res,
+        Err(CoreError::Http { status: 403, message }) => {
+            tracing::warn!("Range 0 failed with 403 ({message}); trying streaming single-GET fallback");
+            return download_streaming_get(http, url, user_agent, origin, &part_path, dest, on_progress).await;
+        }
+        Err(e) => return Err(e),
+    };
+
+    // If server ignored Range (200 whole body) or total fits inside chunk 0, write directly.
+    let total = match total_opt {
+        Some(t) if t > first_bytes.len() as u64 => t,
+        _ => {
+            let mut file = tokio::fs::File::create(&part_path).await?;
+            file.write_all(&first_bytes).await?;
+            file.flush().await?;
+            tokio::fs::rename(&part_path, dest).await?;
+            if let Some(cb) = on_progress {
+                cb(1.0);
+            }
+            return Ok(());
+        }
+    };
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .await?;
+    file.set_len(total).await?;
+    file.seek(SeekFrom::Start(0)).await?;
+    file.write_all(&first_bytes).await?;
+
+    let mut offset = first_bytes.len() as u64;
+    let total_chunks = ((total.saturating_sub(1)) / CHUNK_BYTES + 1).max(1) as f64;
+    let mut completed = 1usize;
+    if let Some(ref cb) = on_progress {
+        cb((completed as f64 / total_chunks).min(1.0));
+    }
+
+    // Sequential gently paced chunk loop (`MAX_CONCURRENT_CHUNKS == 1`)
+    debug_assert_eq!(MAX_CONCURRENT_CHUNKS, 1);
+    while offset < total {
+        let end = (offset + CHUNK_BYTES).min(total) - 1;
+        tokio::time::sleep(std::time::Duration::from_millis(CHUNK_PACE_MS)).await;
+
+        match fetch_chunk_with_fallback(http, url, user_agent, origin, offset, end).await {
+            Ok((bytes, _)) => {
+                file.seek(SeekFrom::Start(offset)).await?;
+                file.write_all(&bytes).await?;
+                offset = offset.saturating_add(bytes.len() as u64);
+                completed += 1;
+                if let Some(ref cb) = on_progress {
+                    cb((completed as f64 / total_chunks).min(1.0));
+                }
+            }
+            Err(CoreError::Http { status: 403, message }) => {
+                tracing::warn!(
+                    "Range {offset}-{end} returned 403 ({message}); switching to streaming single-GET fallback"
+                );
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return download_streaming_get(http, url, user_agent, origin, &part_path, dest, on_progress).await;
+            }
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e);
+            }
+        }
+    }
+
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(&part_path, dest).await?;
+    Ok(())
+}
+
+async fn fetch_chunk_with_fallback(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    from: u64,
+    to: u64,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    match fetch_range_once(http, url, user_agent, origin, from, to, false).await {
+        Ok(v) => Ok(v),
+        Err(CoreError::Http { status: 403, message }) => {
+            tracing::warn!(
+                "HTTP Range header rejected (403) for bytes {from}-{to}: {message}; retrying with &range= query param"
+            );
+            // Retry with `range=start-end` query param (native googlevideo convention)
+            let range_url = with_range_query_param(url, from, to);
+            fetch_range_once(http, &range_url, user_agent, origin, from, to, true).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn fetch_range_once(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    from: u64,
+    to: u64,
+    use_query_param_only: bool,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    let mut last_err: Option<CoreError> = None;
+    for attempt in 0..2 {
+        let mut req = http
+            .get(url)
+            .headers(build_media_headers(user_agent, origin));
+        if !use_query_param_only {
+            req = req.header(RANGE, format!("bytes={from}-{to}"));
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 206 || status == 200 {
+                    let total = resp
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                        .or_else(|| {
+                            if status == 200 && from == 0 {
+                                resp.content_length()
+                            } else {
+                                None
+                            }
+                        });
+                    let bytes = resp.bytes().await?.to_vec();
+                    if bytes.is_empty() && from > 0 {
+                        return Err(CoreError::InvalidState(format!(
+                            "empty range response for {from}-{to}"
+                        )));
+                    }
+                    return Ok((bytes, total));
+                }
+
+                let diag = format_response_diag(resp.headers());
+                tracing::warn!(
+                    "CDN range {from}-{to} failed with HTTP {status} (query_param={use_query_param_only}, {diag})"
+                );
+                let err = CoreError::Http {
+                    status,
+                    message: format!("range {from}-{to} failed ({diag})"),
+                };
+                // Do not waste retries on 403 inside the same mode; escalate immediately to fallback/next client
+                if status == 403 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+            Err(e) => {
+                last_err = Some(CoreError::Network(e));
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::InvalidState("range request failed".into())))
+}
+
+/// Streams a single GET response directly to `.part` on disk (zero full-track RAM buffer).
+async fn download_streaming_get(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    part_path: &Path,
+    dest: &Path,
+    on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
+) -> Result<()> {
+    let mut resp = http
+        .get(url)
+        .headers(build_media_headers(user_agent, origin))
+        .send()
+        .await?;
+
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        let diag = format_response_diag(resp.headers());
+        tracing::warn!("Streaming single-GET failed with HTTP {status} ({diag})");
+        return Err(CoreError::Http {
+            status,
+            message: format!("single-GET fallback failed ({diag})"),
+        });
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(part_path).await?;
+    let mut written: u64 = 0;
+
+    while let Some(chunk) = resp.chunk().await? {
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        if total > 0 {
+            if let Some(ref cb) = on_progress {
+                cb((written as f64 / total as f64).min(1.0));
+            }
+        }
+    }
+
+    if written == 0 {
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Err(CoreError::InvalidState("streaming GET returned 0 bytes".into()));
+    }
+
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(part_path, dest).await?;
+    if let Some(cb) = on_progress {
+        cb(1.0);
+    }
+    Ok(())
+}
+
+/// Builds consistent media headers matching the InnerTube client that resolved the stream URL.
+pub fn build_media_headers(user_agent: &str, origin: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let ua = HeaderValue::from_str(user_agent)
+        .unwrap_or_else(|_| HeaderValue::from_static(crate::innertube::client::ANDROID_VR.user_agent));
+    headers.insert(USER_AGENT, ua);
+    headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+    headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+    if let Some(orig) = origin {
+        if let Ok(hv) = HeaderValue::from_str(orig) {
+            headers.insert(ORIGIN, hv);
+        }
+        if let Ok(rhv) = HeaderValue::from_str(&format!("{orig}/")) {
+            headers.insert(REFERER, rhv);
+        }
+    }
+    headers
+}
+
+/// Appends or replaces the `range=start-end` query parameter on a `googlevideo.com` URL.
+pub fn with_range_query_param(raw_url: &str, from: u64, to: u64) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw_url) {
+        let retained: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "range")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        parsed.set_query(None);
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in retained {
+                pairs.append_pair(&k, &v);
+            }
+            pairs.append_pair("range", &format!("{from}-{to}"));
+        }
+        parsed.to_string()
+    } else if raw_url.contains('?') {
+        format!("{raw_url}&range={from}-{to}")
+    } else {
+        format!("{raw_url}?range={from}-{to}")
+    }
+}
+
+fn format_response_diag(headers: &HeaderMap) -> String {
+    let keys = ["server", "content-type", "content-length", "x-content-type-options", "x-restrict", "date"];
+    let mut parts = Vec::new();
+    for key in keys {
+        if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            parts.push(format!("{key}={val}"));
+        }
+    }
+    if parts.is_empty() {
+        "no diagnostic headers".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Extracts total length from `Content-Range: bytes 0-1048575/6012345`.
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range_header() {
+        assert_eq!(
+            parse_content_range_total("bytes 0-1048575/6012345"),
+            Some(6_012_345)
+        );
+        assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+    }
+
+    #[test]
+    fn builds_matching_media_headers_and_range_query_param() {
+        let ua = "com.google.android.apps.youtube.vr.oculus/1.65.10";
+        let headers = build_media_headers(ua, Some("https://www.youtube.com"));
+        assert_eq!(headers.get(USER_AGENT).unwrap().to_str().unwrap(), ua);
+        assert_eq!(headers.get(ACCEPT).unwrap().to_str().unwrap(), "*/*");
+        assert_eq!(headers.get(CONNECTION).unwrap().to_str().unwrap(), "keep-alive");
+        assert_eq!(
+            headers.get(ORIGIN).unwrap().to_str().unwrap(),
+            "https://www.youtube.com"
+        );
+
+        let updated = with_range_query_param(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=140&range=0-100&expire=999",
+            3_145_728,
+            4_194_303,
+        );
+        assert!(updated.contains("itag=140"));
+        assert!(updated.contains("range=3145728-4194303"));
+        assert!(!updated.contains("range=0-100"));
+    }
+
+    #[tokio::test]
+    async fn downloader_retries_query_range_and_falls_back_to_single_get_on_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"SANJEVIBE_STREAMING_AUDIO_PAYLOAD_OK".to_vec();
+        let body_clone = payload.clone();
+        let seen_ua = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ua_srv = seen_ua.clone();
+
+        let srv = tokio::spawn(async move {
+            // Expect 3 requests:
+            // 1) Range header -> 403
+            // 2) ?range= query param -> 403
+            // 3) plain GET fallback -> 200 full body
+            for req_idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("user-agent:")) {
+                    seen_ua_srv.lock().await.push(line.to_string());
+                }
+                if req_idx < 2 {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nServer: gvs 1.0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: audio/mp4\r\nConnection: close\r\n\r\n",
+                        body_clone.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(&body_clone).await.unwrap();
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("track.m4a");
+        let client = reqwest::Client::new();
+        let test_ua = "com.google.android.apps.youtube.vr.oculus/1.65.10";
+        download_with_headers(
+            &client,
+            &format!("http://{addr}/videoplayback?itag=140"),
+            test_ua,
+            None,
+            &dest,
+            None,
+        )
+        .await
+        .expect("single-GET fallback should succeed after Range 403s");
+
+        srv.await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let uas = seen_ua.lock().await;
+        assert_eq!(uas.len(), 3);
+        assert!(uas.iter().all(|h| h.contains(test_ua)));
+    }
+
+    #[tokio::test]
+    async fn downloader_serves_sequential_range_chunks_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..(CHUNK_BYTES as usize + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let total = payload.len();
+        let body_clone = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("Range: bytes=0-0");
+                let spec = range_line.split('=').nth(1).unwrap_or("0-0").trim();
+                let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "0"));
+                let start = s_str.parse::<usize>().unwrap();
+                let end = e_str.parse::<usize>().unwrap().min(total - 1);
+                let slice = &body_clone[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(slice).await.unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("chunked.m4a");
+        let client = reqwest::Client::new();
+        download_with_headers(
+            &client,
+            &format!("http://{addr}/videoplayback?itag=140"),
+            "com.google.ios.youtube/21.03.1",
+            None,
+            &dest,
+            None,
+        )
+        .await
+        .expect("sequential range download should succeed");
+
+        srv.await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+}

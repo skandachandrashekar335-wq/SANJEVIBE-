@@ -1,0 +1,414 @@
+use crate::audio::callback::SharedAtomics;
+use ringbuf::traits::{Observer, Producer};
+use ringbuf::HeapProd;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+
+pub enum DecoderCmd {
+    Load {
+        path: PathBuf,
+        start_sec: f64,
+        epoch: u64,
+    },
+    Seek {
+        start_sec: f64,
+        epoch: u64,
+    },
+    Stop {
+        epoch: u64,
+    },
+    Shutdown,
+}
+
+/// Spawns a dedicated streaming Symphonia decoder + pre-allocated resampler/WSOLA thread for one deck.
+/// Streams bounded packets into the SPSC ring buffer; never loads full uncompressed tracks into RAM.
+pub fn spawn_deck_decoder(
+    deck_index: usize,
+    mut prod: HeapProd<f32>,
+    atomics: Arc<SharedAtomics>,
+    target_sample_rate: u32,
+) -> Sender<DecoderCmd> {
+    let (tx, rx) = mpsc::channel::<DecoderCmd>();
+    let _ = std::thread::Builder::new()
+        .name(format!("sanjevibe-decoder-{deck_index}"))
+        .spawn(move || {
+            decoder_loop(deck_index, &mut prod, &atomics, target_sample_rate, rx);
+        });
+    tx
+}
+
+struct ActiveStream {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    src_rate: f64,
+    sample_buf: Option<SampleBuffer<f32>>,
+}
+
+/// Pre-allocated WSOLA / linear resampler state (reused across tracks, zero hot-loop allocs).
+struct ResamplerAndTimeStretch {
+    out_rate: f64,
+    src_frames_l: Vec<f32>,
+    src_frames_r: Vec<f32>,
+    resampled_l: Vec<f32>,
+    resampled_r: Vec<f32>,
+    out_interleaved: Vec<f32>,
+    // WSOLA circular overlap-add buffer
+    wsola_in_l: Vec<f32>,
+    wsola_in_r: Vec<f32>,
+    wsola_in_len: usize,
+    wsola_in_pos: f64,
+    wsola_prev_l: Vec<f32>,
+    wsola_prev_r: Vec<f32>,
+}
+
+const WSOLA_WIN: usize = 1024;
+const WSOLA_HALF: usize = 512;
+const WSOLA_SEARCH: usize = 192;
+
+impl ResamplerAndTimeStretch {
+    fn new(out_rate: f64) -> Self {
+        Self {
+            out_rate,
+            src_frames_l: Vec::with_capacity(8192),
+            src_frames_r: Vec::with_capacity(8192),
+            resampled_l: Vec::with_capacity(16384),
+            resampled_r: Vec::with_capacity(16384),
+            out_interleaved: Vec::with_capacity(32768),
+            wsola_in_l: vec![0.0; 16384],
+            wsola_in_r: vec![0.0; 16384],
+            wsola_in_len: 0,
+            wsola_in_pos: 0.0,
+            wsola_prev_l: vec![0.0; WSOLA_HALF],
+            wsola_prev_r: vec![0.0; WSOLA_HALF],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.wsola_in_len = 0;
+        self.wsola_in_pos = 0.0;
+        self.wsola_prev_l.fill(0.0);
+        self.wsola_prev_r.fill(0.0);
+    }
+
+    /// Resamples interleaved decoded frames to `out_rate`, optionally stretches at `tempo_rate`,
+    /// and writes interleaved stereo `f32` into `self.out_interleaved`.
+    fn process(&mut self, interleaved: &[f32], channels: usize, src_rate: f64, tempo_rate: f64) {
+        let frames = interleaved.len() / channels.max(1);
+        if frames == 0 {
+            self.out_interleaved.clear();
+            return;
+        }
+
+        self.src_frames_l.clear();
+        self.src_frames_r.clear();
+        for f in 0..frames {
+            let l = interleaved[f * channels];
+            let r = if channels > 1 {
+                interleaved[f * channels + 1]
+            } else {
+                l
+            };
+            self.src_frames_l.push(l);
+            self.src_frames_r.push(r);
+        }
+
+        self.resampled_l.clear();
+        self.resampled_r.clear();
+        if (src_rate - self.out_rate).abs() < 1.0 {
+            self.resampled_l.extend_from_slice(&self.src_frames_l);
+            self.resampled_r.extend_from_slice(&self.src_frames_r);
+        } else {
+            let step = src_rate / self.out_rate;
+            let out_len = ((frames as f64) / step).ceil() as usize;
+            for i in 0..out_len {
+                let pos = i as f64 * step;
+                let idx = (pos as usize).min(frames - 1);
+                let next = (idx + 1).min(frames - 1);
+                let frac = (pos - idx as f64) as f32;
+                let l = self.src_frames_l[idx] + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
+                let r = self.src_frames_r[idx] + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
+                self.resampled_l.push(l);
+                self.resampled_r.push(r);
+            }
+        }
+
+        self.out_interleaved.clear();
+        if (tempo_rate - 1.0).abs() < 0.002 {
+            // Bit-exact direct pass when tempo rate == 1.0
+            self.wsola_in_len = 0;
+            self.wsola_in_pos = 0.0;
+            for (&l, &r) in self.resampled_l.iter().zip(self.resampled_r.iter()) {
+                self.out_interleaved.push(l);
+                self.out_interleaved.push(r);
+            }
+            return;
+        }
+
+        // Pre-allocated WSOLA pitch-preserving time stretch
+        let incoming_len = self.resampled_l.len();
+        if self.wsola_in_len + incoming_len > self.wsola_in_l.len() {
+            // Grow scratch only if an unexpectedly huge packet arrives (rare; outside audio callback)
+            let new_cap = self.wsola_in_len + incoming_len + 4096;
+            self.wsola_in_l.resize(new_cap, 0.0);
+            self.wsola_in_r.resize(new_cap, 0.0);
+        }
+        self.wsola_in_l[self.wsola_in_len..self.wsola_in_len + incoming_len]
+            .copy_from_slice(&self.resampled_l);
+        self.wsola_in_r[self.wsola_in_len..self.wsola_in_len + incoming_len]
+            .copy_from_slice(&self.resampled_r);
+        self.wsola_in_len += incoming_len;
+
+        let analysis_hop = WSOLA_HALF as f64 * tempo_rate.clamp(0.75, 1.35);
+        while (self.wsola_in_pos as usize) + WSOLA_WIN + WSOLA_SEARCH < self.wsola_in_len {
+            let nominal = self.wsola_in_pos as usize;
+            let search_start = nominal.saturating_sub(WSOLA_SEARCH / 2);
+            let search_end = (nominal + WSOLA_SEARCH / 2).min(self.wsola_in_len - WSOLA_WIN);
+
+            // Find offset maximizing cross-correlation against previous overlap tail
+            let mut best_offset = nominal;
+            let mut best_corr = f32::NEG_INFINITY;
+            for cand in (search_start..=search_end).step_by(4) {
+                let mut corr = 0.0f32;
+                for k in (0..WSOLA_HALF).step_by(4) {
+                    corr += self.wsola_prev_l[k] * self.wsola_in_l[cand + k];
+                }
+                if corr > best_corr {
+                    best_corr = corr;
+                    best_offset = cand;
+                }
+            }
+
+            // Linear crossfade over WSOLA_HALF overlap, save second half as next tail
+            for k in 0..WSOLA_HALF {
+                let fade = k as f32 / WSOLA_HALF as f32;
+                let ol = self.wsola_prev_l[k] * (1.0 - fade) + self.wsola_in_l[best_offset + k] * fade;
+                let or = self.wsola_prev_r[k] * (1.0 - fade) + self.wsola_in_r[best_offset + k] * fade;
+                self.out_interleaved.push(ol);
+                self.out_interleaved.push(or);
+            }
+            self.wsola_prev_l
+                .copy_from_slice(&self.wsola_in_l[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN]);
+            self.wsola_prev_r
+                .copy_from_slice(&self.wsola_in_r[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN]);
+            self.wsola_in_pos += analysis_hop;
+        }
+
+        // Shift consumed prefix
+        let consumed = (self.wsola_in_pos as usize).saturating_sub(WSOLA_SEARCH / 2);
+        if consumed > 0 && consumed < self.wsola_in_len {
+            let rem = self.wsola_in_len - consumed;
+            self.wsola_in_l.copy_within(consumed..self.wsola_in_len, 0);
+            self.wsola_in_r.copy_within(consumed..self.wsola_in_len, 0);
+            self.wsola_in_len = rem;
+            self.wsola_in_pos -= consumed as f64;
+        }
+    }
+}
+
+fn decoder_loop(
+    deck_idx: usize,
+    prod: &mut HeapProd<f32>,
+    atomics: &SharedAtomics,
+    target_sample_rate: u32,
+    rx: Receiver<DecoderCmd>,
+) {
+    let mut active: Option<ActiveStream> = None;
+    let mut processor = ResamplerAndTimeStretch::new(target_sample_rate as f64);
+    let mut current_epoch: u64 = 0;
+
+    loop {
+        // Drain pending commands non-blockingly when actively decoding, or block when idle
+        let cmd_opt = if active.is_some() {
+            rx.try_recv().ok()
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        };
+
+        if let Some(cmd) = cmd_opt {
+            match cmd {
+                DecoderCmd::Shutdown => return,
+                DecoderCmd::Stop { epoch } => {
+                    current_epoch = epoch;
+                    active = None;
+                    processor.reset();
+                    atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
+                    continue;
+                }
+                DecoderCmd::Load {
+                    path,
+                    start_sec,
+                    epoch,
+                } => {
+                    current_epoch = epoch;
+                    processor.reset();
+                    atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_finished[deck_idx].store(false, Ordering::Release);
+                    wait_for_flush_ack(atomics, deck_idx, epoch);
+                    active = open_stream(&path, start_sec).ok();
+                    if active.is_none() {
+                        atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                DecoderCmd::Seek { start_sec, epoch } => {
+                    current_epoch = epoch;
+                    processor.reset();
+                    atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_finished[deck_idx].store(false, Ordering::Release);
+                    wait_for_flush_ack(atomics, deck_idx, epoch);
+                    if let Some(ref mut stream) = active {
+                        let secs = start_sec.max(0.0);
+                        let whole = secs.trunc() as u64;
+                        let frac = secs.fract();
+                        let _ = stream.format.seek(
+                            SeekMode::Accurate,
+                            SeekTo::Time {
+                                time: Time::new(whole, frac),
+                                track_id: Some(stream.track_id),
+                            },
+                        );
+                        stream.decoder.reset();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Wait if ring buffer already holds >75% of capacity so RAM & latency stay bounded
+        if prod.vacant_len() < 4096 {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
+        let Some(ref mut stream) = active else {
+            continue;
+        };
+
+        match stream.format.next_packet() {
+            Ok(packet) => {
+                if packet.track_id() != stream.track_id {
+                    continue;
+                }
+                match stream.decoder.decode(&packet) {
+                    Ok(decoded) => {
+                        let spec = *decoded.spec();
+                        let channels = spec.channels.count().max(1);
+                        let cap = decoded.capacity() as u64;
+                        let buf = stream
+                            .sample_buf
+                            .get_or_insert_with(|| SampleBuffer::<f32>::new(cap, spec));
+                        if buf.capacity() < decoded.frames() * channels {
+                            *buf = SampleBuffer::<f32>::new(cap, spec);
+                        }
+                        buf.copy_interleaved_ref(decoded);
+                        let rate = f32::from_bits(
+                            atomics.deck_tempo_rate_bits[deck_idx].load(Ordering::Relaxed),
+                        ) as f64;
+                        processor.process(buf.samples(), channels, stream.src_rate, rate);
+
+                        // Push into SPSC ring buffer in chunks, aborting promptly if epoch bumped
+                        let mut offset = 0usize;
+                        let slice = &processor.out_interleaved;
+                        while offset < slice.len() {
+                            if atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
+                                != current_epoch
+                            {
+                                break;
+                            }
+                            let pushed = prod.push_slice(&slice[offset..]);
+                            offset += pushed;
+                            if offset < slice.len() {
+                                std::thread::sleep(Duration::from_millis(3));
+                            }
+                        }
+                    }
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Err(_) => {
+                        atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                        active = None;
+                    }
+                }
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                stream.decoder.reset();
+            }
+            Err(_) => {
+                atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                active = None;
+            }
+        }
+    }
+}
+
+fn wait_for_flush_ack(atomics: &SharedAtomics, deck_idx: usize, epoch: u64) {
+    // Wait up to 40ms for audio callback to drain old samples if OS stream is running
+    for _ in 0..20 {
+        if atomics.deck_flushed_ack[deck_idx].load(Ordering::Acquire) >= epoch {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn open_stream(path: &PathBuf, start_sec: f64) -> std::result::Result<ActiveStream, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "no audio track".to_string())?;
+    let track_id = track.id;
+    let src_rate = track.codec_params.sample_rate.unwrap_or(44_100) as f64;
+    let decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    if start_sec > 0.01 {
+        let whole = start_sec.trunc() as u64;
+        let frac = start_sec.fract();
+        let _ = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::new(whole, frac),
+                track_id: Some(track_id),
+            },
+        );
+    }
+
+    Ok(ActiveStream {
+        format,
+        decoder,
+        track_id,
+        src_rate,
+        sample_buf: None,
+    })
+}

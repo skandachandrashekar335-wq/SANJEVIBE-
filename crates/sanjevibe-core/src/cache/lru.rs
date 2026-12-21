@@ -1,0 +1,178 @@
+use crate::error::Result;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 500 * 1024 * 1024; // 500 MiB
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntryMeta {
+    pub song_id: String,
+    pub path: PathBuf,
+    pub modified_secs: u64,
+    pub size_bytes: u64,
+}
+
+/// Pure LRU eviction planner: selects oldest-accessed cache entries until total size <= `limit_bytes`,
+/// skipping pinned songs currently loaded on audio decks.
+pub fn select_lru_evictions(
+    entries: &[CacheEntryMeta],
+    pinned_ids: &HashSet<String>,
+    limit_bytes: u64,
+) -> Vec<PathBuf> {
+    let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    if total <= limit_bytes {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&CacheEntryMeta> = entries
+        .iter()
+        .filter(|e| !pinned_ids.contains(&e.song_id))
+        .collect();
+    sorted.sort_by_key(|e| e.modified_secs);
+
+    let mut evict = Vec::new();
+    for entry in sorted {
+        if total <= limit_bytes {
+            break;
+        }
+        evict.push(entry.path.clone());
+        total = total.saturating_sub(entry.size_bytes);
+    }
+    evict
+}
+
+/// Manages bounded compressed local audio files and their companion `.analysis.json` files.
+pub struct CacheLru {
+    dir: PathBuf,
+    limit_bytes: u64,
+}
+
+impl CacheLru {
+    pub fn new(cache_root: impl AsRef<Path>, limit_bytes: u64) -> Result<Self> {
+        let dir = cache_root.as_ref().join("audio");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { dir, limit_bytes })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn audio_path(&self, song_id: &str) -> PathBuf {
+        self.dir.join(format!("{song_id}.m4a"))
+    }
+
+    pub fn analysis_path(&self, song_id: &str) -> PathBuf {
+        self.dir.join(format!("{song_id}.analysis.json"))
+    }
+
+    /// Touches an existing cached audio file's mtime so LRU recognizes it as recently accessed.
+    pub fn touch(&self, song_id: &str) {
+        let p = self.audio_path(song_id);
+        if p.exists() {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&p) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+        }
+    }
+
+    /// Scans the audio cache directory and removes least-recently-used entries above `limit_bytes`.
+    pub fn enforce_limit(&self, pinned_ids: &HashSet<String>) -> Result<usize> {
+        let mut entries = Vec::new();
+        for dir_entry in std::fs::read_dir(&self.dir)? {
+            let Ok(dir_entry) = dir_entry else { continue };
+            let path = dir_entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.ends_with(".part") {
+                continue;
+            }
+            let Ok(meta) = dir_entry.metadata() else {
+                continue;
+            };
+            let modified_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            entries.push(CacheEntryMeta {
+                song_id: stem.to_string(),
+                path,
+                modified_secs,
+                size_bytes: meta.len(),
+            });
+        }
+
+        let to_remove = select_lru_evictions(&entries, pinned_ids, self.limit_bytes);
+        let removed = to_remove.len();
+        for path in to_remove {
+            let _ = std::fs::remove_file(&path);
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let _ = std::fs::remove_file(self.analysis_path(stem));
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn current_bytes(&self) -> Result<u64> {
+        let mut sum = 0u64;
+        for e in std::fs::read_dir(&self.dir)?.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    sum += m.len();
+                }
+            }
+        }
+        Ok(sum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evicts_oldest_unpinned_entries_until_under_limit() {
+        let entries = vec![
+            CacheEntryMeta {
+                song_id: "old_pinned".into(),
+                path: PathBuf::from("/tmp/old_pinned.m4a"),
+                modified_secs: 10,
+                size_bytes: 200,
+            },
+            CacheEntryMeta {
+                song_id: "oldest".into(),
+                path: PathBuf::from("/tmp/oldest.m4a"),
+                modified_secs: 20,
+                size_bytes: 300,
+            },
+            CacheEntryMeta {
+                song_id: "mid".into(),
+                path: PathBuf::from("/tmp/mid.m4a"),
+                modified_secs: 30,
+                size_bytes: 250,
+            },
+            CacheEntryMeta {
+                song_id: "newest".into(),
+                path: PathBuf::from("/tmp/newest.m4a"),
+                modified_secs: 40,
+                size_bytes: 200,
+            },
+        ];
+        let pinned = HashSet::from(["old_pinned".to_string()]);
+        let evict = select_lru_evictions(&entries, &pinned, 500);
+        // Total = 950 -> need to drop > 450 -> oldest (300) + mid (250) leaves 400 <= 500
+        assert_eq!(
+            evict,
+            vec![
+                PathBuf::from("/tmp/oldest.m4a"),
+                PathBuf::from("/tmp/mid.m4a")
+            ]
+        );
+    }
+}

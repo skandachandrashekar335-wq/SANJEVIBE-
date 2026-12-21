@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@theme {
+  --color-obsidian: #07080b;
+  --color-sidebar: #0c0e13;
+  --color-surface: #12151c;
+  --color-surface-elevated: #191e28;
+  --color-surface-interactive: #202633;
+  --color-border: #272d38;
+  --color-on-surface: #f1f2f5;
+  --color-on-surface-secondary: #9299a6;
+  --color-on-surface-muted: #626b79;
+  --color-primary: #269fd6;
+  --color-primary-hover: #3ab2e8;
+  --color-on-primary: #07080b;
+  --color-secondary: #ff3d87;
+  --color-success: #22c55e;
+  --color-warning: #f59e0b;
+  --color-error: #ef4444;
+
+  --font-display: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-editorial: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #07080b;
+    color: #f1f2f5;
+    font-family: var(--font-sans);
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07080b;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #272d38;
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3a4252;
+  }
+
+  input[type="range"].sv-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 9999px;
+    background: #202633;
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type="range"].sv-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 9999px;
+    background: #269fd6;
+    border: 2px solid #07080b;
+    cursor: pointer;
+    transition: transform 0.12s ease, background-color 0.12s ease;
+  }
+
+  input[type="range"].sv-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.18);
+    background: #3ab2e8;
+  }
+
+  input[type="range"].sv-slider.sv-slider-rose::-webkit-slider-thumb {
+    background: #ff3d87;
+  }
+  input[type="range"].sv-slider.sv-slider-rose::-webkit-slider-thumb:hover {
+    background: #ff629d;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}

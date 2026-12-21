@@ -1,0 +1,607 @@
+pub mod auth;
+pub mod client;
+pub mod parser;
+
+use crate::error::{CoreError, Result};
+use crate::innertube::auth::{extract_sapisid, normalize_auth_state};
+use crate::innertube::client::{
+    compute_sapisidhash, ANDROID_VR, API_URL_YOUTUBE_MUSIC, IOS, ORIGIN_YOUTUBE,
+    TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
+};
+use crate::innertube::parser::{
+    parse_browse_page, parse_google_suggestions, parse_innertube_suggestions, parse_search_page,
+    parse_songs, parse_stream_candidates, rank_items_for_short_query,
+};
+use crate::lyrics::clean_title;
+use crate::models::{
+    BrowseItem, BrowsePage, BrowseSection, LocalAuthState, RefKind, SearchFilter, SearchPage, Song,
+};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub duration_secs: Option<u32>,
+    pub mime_type: String,
+    pub client_name: &'static str,
+    pub user_agent: &'static str,
+    pub origin: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedStream {
+    stream: ResolvedStream,
+    expires_at: Instant,
+}
+
+/// Pure Rust YouTube Music InnerTube client.
+/// Privacy-first: communicates strictly with YouTube/InnerTube and Google Search Suggestions.
+pub struct InnerTubeClient {
+    http: reqwest::Client,
+    gl: RwLock<String>,
+    hl: RwLock<String>,
+    auth: RwLock<LocalAuthState>,
+    own_visitors: RwLock<HashMap<String, String>>,
+    stream_cache: RwLock<HashMap<String, CachedStream>>,
+}
+
+impl InnerTubeClient {
+    pub fn new() -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .gzip(true)
+            .deflate(true)
+            .build()?;
+
+        Ok(Self {
+            http,
+            gl: RwLock::new("US".to_string()),
+            hl: RwLock::new("en".to_string()),
+            auth: RwLock::new(LocalAuthState::default()),
+            own_visitors: RwLock::new(HashMap::new()),
+            stream_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub async fn set_locale(&self, gl: impl Into<String>, hl: impl Into<String>) {
+        *self.gl.write().await = gl.into();
+        *self.hl.write().await = hl.into();
+    }
+
+    pub async fn set_auth(&self, state: LocalAuthState) {
+        *self.auth.write().await = normalize_auth_state(state);
+    }
+
+    pub async fn auth_state(&self) -> LocalAuthState {
+        self.auth.read().await.clone()
+    }
+
+    /// Search YouTube Music with optional filter (`All/Songs/Albums/Artists/Videos/Playlists`)
+    /// or a dynamic InnerTube chip `params` token.
+    pub async fn search(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        custom_params: Option<&str>,
+    ) -> Result<SearchPage> {
+        let params = custom_params.or_else(|| filter.innertube_params());
+        let mut body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, false, None, None).await,
+            "query": query,
+        });
+        if let Some(p) = params {
+            body["params"] = serde_json::Value::String(p.to_string());
+        }
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/search"), body, true)
+            .await?;
+        let mut page = parse_search_page(&json);
+        page.items = rank_items_for_short_query(page.items, query);
+        Ok(page)
+    }
+
+    /// Live search autocomplete suggestions using Google's YouTube suggestion endpoint,
+    /// merged with InnerTube's own music search suggestions when available.
+    pub async fn suggestions(&self, query: &str) -> Result<Vec<String>> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let gl = self.gl.read().await.clone();
+        let mut url = url::Url::parse("https://suggestqueries.google.com/complete/search")?;
+        url.query_pairs_mut()
+            .append_pair("client", "firefox")
+            .append_pair("ds", "yt")
+            .append_pair("oe", "utf8")
+            .append_pair("q", query)
+            .append_pair("gl", &gl);
+
+        let mut merged = Vec::new();
+        if let Ok(resp) = self.http.get(url).send().await {
+            if let Ok(json) = resp.json::<Value>().await {
+                merged = parse_google_suggestions(&json);
+            }
+        }
+
+        if merged.is_empty() {
+            let body = serde_json::json!({
+                "context": self.build_context(&WEB_REMIX, false, None, None).await,
+                "input": query,
+            });
+            if let Ok(json) = self
+                .post_innertube(
+                    &WEB_REMIX,
+                    &format!("{API_URL_YOUTUBE_MUSIC}/music/get_search_suggestions"),
+                    body,
+                    false,
+                )
+                .await
+            {
+                merged = parse_innertube_suggestions(&json);
+            }
+        }
+        Ok(merged)
+    }
+
+    /// YouTube Music Home feed (`FEmusic_home`), personalized when local Google sign-in cookies are set.
+    pub async fn home(&self) -> Result<Vec<BrowseSection>> {
+        let page = self.browse("FEmusic_home", None).await?;
+        Ok(page.sections)
+    }
+
+    /// YouTube Music Explore feed (`FEmusic_explore`): new releases, charts, moods & genres.
+    pub async fn explore(&self) -> Result<Vec<BrowseSection>> {
+        let page = self.browse("FEmusic_explore", None).await?;
+        Ok(page.sections)
+    }
+
+    /// Browse an album and backfill missing track thumbnails/artists from the album header.
+    pub async fn album(&self, browse_id: &str) -> Result<BrowsePage> {
+        let mut page = self.browse(browse_id, None).await?;
+        if let (Some(header), Some(first)) = (page.header.clone(), page.sections.first_mut()) {
+            let fallback_artist = header
+                .subtitle
+                .split(" • ")
+                .next()
+                .unwrap_or("")
+                .to_string();
+            for item in &mut first.items {
+                if let BrowseItem::Song { ref mut song } = item {
+                    if song.thumbnail.is_none() {
+                        song.thumbnail = header.thumbnail.clone();
+                    }
+                    if song.artist.is_empty() {
+                        song.artist = fallback_artist.clone();
+                    }
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    pub async fn artist(&self, browse_id: &str) -> Result<BrowsePage> {
+        self.browse(browse_id, None).await
+    }
+
+    pub async fn category(&self, browse_id: &str, params: Option<&str>) -> Result<BrowsePage> {
+        self.browse(browse_id, params).await
+    }
+
+    pub async fn playlist(&self, playlist_id: &str) -> Result<Vec<Song>> {
+        let clean_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "playlistId": clean_id,
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .await?;
+        Ok(parse_songs(&json))
+    }
+
+    /// Up Next Mix for a song (`RD{videoId}` on YouTube with fallback to `RDAMVM{videoId}` on YT Music).
+    /// Drops the seed video itself and long >12-minute compilations/live mixes.
+    pub async fn up_next_mix(&self, video_id: &str) -> Result<Vec<Song>> {
+        let rd_playlist = format!("RD{video_id}");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB, false, None, None).await,
+            "videoId": video_id,
+            "playlistId": rd_playlist,
+        });
+        if let Ok(json) = self
+            .post_innertube(
+                &WEB,
+                &format!("{ORIGIN_YOUTUBE}/youtubei/v1/next"),
+                body,
+                false,
+            )
+            .await
+        {
+            let songs: Vec<Song> = parse_songs(&json)
+                .into_iter()
+                .filter(|s| s.id != video_id && (s.duration == 0 || s.duration <= 12 * 60))
+                .map(|mut s| {
+                    s.title = clean_display_title(&s.title, &s.artist);
+                    s
+                })
+                .collect();
+            if !songs.is_empty() {
+                return Ok(songs);
+            }
+        }
+
+        // Fallback to YouTube Music Radio (`RDAMVM<id>`)
+        let radio_id = format!("RDAMVM{video_id}");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "videoId": video_id,
+            "playlistId": radio_id,
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .await?;
+        Ok(parse_songs(&json)
+            .into_iter()
+            .filter(|s| s.id != video_id)
+            .collect())
+    }
+
+    pub async fn browse_ref(&self, kind: RefKind, id: &str, params: Option<&str>) -> Result<BrowsePage> {
+        match kind {
+            RefKind::Album => self.album(id).await,
+            RefKind::Artist => self.artist(id).await,
+            RefKind::Category => self.category(id, params).await,
+            RefKind::Playlist => {
+                let songs = self.playlist(id).await?;
+                Ok(BrowsePage {
+                    header: None,
+                    sections: vec![BrowseSection {
+                        title: "Playlist".to_string(),
+                        items: songs.into_iter().map(|song| BrowseItem::Song { song }).collect(),
+                    }],
+                })
+            }
+        }
+    }
+
+    /// Resolves a playable direct audio stream URL across multiple InnerTube client identities,
+    /// caching resolved URLs until 60 seconds before their `expire` parameter.
+    pub async fn resolve_stream(&self, video_id: &str) -> Result<ResolvedStream> {
+        self.resolve_stream_excluding(video_id, &[]).await
+    }
+
+    /// Resolves a playable audio stream while skipping clients that already failed (e.g., HTTP 403).
+    /// Prioritizes direct-stream clients that don't require signature deciphering or `poToken`:
+    /// `ANDROID_VR`, `IOS`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `VISIONOS`.
+    pub async fn resolve_stream_excluding(
+        &self,
+        video_id: &str,
+        excluded_clients: &[&str],
+    ) -> Result<ResolvedStream> {
+        if excluded_clients.is_empty() {
+            let cache = self.stream_cache.read().await;
+            if let Some(entry) = cache.get(video_id) {
+                if Instant::now() < entry.expires_at {
+                    return Ok(entry.stream.clone());
+                }
+            }
+        }
+
+        let clients = [&ANDROID_VR, &IOS, &TVHTML5_SIMPLY_EMBEDDED_PLAYER, &VISIONOS];
+        for profile in clients {
+            if excluded_clients.contains(&profile.client_name) {
+                continue;
+            }
+            let visitor = if profile.own_visitor_id {
+                self.mint_visitor_id(profile).await.ok()
+            } else {
+                None
+            };
+            let body = serde_json::json!({
+                "context": self.build_context(
+                    profile,
+                    profile.login_supported,
+                    visitor.as_deref(),
+                    if profile.is_embedded { Some(video_id) } else { None }
+                ).await,
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            let url = format!("{}/youtubei/v1/player", profile.api_origin);
+            let json = match self
+                .post_innertube_with_visitor(
+                    profile,
+                    &url,
+                    body,
+                    profile.login_supported,
+                    visitor.as_deref(),
+                )
+                .await
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    tracing::warn!(
+                        "InnerTube player request failed for video={video_id} client={}: {e}",
+                        profile.client_name
+                    );
+                    continue;
+                }
+            };
+
+            let origin = if profile.is_native_app() {
+                None
+            } else {
+                Some(profile.api_origin)
+            };
+
+            let candidates = parse_stream_candidates(&json);
+            if candidates.is_empty() {
+                tracing::info!(
+                    "No direct audio candidates from client={} for video={video_id}",
+                    profile.client_name
+                );
+            }
+            for cand in candidates {
+                if self
+                    .probe_stream_url(&cand.url, profile.user_agent, origin, profile.client_name)
+                    .await
+                {
+                    let resolved = ResolvedStream {
+                        url: cand.url.clone(),
+                        duration_secs: cand.duration_secs,
+                        mime_type: cand.mime_type,
+                        client_name: profile.client_name,
+                        user_agent: profile.user_agent,
+                        origin,
+                    };
+                    let host = url::Url::parse(&cand.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown".into());
+                    tracing::info!(
+                        "Resolved stream for video={video_id} via client={} mime={} host={host}",
+                        profile.client_name,
+                        resolved.mime_type
+                    );
+                    let ttl = parse_expire_ttl(&cand.url);
+                    self.stream_cache.write().await.insert(
+                        video_id.to_string(),
+                        CachedStream {
+                            stream: resolved.clone(),
+                            expires_at: Instant::now() + ttl,
+                        },
+                    );
+                    return Ok(resolved);
+                }
+            }
+        }
+
+        Err(CoreError::NotFound(format!(
+            "No playable audio stream resolved for videoId '{video_id}' (excluded={excluded_clients:?})"
+        )))
+    }
+
+    pub async fn invalidate_stream(&self, video_id: &str) {
+        self.stream_cache.write().await.remove(video_id);
+    }
+
+    async fn browse(&self, browse_id: &str, params: Option<&str>) -> Result<BrowsePage> {
+        let mut body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": browse_id,
+        });
+        if let Some(p) = params {
+            body["params"] = serde_json::Value::String(p.to_string());
+        }
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+            .await?;
+        Ok(parse_browse_page(&json))
+    }
+
+    async fn mint_visitor_id(&self, profile: &client::ClientProfile) -> Result<String> {
+        {
+            let map = self.own_visitors.read().await;
+            if let Some(v) = map.get(profile.client_name) {
+                return Ok(v.clone());
+            }
+        }
+        let body = serde_json::json!({
+            "context": self.build_context(profile, false, None, None).await,
+        });
+        let url = format!("{}/youtubei/v1/visitor_id", profile.api_origin);
+        let json = self
+            .post_innertube_with_visitor(profile, &url, body, false, None)
+            .await?;
+        let visitor = json
+            .get("responseContext")
+            .and_then(|c| c.get("visitorData"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| CoreError::NotFound("visitorData missing in visitor_id response".into()))?;
+        self.own_visitors
+            .write()
+            .await
+            .insert(profile.client_name.to_string(), visitor.clone());
+        Ok(visitor)
+    }
+
+    async fn build_context(
+        &self,
+        profile: &client::ClientProfile,
+        with_login: bool,
+        visitor_override: Option<&str>,
+        embed_video_id: Option<&str>,
+    ) -> Value {
+        let gl = self.gl.read().await.clone();
+        let hl = self.hl.read().await.clone();
+        let auth = self.auth.read().await.clone();
+        let visitor = visitor_override.or(auth.visitor_data.as_deref());
+        let data_sync = if with_login {
+            auth.data_sync_id.as_deref()
+        } else {
+            None
+        };
+        profile.context_json(&gl, &hl, visitor, data_sync, embed_video_id)
+    }
+
+    async fn post_innertube(
+        &self,
+        profile: &client::ClientProfile,
+        endpoint_url: &str,
+        body: Value,
+        set_login: bool,
+    ) -> Result<Value> {
+        self.post_innertube_with_visitor(profile, endpoint_url, body, set_login, None)
+            .await
+    }
+
+    async fn post_innertube_with_visitor(
+        &self,
+        profile: &client::ClientProfile,
+        endpoint_url: &str,
+        body: Value,
+        set_login: bool,
+        visitor_override: Option<&str>,
+    ) -> Result<Value> {
+        let auth = self.auth.read().await.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(profile.user_agent)
+                .unwrap_or_else(|_| HeaderValue::from_static(client::USER_AGENT_WEB)),
+        );
+        headers.insert(
+            "X-Goog-Api-Format-Version",
+            HeaderValue::from_static(profile.api_format_version),
+        );
+        headers.insert(
+            "X-YouTube-Client-Name",
+            HeaderValue::from_static(profile.client_id),
+        );
+        headers.insert(
+            "X-YouTube-Client-Version",
+            HeaderValue::from_static(profile.client_version),
+        );
+        if !profile.is_native_app() {
+            if let Ok(orig) = HeaderValue::from_str(profile.api_origin) {
+                headers.insert(ORIGIN, orig.clone());
+                headers.insert("X-Origin", orig);
+            }
+            if let Ok(ref_hdr) = HeaderValue::from_str(&format!("{}/", profile.api_origin)) {
+                headers.insert(REFERER, ref_hdr);
+            }
+        }
+        if let Some(v) = visitor_override.or(auth.visitor_data.as_deref()) {
+            if let Ok(hv) = HeaderValue::from_str(v) {
+                headers.insert("X-Goog-Visitor-Id", hv);
+            }
+        }
+        if set_login && profile.login_supported {
+            if let Some(ref cookie) = auth.cookie {
+                if let Ok(ch) = HeaderValue::from_str(cookie) {
+                    headers.insert(COOKIE, ch);
+                }
+                if let Some(sapisid) = extract_sapisid(cookie) {
+                    let hash = compute_sapisidhash(&sapisid, profile.api_origin);
+                    if let Ok(ah) = HeaderValue::from_str(&hash) {
+                        headers.insert(AUTHORIZATION, ah);
+                    }
+                }
+            }
+        }
+
+        let resp = self
+            .http
+            .post(endpoint_url)
+            .query(&[("prettyPrint", "false")])
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::Http {
+                status: status.as_u16(),
+                message: text,
+            });
+        }
+        Ok(resp.json::<Value>().await?)
+    }
+
+    async fn probe_stream_url(
+        &self,
+        url: &str,
+        user_agent: &str,
+        origin: Option<&str>,
+        client_name: &str,
+    ) -> bool {
+        // Probe byte range past 1 MiB with matching client headers to reject throttled/403 URLs early.
+        let headers = crate::cache::downloader::build_media_headers(user_agent, origin);
+        let Ok(resp) = self
+            .http
+            .get(url)
+            .headers(headers)
+            .header("Range", "bytes=1048576-1048577")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            tracing::warn!("Stream probe network failure for client={client_name}");
+            return false;
+        };
+        let code = resp.status().as_u16();
+        if code == 206 || code == 200 || code == 416 {
+            true
+        } else {
+            tracing::warn!(
+                "Stream probe rejected for client={client_name}: HTTP {code} (server={:?}, content-type={:?})",
+                resp.headers().get("server").and_then(|v| v.to_str().ok()),
+                resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            );
+            false
+        }
+    }
+}
+
+pub type SharedInnerTube = Arc<InnerTubeClient>;
+
+fn clean_display_title(title: &str, artist: &str) -> String {
+    let cleaned = clean_title(title);
+    if !artist.is_empty() {
+        if let Some((prefix, rest)) = cleaned.split_once(" - ") {
+            if prefix.to_lowercase().contains(&artist.to_lowercase()) {
+                return rest.trim().to_string();
+            }
+        }
+    }
+    cleaned
+}
+
+fn parse_expire_ttl(raw_url: &str) -> Duration {
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "expire" {
+                if let Ok(exp) = v.parse::<u64>() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if exp > now + 60 {
+                        return Duration::from_secs(exp - now - 60);
+                    }
+                }
+            }
+        }
+    }
+    Duration::from_secs(25 * 60)
+}

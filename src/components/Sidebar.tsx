@@ -1,0 +1,273 @@
+import {
+  Activity,
+  Compass,
+  Disc3,
+  Download,
+  Heart,
+  Home,
+  KeyRound,
+  Library,
+  ListMusic,
+  Plus,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+} from "lucide-react";
+import { useRef } from "react";
+import type { LocalAuthState, PlaylistRecord } from "../lib/sanjevibe-api";
+
+export type NavTab =
+  | "home"
+  | "explore"
+  | "search"
+  | "library"
+  | "liked"
+  | "playlists"
+  | "downloads"
+  | "queue"
+  | "mixer"
+  | "modes"
+  | "automix"
+  | "settings"
+  | "engineer";
+
+interface SidebarProps {
+  activeTab: NavTab;
+  onSelectTab: (tab: NavTab) => void;
+  playlists: PlaylistRecord[];
+  selectedPlaylistId: number | null;
+  onSelectPlaylist: (id: number) => void;
+  onCreatePlaylist: (name: string) => void;
+  onOpenExternalDisplay: () => void;
+  onExportBackup: () => void;
+  onImportBackup: (json: string) => void;
+  authState: LocalAuthState;
+  onOpenAuthModal: () => void;
+  hasActivePreset: boolean;
+}
+
+export function Sidebar({
+  activeTab,
+  onSelectTab,
+  playlists,
+  selectedPlaylistId,
+  onSelectPlaylist,
+  onCreatePlaylist,
+  onOpenExternalDisplay,
+  onExportBackup,
+  onImportBackup,
+  authState,
+  onOpenAuthModal,
+  hasActivePreset,
+}: SidebarProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const primaryNav: { id: NavTab; label: string; icon: typeof Home }[] = [
+    { id: "home", label: "Home", icon: Home },
+    { id: "explore", label: "Explore", icon: Compass },
+    { id: "search", label: "Search", icon: Search },
+  ];
+
+  const libraryNav: { id: NavTab; label: string; icon: typeof Library }[] = [
+    { id: "library", label: "Your Library", icon: Library },
+    { id: "liked", label: "Liked Songs", icon: Heart },
+    { id: "playlists", label: "Playlists", icon: ListMusic },
+    { id: "downloads", label: "Downloads", icon: Download },
+  ];
+
+  const audioNav: { id: NavTab; label: string; icon: typeof SlidersHorizontal }[] = [
+    { id: "mixer", label: "Custom Mixer", icon: SlidersHorizontal },
+    { id: "modes", label: "Audio Modes", icon: Sparkles },
+    { id: "automix", label: "AutoMix", icon: Activity },
+  ];
+
+  const renderNavBtn = (item: { id: NavTab; label: string; icon: typeof Home }) => {
+    const Icon = item.icon;
+    const active = selectedPlaylistId === null && activeTab === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => onSelectTab(item.id)}
+        className={`flex w-full items-center gap-3 rounded-[5px] px-3 py-2 text-[13px] font-medium transition-colors ${
+          active
+            ? "bg-[#202633] text-[#269FD6]"
+            : "text-[#9299A6] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+        }`}
+      >
+        <Icon
+          className={`h-4 w-4 shrink-0 ${
+            active ? "text-[#269FD6]" : "text-[#9299A6]"
+          }`}
+        />
+        <span className="truncate">{item.label}</span>
+        {item.id === "mixer" && hasActivePreset && (
+          <span
+            title="Studio Preset Active"
+            className="ml-auto h-1.5 w-1.5 rounded-full bg-[#269FD6]"
+          />
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[#272D38] bg-[#0C0E13]">
+      {/* Brand header */}
+      <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#272D38] px-4">
+        <button
+          type="button"
+          onClick={() => onSelectTab("home")}
+          className="flex items-center gap-2.5 text-left"
+        >
+          <span className="flex h-7 w-7 items-center justify-center rounded-[5px] border border-[#272D38] bg-[#191E28] text-[#269FD6]">
+            <Disc3 className="h-4 w-4" />
+          </span>
+          <span className="font-display text-[15px] font-semibold tracking-tight text-[#F1F2F5]">
+            SanjeVibe
+          </span>
+        </button>
+      </div>
+
+      {/* Scrollable navigation groups */}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 py-4">
+        <nav className="space-y-0.5">{primaryNav.map(renderNavBtn)}</nav>
+
+        <div>
+          <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+            Library
+          </h3>
+          <nav className="space-y-0.5">{libraryNav.map(renderNavBtn)}</nav>
+        </div>
+
+        <div>
+          <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+            Audio &amp; Mix
+          </h3>
+          <nav className="space-y-0.5">{audioNav.map(renderNavBtn)}</nav>
+        </div>
+
+        {/* User playlists quick list */}
+        <div>
+          <div className="mb-1.5 flex items-center justify-between px-2.5">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+              My Playlists
+            </h3>
+            <button
+              type="button"
+              onClick={() => {
+                const name = window.prompt("New playlist name:");
+                if (name && name.trim()) onCreatePlaylist(name.trim());
+              }}
+              aria-label="Create playlist"
+              className="rounded p-0.5 text-[#626B79] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {playlists.length === 0 ? (
+            <p className="px-2.5 py-1 text-xs text-[#626B79]">No playlists yet</p>
+          ) : (
+            <div className="space-y-0.5">
+              {playlists.slice(0, 10).map((pl) => {
+                const active = selectedPlaylistId === pl.id;
+                return (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => onSelectPlaylist(pl.id)}
+                    className={`flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                      active
+                        ? "bg-[#202633] text-[#F1F2F5]"
+                        : "text-[#9299A6] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+                    }`}
+                  >
+                    <span className="truncate">{pl.name}</span>
+                    <span className="ml-2 text-[11px] tabular-nums text-[#626B79]">
+                      {pl.trackIds.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom utilities */}
+      <div className="shrink-0 space-y-1 border-t border-[#272D38] p-3">
+        <button
+          type="button"
+          onClick={onOpenExternalDisplay}
+          className="flex w-full items-center gap-2.5 rounded-[5px] px-2.5 py-1.5 text-[12.5px] font-medium text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#269FD6]"
+        >
+          <Disc3 className="h-4 w-4 shrink-0" />
+          <span className="truncate">Vinyl Display</span>
+        </button>
+
+        <div className="flex gap-1">
+          <button
+            type="button"
+            onClick={onExportBackup}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 text-[11.5px] text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 text-[11.5px] text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Import
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              void file.text().then((txt) => onImportBackup(txt));
+              e.target.value = "";
+            }}
+          />
+        </div>
+
+        <div className="flex items-center gap-1 pt-0.5">
+          <button
+            type="button"
+            onClick={onOpenAuthModal}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-[5px] px-2 py-1.5 text-[12px] text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
+          >
+            <KeyRound
+              className={`h-3.5 w-3.5 shrink-0 ${
+                authState.cookie ? "text-[#22C55E]" : "text-[#626B79]"
+              }`}
+            />
+            <span className="truncate">
+              {authState.cookie ? authState.accountName ?? "Signed In" : "Local Guest"}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab("settings")}
+            title="Settings"
+            aria-label="Settings"
+            className={`rounded-[5px] p-1.5 transition-colors ${
+              activeTab === "settings"
+                ? "bg-[#202633] text-[#269FD6]"
+                : "text-[#626B79] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+            }`}
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

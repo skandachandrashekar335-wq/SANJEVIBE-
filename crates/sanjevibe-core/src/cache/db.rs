@@ -1,0 +1,1087 @@
+use crate::error::{CoreError, Result};
+use crate::models::{
+    AudioMode, BackupPlaylistRecord, BackupTrackRecord, EqBandConfig, EqBandFilterType,
+    ImportSummary, LibraryBackupFile, LocalAuthState, MixerConfig, PlaylistRecord,
+    SavedNormalProfile, Song, StudioPreset, TrackRecord,
+};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Thread-safe SQLite store for SanjeVibe's library, playlists, offline downloads,
+/// Custom Mixer presets, local Google auth session, and cross-platform JSON backup/restore.
+pub struct LibraryDb {
+    conn: Mutex<Connection>,
+}
+
+impl LibraryDb {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        db.seed_default_presets()?;
+        db.seed_studio_presets()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        db.seed_default_presets()?;
+        db.seed_studio_presets()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS tracks (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                thumbnail TEXT,
+                duration INTEGER NOT NULL DEFAULT 0,
+                liked INTEGER NOT NULL DEFAULT 0,
+                liked_at TEXT,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                skip_count INTEGER NOT NULL DEFAULT 0,
+                last_played TEXT,
+                disliked INTEGER NOT NULL DEFAULT 0,
+                listened_seconds REAL NOT NULL DEFAULT 0.0,
+                local_file TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                track_ids_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS mixer_presets (
+                name TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                state_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS studio_presets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                preset_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS normal_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                profile_json TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn seed_default_presets(&self) -> Result<()> {
+        let presets = default_builtin_presets();
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM mixer_presets", [], |r| r.get(0))?;
+        if count == 0 {
+            let now = Utc::now().to_rfc3339();
+            for p in presets {
+                let json = serde_json::to_string(&p)?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO mixer_presets (name, config_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![p.preset_name, json, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_studio_presets(&self) -> Result<()> {
+        let presets = default_studio_presets();
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        for p in presets {
+            let json = serde_json::to_string(&p)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO studio_presets (id, name, is_builtin, preset_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![p.id, p.name, p.is_builtin as i64, json, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_song(&self, song: &Song) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "
+            INSERT INTO tracks (video_id, title, artist, thumbnail, duration)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
+                duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END
+            ",
+            params![song.id, song.title, song.artist, song.thumbnail, song.duration],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_like(&self, song: &Song) -> Result<bool> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        let liked: i64 = conn.query_row(
+            "SELECT liked FROM tracks WHERE video_id = ?1",
+            params![song.id],
+            |r| r.get(0),
+        )?;
+        let next = liked == 0;
+        let liked_at = if next {
+            Some(Utc::now().to_rfc3339())
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE tracks SET liked = ?1, liked_at = ?2 WHERE video_id = ?3",
+            params![next as i64, liked_at, song.id],
+        )?;
+        Ok(next)
+    }
+
+    pub fn set_disliked(&self, song: &Song, disliked: bool) -> Result<()> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET disliked = ?1 WHERE video_id = ?2",
+            params![disliked as i64, song.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_play(&self, song: &Song, listened_delta_sec: f64) -> Result<()> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE tracks SET play_count = play_count + 1, last_played = ?1, listened_seconds = listened_seconds + ?2 WHERE video_id = ?3",
+            params![now, listened_delta_sec.max(0.0), song.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_skip(&self, song: &Song) -> Result<()> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET skip_count = skip_count + 1 WHERE video_id = ?1",
+            params![song.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_downloaded(&self, song: &Song, local_path: Option<&str>) -> Result<()> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET local_file = ?1 WHERE video_id = ?2",
+            params![local_path, song.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track(&self, video_id: &str) -> Result<Option<TrackRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks WHERE video_id = ?1",
+            params![video_id],
+            map_track_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_tracks(&self) -> Result<Vec<TrackRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks ORDER BY COALESCE(last_played, '') DESC, liked_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_liked(&self) -> Result<Vec<TrackRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks WHERE liked = 1 ORDER BY COALESCE(liked_at, '') DESC",
+        )?;
+        let rows = stmt.query_map([], map_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<TrackRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks WHERE local_file IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], map_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_playlist(&self, name: &str, songs: &[Song]) -> Result<PlaylistRecord> {
+        for s in songs {
+            self.upsert_song(s)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let track_ids: Vec<String> = songs
+            .iter()
+            .filter(|s| seen.insert(s.id.clone()))
+            .map(|s| s.id.clone())
+            .collect();
+        let created_at = Utc::now().to_rfc3339();
+        let ids_json = serde_json::to_string(&track_ids)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO playlists (name, created_at, track_ids_json) VALUES (?1, ?2, ?3)",
+            params![name, created_at, ids_json],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(PlaylistRecord {
+            id,
+            name: name.to_string(),
+            created_at,
+            track_ids,
+        })
+    }
+
+    pub fn rename_playlist(&self, id: i64, new_name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE playlists SET name = ?1 WHERE id = ?2",
+            params![new_name, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: i64, song: &Song) -> Result<()> {
+        self.upsert_song(song)?;
+        let conn = self.conn.lock().unwrap();
+        let json: String = conn.query_row(
+            "SELECT track_ids_json FROM playlists WHERE id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let mut ids: Vec<String> = serde_json::from_str(&json)?;
+        if !ids.contains(&song.id) {
+            ids.push(song.id.clone());
+            let updated = serde_json::to_string(&ids)?;
+            conn.execute(
+                "UPDATE playlists SET track_ids_json = ?1 WHERE id = ?2",
+                params![updated, playlist_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_playlist_tracks(&self, playlist_id: i64, track_ids: Vec<String>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let updated = serde_json::to_string(&track_ids)?;
+        conn.execute(
+            "UPDATE playlists SET track_ids_json = ?1 WHERE id = ?2",
+            params![updated, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id, name, created_at, track_ids_json FROM playlists ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let name: String = r.get(1)?;
+            let created_at: String = r.get(2)?;
+            let json: String = r.get(3)?;
+            let track_ids: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+            Ok(PlaylistRecord {
+                id,
+                name,
+                created_at,
+                track_ids,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_mixer_preset(&self, config: &MixerConfig) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(config)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "
+            INSERT INTO mixer_presets (name, config_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(name) DO UPDATE SET
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at
+            ",
+            params![config.preset_name, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mixer_presets(&self) -> Result<Vec<MixerConfig>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT config_json FROM mixer_presets ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let json: String = r.get(0)?;
+            Ok(json)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(cfg) = serde_json::from_str::<MixerConfig>(&json) {
+                out.push(cfg);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_mixer_preset(&self, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mixer_presets WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    // --- Studio Presets & Normal Profile Snapshots ---
+
+    pub fn list_studio_presets(&self) -> Result<Vec<StudioPreset>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT preset_json FROM studio_presets ORDER BY is_builtin DESC, updated_at ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(preset) = serde_json::from_str::<StudioPreset>(&json) {
+                out.push(preset);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_studio_preset(&self, id: &str) -> Result<Option<StudioPreset>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT preset_json FROM studio_presets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_studio_preset(&self, preset: &StudioPreset) -> Result<StudioPreset> {
+        let existing_builtin: Option<i64> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT is_builtin FROM studio_presets WHERE id = ?1",
+                params![preset.id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if existing_builtin == Some(1) {
+            return Err(CoreError::InvalidState(
+                "Built-in Studio Presets cannot be overwritten; duplicate as a custom preset instead."
+                    .into(),
+            ));
+        }
+
+        let mut stored = preset.clone();
+        stored.is_builtin = false;
+        let trimmed_name = stored.name.trim();
+        if trimmed_name.is_empty() {
+            return Err(CoreError::InvalidState(
+                "Preset name cannot be empty.".into(),
+            ));
+        }
+        stored.name = trimmed_name.to_string();
+        if stored.id.trim().is_empty() {
+            stored.id = format!(
+                "custom-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+        }
+
+        let json = serde_json::to_string(&stored)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "
+            INSERT INTO studio_presets (id, name, is_builtin, preset_json, updated_at)
+            VALUES (?1, ?2, 0, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                preset_json = excluded.preset_json,
+                updated_at = excluded.updated_at
+            ",
+            params![stored.id, stored.name, json, now],
+        )?;
+        Ok(stored)
+    }
+
+    pub fn delete_studio_preset(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let is_builtin: Option<i64> = conn
+            .query_row(
+                "SELECT is_builtin FROM studio_presets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_builtin == Some(1) {
+            return Err(CoreError::InvalidState(
+                "Built-in Studio Presets cannot be deleted.".into(),
+            ));
+        }
+        conn.execute("DELETE FROM studio_presets WHERE id = ?1 AND is_builtin = 0", params![id])?;
+        Ok(())
+    }
+
+    pub fn save_normal_profile(&self, profile: &SavedNormalProfile) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(profile)?;
+        conn.execute(
+            "
+            INSERT INTO normal_profile (id, profile_json) VALUES (1, ?1)
+            ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json
+            ",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_normal_profile(&self) -> Result<Option<SavedNormalProfile>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT profile_json FROM normal_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn clear_normal_profile(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM normal_profile WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub fn save_auth_state(&self, state: &LocalAuthState) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(state)?;
+        conn.execute(
+            "
+            INSERT INTO auth_state (id, state_json) VALUES (1, ?1)
+            ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json
+            ",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_auth_state(&self) -> Result<LocalAuthState> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row("SELECT state_json FROM auth_state WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        match json {
+            Some(j) => Ok(serde_json::from_str(&j)?),
+            None => Ok(LocalAuthState::default()),
+        }
+    }
+
+    pub fn clear_auth_state(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM auth_state WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    /// Exports library, playlists, listening stats, and mixer presets to a portable JSON backup.
+    pub fn export_backup(&self) -> Result<LibraryBackupFile> {
+        let tracks = self
+            .list_tracks()?
+            .into_iter()
+            .map(|t| BackupTrackRecord {
+                song: t.song,
+                liked: t.liked,
+                liked_at: t.liked_at,
+                play_count: t.play_count,
+                skip_count: t.skip_count,
+                last_played: t.last_played,
+                disliked: t.disliked,
+                listened_seconds: t.listened_seconds,
+                downloaded: t.downloaded,
+            })
+            .collect();
+
+        let playlists = self
+            .list_playlists()?
+            .into_iter()
+            .map(|p| BackupPlaylistRecord {
+                name: p.name,
+                created_at: p.created_at,
+                track_ids: p.track_ids,
+            })
+            .collect();
+
+        let mixer_presets = self.list_mixer_presets()?;
+        let studio_presets = self
+            .list_studio_presets()?
+            .into_iter()
+            .filter(|p| !p.is_builtin)
+            .collect();
+
+        Ok(LibraryBackupFile {
+            version: 1,
+            exported: Utc::now().to_rfc3339(),
+            tracks,
+            playlists,
+            mixer_presets,
+            studio_presets,
+        })
+    }
+
+    pub fn export_backup_json(&self) -> Result<String> {
+        let backup = self.export_backup()?;
+        Ok(serde_json::to_string_pretty(&backup)?)
+    }
+
+    /// Non-destructively merges a JSON backup into SQLite:
+    /// keeps higher play/skip/listened counts, preserves likes/dislikes from either side,
+    /// and merges same-name playlists without duplicate track IDs.
+    pub fn import_backup_json(&self, json_str: &str) -> Result<ImportSummary> {
+        let backup: LibraryBackupFile = serde_json::from_str(json_str)?;
+        let mut summary = ImportSummary {
+            songs_imported: 0,
+            playlists_imported: 0,
+            presets_imported: 0,
+            tracks_to_download: Vec::new(),
+        };
+
+        for rec in &backup.tracks {
+            let existing = self.get_track(&rec.song.id)?;
+            self.upsert_song(&rec.song)?;
+
+            let (new_liked, new_liked_at, new_plays, new_skips, new_last, new_disliked, new_listened, has_local) =
+                match existing {
+                    Some(ex) => {
+                        let liked = ex.liked || rec.liked;
+                        let liked_at = if ex.liked {
+                            ex.liked_at
+                        } else if rec.liked {
+                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
+                        } else {
+                            None
+                        };
+                        let last_played = match (ex.last_played, rec.last_played.clone()) {
+                            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        (
+                            liked,
+                            liked_at,
+                            ex.play_count.max(rec.play_count),
+                            ex.skip_count.max(rec.skip_count),
+                            last_played,
+                            ex.disliked || rec.disliked,
+                            ex.listened_seconds.max(rec.listened_seconds),
+                            ex.local_path.is_some(),
+                        )
+                    }
+                    None => (
+                        rec.liked,
+                        if rec.liked {
+                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
+                        } else {
+                            None
+                        },
+                        rec.play_count,
+                        rec.skip_count,
+                        rec.last_played.clone(),
+                        rec.disliked,
+                        rec.listened_seconds,
+                        false,
+                    ),
+                };
+
+            {
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE tracks SET liked = ?1, liked_at = ?2, play_count = ?3, skip_count = ?4, last_played = ?5, disliked = ?6, listened_seconds = ?7 WHERE video_id = ?8",
+                    params![
+                        new_liked as i64,
+                        new_liked_at,
+                        new_plays,
+                        new_skips,
+                        new_last,
+                        new_disliked as i64,
+                        new_listened,
+                        rec.song.id
+                    ],
+                )?;
+            }
+
+            if rec.downloaded && !has_local {
+                summary.tracks_to_download.push(rec.song.clone());
+            }
+            summary.songs_imported += 1;
+        }
+
+        let existing_playlists = self.list_playlists()?;
+        for pl in &backup.playlists {
+            if let Some(found) = existing_playlists.iter().find(|p| p.name == pl.name) {
+                let mut merged = found.track_ids.clone();
+                for tid in &pl.track_ids {
+                    if !merged.contains(tid) {
+                        merged.push(tid.clone());
+                    }
+                }
+                self.set_playlist_tracks(found.id, merged)?;
+            } else {
+                let conn = self.conn.lock().unwrap();
+                let ids_json = serde_json::to_string(&pl.track_ids)?;
+                conn.execute(
+                    "INSERT INTO playlists (name, created_at, track_ids_json) VALUES (?1, ?2, ?3)",
+                    params![pl.name, pl.created_at, ids_json],
+                )?;
+            }
+            summary.playlists_imported += 1;
+        }
+
+        for preset in &backup.mixer_presets {
+            self.save_mixer_preset(preset)?;
+            summary.presets_imported += 1;
+        }
+        for sp in &backup.studio_presets {
+            if !sp.is_builtin && self.save_studio_preset(sp).is_ok() {
+                summary.presets_imported += 1;
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
+    let local_file: Option<String> = r.get(12)?;
+    Ok(TrackRecord {
+        song: Song {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            artist: r.get(2)?,
+            thumbnail: r.get(3)?,
+            duration: r.get::<_, u32>(4)?,
+        },
+        liked: r.get::<_, i64>(5)? != 0,
+        liked_at: r.get(6)?,
+        play_count: r.get::<_, u32>(7)?,
+        skip_count: r.get::<_, u32>(8)?,
+        last_played: r.get(9)?,
+        disliked: r.get::<_, i64>(10)? != 0,
+        listened_seconds: r.get(11)?,
+        downloaded: local_file.is_some(),
+        local_path: local_file,
+    })
+}
+
+pub fn default_builtin_presets() -> Vec<MixerConfig> {
+    let flat = MixerConfig::default();
+
+    let mut warm_analog = MixerConfig {
+        preset_name: "Warm Industrial Analog".into(),
+        preamp_db: -1.5,
+        ..Default::default()
+    };
+    warm_analog.bands[1].gain_db = 2.5;
+    warm_analog.bands[2].gain_db = 1.8;
+    warm_analog.bands[6].gain_db = -0.8;
+    warm_analog.bands[8].gain_db = -1.5;
+    warm_analog.bands[9].gain_db = -2.2;
+
+    let mut vocal_studio = MixerConfig {
+        preset_name: "Vocal Studio".into(),
+        audio_mode: AudioMode::VocalFocus,
+        ..Default::default()
+    };
+    vocal_studio.bands[5].gain_db = 2.0;
+    vocal_studio.bands[6].gain_db = 3.5;
+    vocal_studio.bands[7].gain_db = 3.0;
+
+    let mut deep_sub = MixerConfig {
+        preset_name: "Deep Sub Punch".into(),
+        audio_mode: AudioMode::BassMode,
+        preamp_db: -3.0,
+        ..Default::default()
+    };
+    deep_sub.bands[0].gain_db = 5.5;
+    deep_sub.bands[1].gain_db = 4.5;
+    deep_sub.bands[2].gain_db = 2.0;
+
+    let mut night = MixerConfig {
+        preset_name: "Late Night Velvet".into(),
+        audio_mode: AudioMode::NightMode,
+        ..Default::default()
+    };
+    night.bands[0] = EqBandConfig {
+        freq_hz: 31.0,
+        q: 0.707,
+        gain_db: -2.0,
+        filter_type: EqBandFilterType::LowShelf,
+        enabled: true,
+    };
+
+    vec![flat, warm_analog, vocal_studio, deep_sub, night]
+}
+
+/// Seeds the 6 built-in Studio Presets accessible from the Mixer drawer and Sound Engineer Mode.
+pub fn default_studio_presets() -> Vec<StudioPreset> {
+    vec![
+        StudioPreset {
+            id: "warm-analog-master".into(),
+            name: "Warm Analog Master".into(),
+            description: "Gentle low-mid warmth, subtle high-end roll-off, and soft tape-like saturation.".into(),
+            is_builtin: true,
+            eq_bands: [0.5, 1.0, 1.6, 1.8, 0.5, 0.0, -0.4, -0.6, -1.2, -2.0],
+            eq_q: [0.7, 0.9, 1.0, 0.9, 1.0, 1.0, 1.0, 1.0, 0.8, 0.7],
+            preamp_db: -1.2,
+            gain_db: 0.0,
+            stereo_width: 1.0,
+            balance: 0.0,
+            bass_shelf_db: 1.5,
+            vocal_presence_db: 0.4,
+            vocal_hpf_hz: 0.0,
+            spatial_air_db: -0.8,
+            tape_drive: 0.25,
+            comp_threshold_db: -18.0,
+            comp_ratio: 1.6,
+            comp_attack_ms: 15.0,
+            comp_release_ms: 150.0,
+            limiter_ceiling_db: -0.6,
+            crossfade_sec: 8.0,
+            bass_swap_hz: 200.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+        StudioPreset {
+            id: "deep-bass-studio".into(),
+            name: "Deep Bass Studio".into(),
+            description: "Tight 60-110 Hz boost with clean sub-crossover and transparent ceiling limiter.".into(),
+            is_builtin: true,
+            eq_bands: [2.5, 4.5, 2.0, -0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+            eq_q: [0.7, 1.1, 1.2, 1.4, 1.0, 1.0, 1.0, 1.0, 1.0, 0.7],
+            preamp_db: -3.5,
+            gain_db: 0.0,
+            stereo_width: 1.05,
+            balance: 0.0,
+            bass_shelf_db: 4.0,
+            vocal_presence_db: 0.5,
+            vocal_hpf_hz: 28.0,
+            spatial_air_db: 0.0,
+            tape_drive: 0.08,
+            comp_threshold_db: -14.0,
+            comp_ratio: 2.0,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 110.0,
+            limiter_ceiling_db: -0.5,
+            crossfade_sec: 8.0,
+            bass_swap_hz: 120.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+        StudioPreset {
+            id: "vocal-clarity".into(),
+            name: "Vocal Clarity".into(),
+            description: "Mid/Side side attenuation, 1.5-4 kHz presence lift, and low-end rumble high-pass.".into(),
+            is_builtin: true,
+            eq_bands: [-3.0, -1.5, -0.5, -0.5, 0.5, 1.5, 3.2, 2.5, 0.8, 0.0],
+            eq_q: [0.7, 1.0, 1.0, 1.2, 1.0, 1.1, 0.8, 0.9, 1.0, 0.7],
+            preamp_db: -1.5,
+            gain_db: 0.0,
+            stereo_width: 0.65,
+            balance: 0.0,
+            bass_shelf_db: -1.0,
+            vocal_presence_db: 3.5,
+            vocal_hpf_hz: 90.0,
+            spatial_air_db: 0.6,
+            tape_drive: 0.0,
+            comp_threshold_db: -19.0,
+            comp_ratio: 2.2,
+            comp_attack_ms: 8.0,
+            comp_release_ms: 120.0,
+            limiter_ceiling_db: -0.8,
+            crossfade_sec: 6.0,
+            bass_swap_hz: 220.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+        StudioPreset {
+            id: "cinematic-wide".into(),
+            name: "Cinematic Wide".into(),
+            description: "Wide stereo field, gentle allpass decorrelation, and airy 10 kHz+ shelf.".into(),
+            is_builtin: true,
+            eq_bands: [1.0, 1.5, 0.5, -0.5, 0.0, 0.0, 0.8, 1.0, 1.6, 2.2],
+            eq_q: [0.7, 1.0, 1.0, 1.2, 1.0, 1.0, 1.0, 1.0, 0.8, 0.7],
+            preamp_db: -1.8,
+            gain_db: 0.0,
+            stereo_width: 1.48,
+            balance: 0.0,
+            bass_shelf_db: 1.0,
+            vocal_presence_db: 0.0,
+            vocal_hpf_hz: 0.0,
+            spatial_air_db: 2.4,
+            tape_drive: 0.0,
+            comp_threshold_db: -16.0,
+            comp_ratio: 1.5,
+            comp_attack_ms: 18.0,
+            comp_release_ms: 180.0,
+            limiter_ceiling_db: -0.8,
+            crossfade_sec: 10.0,
+            bass_swap_hz: 190.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+        StudioPreset {
+            id: "night-listening".into(),
+            name: "Night Listening".into(),
+            description: "Smooth stereo-linked compression, tamed dynamics, and reduced sub energy.".into(),
+            is_builtin: true,
+            eq_bands: [-3.5, -2.0, -0.5, 0.0, 0.5, 0.5, 0.8, 0.0, -1.0, -1.5],
+            eq_q: [0.7, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.7],
+            preamp_db: 0.0,
+            gain_db: 3.5,
+            stereo_width: 0.92,
+            balance: 0.0,
+            bass_shelf_db: -1.5,
+            vocal_presence_db: 1.0,
+            vocal_hpf_hz: 55.0,
+            spatial_air_db: -0.5,
+            tape_drive: 0.05,
+            comp_threshold_db: -24.0,
+            comp_ratio: 4.0,
+            comp_attack_ms: 5.0,
+            comp_release_ms: 140.0,
+            limiter_ceiling_db: -1.0,
+            crossfade_sec: 8.0,
+            bass_swap_hz: 200.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+        StudioPreset {
+            id: "custom-dj-mix".into(),
+            name: "Custom DJ Mix".into(),
+            description: "Flat punchy EQ, AutoMix enabled, and tighter LR4 bass-swap crossover for deck blending.".into(),
+            is_builtin: true,
+            eq_bands: [0.5, 1.2, 0.5, -0.5, 0.0, 0.0, 0.5, 0.8, 0.8, 0.5],
+            eq_q: [0.7, 1.0, 1.0, 1.3, 1.0, 1.0, 1.0, 1.0, 1.0, 0.7],
+            preamp_db: -1.0,
+            gain_db: 0.0,
+            stereo_width: 1.08,
+            balance: 0.0,
+            bass_shelf_db: 0.8,
+            vocal_presence_db: 0.5,
+            vocal_hpf_hz: 32.0,
+            spatial_air_db: 0.6,
+            tape_drive: 0.05,
+            comp_threshold_db: -12.0,
+            comp_ratio: 1.8,
+            comp_attack_ms: 8.0,
+            comp_release_ms: 90.0,
+            limiter_ceiling_db: -0.3,
+            crossfade_sec: 8.0,
+            bass_swap_hz: 180.0,
+            automix_enabled: true,
+            mode: AudioMode::Engineer,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_backup_roundtrip_and_non_destructive_merge() {
+        let db1 = LibraryDb::open_in_memory().expect("open db1");
+        let s1 = Song {
+            id: "trackA".into(),
+            title: "Copper Coil".into(),
+            artist: "Machine".into(),
+            thumbnail: None,
+            duration: 210,
+        };
+        let s2 = Song {
+            id: "trackB".into(),
+            title: "Foundry".into(),
+            artist: "Forge".into(),
+            thumbnail: None,
+            duration: 185,
+        };
+        db1.toggle_like(&s1).unwrap();
+        db1.record_play(&s1, 140.0).unwrap();
+        db1.record_play(&s1, 180.0).unwrap();
+        db1.set_disliked(&s2, true).unwrap();
+        db1.set_downloaded(&s1, Some("/cache/trackA.m4a")).unwrap();
+        db1.create_playlist("Night Shift", std::slice::from_ref(&s1))
+            .unwrap();
+
+        let mut custom = MixerConfig {
+            preset_name: "My Studio EQ".into(),
+            preamp_db: -2.0,
+            ..Default::default()
+        };
+        custom.bands[2].gain_db = 4.5;
+        db1.save_mixer_preset(&custom).unwrap();
+
+        let json = db1.export_backup_json().expect("export json");
+
+        // Import into a second database that already has partial state
+        let db2 = LibraryDb::open_in_memory().expect("open db2");
+        db2.record_play(&s1, 50.0).unwrap();
+        db2.create_playlist("Night Shift", std::slice::from_ref(&s2))
+            .unwrap();
+
+        let summary = db2.import_backup_json(&json).expect("import json");
+        assert_eq!(summary.songs_imported, 2);
+        assert_eq!(summary.playlists_imported, 1);
+        assert_eq!(summary.tracks_to_download.len(), 1);
+        assert_eq!(summary.tracks_to_download[0].id, "trackA");
+
+        let merged_s1 = db2.get_track("trackA").unwrap().unwrap();
+        assert!(merged_s1.liked);
+        assert_eq!(merged_s1.play_count, 2); // kept max(1, 2)
+        assert!((merged_s1.listened_seconds - 320.0).abs() < 1e-6);
+
+        let merged_s2 = db2.get_track("trackB").unwrap().unwrap();
+        assert!(merged_s2.disliked);
+
+        let playlists = db2.list_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].track_ids, vec!["trackB", "trackA"]);
+
+        let presets = db2.list_mixer_presets().unwrap();
+        assert!(presets.iter().any(|p| p.preset_name == "My Studio EQ" && (p.bands[2].gain_db - 4.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn seeds_six_builtin_studio_presets_and_crud_custom() {
+        let db = LibraryDb::open_in_memory().expect("open db");
+        let seeded = db.list_studio_presets().expect("list studio presets");
+        let builtins: Vec<&StudioPreset> = seeded.iter().filter(|p| p.is_builtin).collect();
+        assert_eq!(builtins.len(), 6);
+
+        let expected_names = [
+            "Warm Analog Master",
+            "Deep Bass Studio",
+            "Vocal Clarity",
+            "Cinematic Wide",
+            "Night Listening",
+            "Custom DJ Mix",
+        ];
+        for name in expected_names {
+            assert!(
+                builtins.iter().any(|p| p.name == name),
+                "missing built-in preset: {name}"
+            );
+        }
+
+        // Re-seeding is idempotent
+        db.seed_studio_presets().unwrap();
+        assert_eq!(db.list_studio_presets().unwrap().len(), 6);
+
+        // Built-ins cannot be overwritten or deleted
+        let mut warm: StudioPreset = (*builtins
+            .iter()
+            .find(|p| p.id == "warm-analog-master")
+            .unwrap())
+        .clone();
+        warm.name = "Hacked".into();
+        assert!(db.save_studio_preset(&warm).is_err());
+        assert!(db.delete_studio_preset("warm-analog-master").is_err());
+
+        // Custom preset save, rename, duplicate, delete
+        let mut custom = warm.clone();
+        custom.id = "custom-dup-1".into();
+        custom.name = "My Warm Copy".into();
+        custom.is_builtin = false;
+        let saved = db.save_studio_preset(&custom).unwrap();
+        assert!(!saved.is_builtin);
+        assert_eq!(db.list_studio_presets().unwrap().len(), 7);
+
+        let mut renamed = saved.clone();
+        renamed.name = "Studio Late Night".into();
+        db.save_studio_preset(&renamed).unwrap();
+        assert_eq!(
+            db.get_studio_preset("custom-dup-1").unwrap().unwrap().name,
+            "Studio Late Night"
+        );
+
+        db.delete_studio_preset("custom-dup-1").unwrap();
+        assert_eq!(db.list_studio_presets().unwrap().len(), 6);
+    }
+}
