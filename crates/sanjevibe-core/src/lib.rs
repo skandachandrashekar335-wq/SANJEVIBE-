@@ -16,8 +16,9 @@ use crate::audio::{AudioEngine, EngineTickEvent};
 use crate::cache::{CacheManager, PreparedAudio, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::error::Result;
 use crate::innertube::auth::{
-    clear_auth_from_keychain, cookie_key_names, extract_sapisid, load_auth_from_keychain,
-    parse_ytmusic_cookie_input, save_auth_to_keychain,
+    clear_auth_from_keychain, clear_auth_from_private_file, cookie_key_names, extract_sapisid,
+    load_auth_from_keychain, load_auth_from_private_file, parse_takeout_watch_history,
+    parse_ytmusic_cookie_input, save_auth_to_keychain, save_auth_to_private_file,
 };
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::LyricsClient;
@@ -30,7 +31,9 @@ use crate::models::{
 };
 use crate::taste::{
     build_personalized_explore, build_personalized_home_sections, build_taste_profile,
-    filter_autoplay_candidates, resolve_featured_selection, select_seed_song,
+    filter_and_rank_autoplay_candidates,
+    build_language_safe_fallback_query, resolve_featured_selection, select_seed_song,
+    TastePreferences,
 };
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
@@ -235,18 +238,28 @@ impl SanjeVibeCore {
                 kc
             }
             Ok(None) => {
-                let db_auth = self.cache.db.load_auth_state()?;
-                *self.keychain_status.lock().await = if db_auth.cookie.is_some() {
-                    "sqlite-fallback".to_string()
+                if let Some(priv_auth) = load_auth_from_private_file(&self.cache.data_dir) {
+                    *self.keychain_status.lock().await = "app-private-0600".to_string();
+                    priv_auth
                 } else {
-                    "os-keychain-ready".to_string()
-                };
-                db_auth
+                    let db_auth = self.cache.db.load_auth_state()?;
+                    *self.keychain_status.lock().await = if db_auth.cookie.is_some() {
+                        "sqlite-fallback".to_string()
+                    } else {
+                        "ready".to_string()
+                    };
+                    db_auth
+                }
             }
             Err(err) => {
-                *self.keychain_status.lock().await = format!("keychain-error: {err}");
-                *self.last_auth_error.lock().await = Some(err);
-                self.cache.db.load_auth_state()?
+                if let Some(priv_auth) = load_auth_from_private_file(&self.cache.data_dir) {
+                    *self.keychain_status.lock().await = "app-private-0600".to_string();
+                    priv_auth
+                } else {
+                    *self.keychain_status.lock().await = format!("keychain-error: {err}");
+                    *self.last_auth_error.lock().await = Some(err);
+                    self.cache.db.load_auth_state()?
+                }
             }
         };
         self.innertube.set_auth(auth.clone()).await;
@@ -255,19 +268,24 @@ impl SanjeVibeCore {
 
     pub async fn set_auth(&self, state: LocalAuthState) -> Result<()> {
         self.innertube.set_auth(state.clone()).await;
-        // Prefer OS keychain so HttpOnly cookies are never left in plaintext SQLite.
-        // Surface any Keychain error cleanly and fall back to SQLite only if keychain fails.
         match save_auth_to_keychain(&state) {
             Ok(()) => {
                 *self.keychain_status.lock().await = "os-keychain".to_string();
                 *self.last_auth_error.lock().await = None;
                 let _ = self.cache.db.clear_auth_state();
             }
-            Err(err) => {
-                *self.keychain_status.lock().await = "sqlite-fallback".to_string();
-                *self.last_auth_error.lock().await = Some(err);
-                self.cache.db.save_auth_state(&state)?;
-            }
+            Err(_kc_err) => match save_auth_to_private_file(&self.cache.data_dir, &state) {
+                Ok(()) => {
+                    *self.keychain_status.lock().await = "app-private-0600".to_string();
+                    *self.last_auth_error.lock().await = None;
+                    let _ = self.cache.db.clear_auth_state();
+                }
+                Err(file_err) => {
+                    *self.keychain_status.lock().await = "sqlite-fallback".to_string();
+                    *self.last_auth_error.lock().await = Some(file_err);
+                    self.cache.db.save_auth_state(&state)?;
+                }
+            },
         }
         Ok(())
     }
@@ -275,20 +293,21 @@ impl SanjeVibeCore {
     pub async fn clear_auth(&self) -> Result<()> {
         self.innertube.set_auth(LocalAuthState::default()).await;
         clear_auth_from_keychain();
+        clear_auth_from_private_file(&self.cache.data_dir);
         self.cache.db.clear_auth_state()?;
         *self.featured_selection.lock().await = None;
         *self.home_sections_cache.lock().await = None;
         *self.last_auth_error.lock().await = None;
-        *self.keychain_status.lock().await = "os-keychain-ready".to_string();
+        *self.keychain_status.lock().await = "ready".to_string();
         self.history_count.store(0, Ordering::Relaxed);
         self.liked_songs_count.store(0, Ordering::Relaxed);
         self.liked_playlists_count.store(0, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Parses a YouTube Music `Cookie` header or Netscape `cookies.txt`, stores it STRICTLY
-    /// in the OS Keychain (never plaintext SQLite, never logged), and immediately validates
-    /// against `FEmusic_history` and `FEmusic_liked_playlists`.
+    /// Parses a YouTube Music `Cookie` header or Netscape `cookies.txt`, stores it in OS Keychain
+    /// (desktop) or app-private `0600` sandbox storage (Android — never plaintext SQLite, never
+    /// logged), and immediately validates against `FEmusic_history` and `FEmusic_liked_playlists`.
     pub async fn import_ytmusic_session(
         &self,
         raw_input: &str,
@@ -309,12 +328,19 @@ impl SanjeVibeCore {
             auth_user: Some("0".to_string()),
             page_id: None,
         };
-        save_auth_to_keychain(&auth).map_err(|e| {
-            let msg = format!("Could not store session securely in OS Keychain: {e}");
-            crate::error::CoreError::InvalidState(msg)
-        })?;
+        let storage_mode = match save_auth_to_keychain(&auth) {
+            Ok(()) => "os-keychain".to_string(),
+            Err(_kc_err) => {
+                save_auth_to_private_file(&self.cache.data_dir, &auth).map_err(|e| {
+                    crate::error::CoreError::InvalidState(format!(
+                        "Could not store session securely: {e}"
+                    ))
+                })?;
+                "app-private-0600".to_string()
+            }
+        };
         let _ = self.cache.db.clear_auth_state();
-        *self.keychain_status.lock().await = "os-keychain".to_string();
+        *self.keychain_status.lock().await = storage_mode;
         *self.last_auth_error.lock().await = None;
         self.innertube.set_auth(auth).await;
         let payload = self.sync_home_taste().await?;
@@ -328,6 +354,41 @@ impl SanjeVibeCore {
             diagnostics: self.get_auth_diagnostics().await,
             ..payload
         })
+    }
+
+    /// Imports Google Takeout `watch-history.json` into local SQLite listening history.
+    pub fn import_takeout_history(&self, raw_json: &str) -> Result<usize> {
+        let songs = parse_takeout_watch_history(raw_json)
+            .map_err(crate::error::CoreError::InvalidState)?;
+        let count = songs.len();
+        for song in &songs {
+            let _ = self.cache.db.record_play(song, 120.0);
+        }
+        Ok(count)
+    }
+
+    /// Returns user-configurable Taste Preferences persisted in SQLite.
+    pub fn get_taste_preferences(&self) -> TastePreferences {
+        self.cache
+            .db
+            .get_setting("taste_preferences_json")
+            .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves user-configurable Taste Preferences into SQLite.
+    pub fn set_taste_preferences(&self, prefs: &TastePreferences) -> Result<()> {
+        let raw = serde_json::to_string(prefs)
+            .map_err(|e| crate::error::CoreError::InvalidState(e.to_string()))?;
+        self.cache.db.set_setting("taste_preferences_json", &raw)?;
+        Ok(())
+    }
+
+    /// Resets Taste Preferences back to defaults without deleting user playlists or auth.
+    pub fn reset_taste_preferences(&self) -> Result<TastePreferences> {
+        let defaults = TastePreferences::default();
+        self.set_taste_preferences(&defaults)?;
+        Ok(defaults)
     }
 
     pub async fn get_auth_diagnostics(&self) -> AuthDiagnostics {
@@ -1410,24 +1471,40 @@ impl SanjeVibeCore {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            let excluded_track_ids: HashSet<String> = cache
-                .db
-                .list_tracks()
-                .unwrap_or_default()
-                .into_iter()
+            let local_tracks = cache.db.list_tracks().unwrap_or_default();
+            let excluded_track_ids: HashSet<String> = local_tracks
+                .iter()
                 .filter(|t| t.disliked)
-                .map(|t| t.song.id)
+                .map(|t| t.song.id.clone())
                 .collect();
+            let prefs: TastePreferences = cache
+                .db
+                .get_setting("taste_preferences_json")
+                .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
+                .unwrap_or_default();
 
             let added = {
                 let mut q = queue.lock().await;
                 if q.repeat_mode != RepeatMode::Off || !autoplay_flag.load(Ordering::SeqCst) {
                     return;
                 }
+                let seed_song = q
+                    .current_track()
+                    .cloned()
+                    .unwrap_or_else(|| Song {
+                        id: seed_song_id.clone(),
+                        title: String::new(),
+                        artist: String::new(),
+                        thumbnail: None,
+                        duration: 0,
+                    });
                 let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
                 let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
-                let filtered = filter_autoplay_candidates(
+                let filtered = filter_and_rank_autoplay_candidates(
                     mix,
+                    &seed_song,
+                    &prefs,
+                    &local_tracks,
                     &queue_ids,
                     &recent_ids,
                     &excluded_track_ids,
@@ -1703,13 +1780,16 @@ impl SanjeVibeCore {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            let excluded_track_ids: HashSet<String> = cache
+            let prefs: TastePreferences = cache
                 .db
-                .list_tracks()
-                .unwrap_or_default()
-                .into_iter()
+                .get_setting("taste_preferences_json")
+                .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
+                .unwrap_or_default();
+            let local_tracks = cache.db.list_tracks().unwrap_or_default();
+            let excluded_track_ids: HashSet<String> = local_tracks
+                .iter()
                 .filter(|t| t.disliked)
-                .map(|t| t.song.id)
+                .map(|t| t.song.id.clone())
                 .collect();
 
             let next_song = {
@@ -1720,8 +1800,11 @@ impl SanjeVibeCore {
                 }
                 let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
                 let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
-                let filtered = filter_autoplay_candidates(
+                let filtered = filter_and_rank_autoplay_candidates(
                     candidates,
+                    &seed_song,
+                    &prefs,
+                    &local_tracks,
                     &queue_ids,
                     &recent_ids,
                     &excluded_track_ids,
@@ -1729,6 +1812,45 @@ impl SanjeVibeCore {
                     20,
                 );
                 if filtered.is_empty() {
+                    let fallback_q = build_language_safe_fallback_query(&seed_song, &prefs);
+                    drop(q);
+                    if let Ok(Ok(page)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        innertube.search_similar_tracks(&fallback_q, ""),
+                    )
+                    .await
+                    {
+                        let mut q2 = queue.lock().await;
+                        let q_ids2: HashSet<String> = q2.items.iter().map(|s| s.id.clone()).collect();
+                        let r_ids2: HashSet<String> = q2.recent_played_ids.iter().cloned().collect();
+                        let retry = filter_and_rank_autoplay_candidates(
+                            page,
+                            &seed_song,
+                            &prefs,
+                            &local_tracks,
+                            &q_ids2,
+                            &r_ids2,
+                            &excluded_track_ids,
+                            &excluded_artists,
+                            20,
+                        );
+                        if retry.is_empty() {
+                            return;
+                        }
+                        let start_idx = q2.items.len();
+                        for s in retry {
+                            q2.items.push(s.clone());
+                            q2.original_items.push(s);
+                        }
+                        q2.active_manual_track = None;
+                        q2.index = start_idx;
+                        q2.is_loading = true;
+                        q2.current_prepared = None;
+                        q2.next_prepared = None;
+                        q2.listened_accum_sec = 0.0;
+                        q2.play_recorded_for_current = false;
+                        return;
+                    }
                     return;
                 }
                 let start_idx = q.items.len();

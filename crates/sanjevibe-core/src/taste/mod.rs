@@ -3,7 +3,301 @@ use crate::models::{
     PageRef, RefKind, Song, TasteProfile, TrackRecord,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Detected primary language of a track from Unicode script ranges and artist/title tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackLanguage {
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Hindi,
+    English,
+    Unknown,
+}
+
+impl TrackLanguage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrackLanguage::Tamil => "tamil",
+            TrackLanguage::Telugu => "telugu",
+            TrackLanguage::Kannada => "kannada",
+            TrackLanguage::Malayalam => "malayalam",
+            TrackLanguage::Hindi => "hindi",
+            TrackLanguage::English => "english",
+            TrackLanguage::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_lowercase().as_str() {
+            "tamil" | "ta" => TrackLanguage::Tamil,
+            "telugu" | "te" => TrackLanguage::Telugu,
+            "kannada" | "kn" => TrackLanguage::Kannada,
+            "malayalam" | "ml" => TrackLanguage::Malayalam,
+            "hindi" | "hi" => TrackLanguage::Hindi,
+            "english" | "en" => TrackLanguage::English,
+            _ => TrackLanguage::Unknown,
+        }
+    }
+}
+
+/// Era / vibe preference controlling whether 90s/retro/classic tracks are suppressed or allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EraPreference {
+    #[default]
+    Modern,
+    Balanced,
+    Classic,
+}
+
+/// Persistent user-configurable Taste & Autoplay preferences stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TastePreferences {
+    pub preferred_languages: Vec<String>,
+    pub era_preference: EraPreference,
+    pub lock_autoplay_language: bool,
+    pub auto_follow_session_language: bool,
+}
+
+impl Default for TastePreferences {
+    fn default() -> Self {
+        Self {
+            preferred_languages: Vec::new(),
+            era_preference: EraPreference::Modern,
+            lock_autoplay_language: true,
+            auto_follow_session_language: true,
+        }
+    }
+}
+
+/// Detects track language deterministically from Unicode script ranges first, then artist/title tokens.
+pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
+    let combined = format!("{title} {artist}");
+    for ch in combined.chars() {
+        match ch as u32 {
+            0x0B80..=0x0BFF => return TrackLanguage::Tamil,
+            0x0C00..=0x0C7F => return TrackLanguage::Telugu,
+            0x0C80..=0x0CFF => return TrackLanguage::Kannada,
+            0x0D00..=0x0D7F => return TrackLanguage::Malayalam,
+            0x0900..=0x097F => return TrackLanguage::Hindi,
+            _ => {}
+        }
+    }
+    let hay = combined.to_lowercase();
+    const TAMIL_TOKENS: &[&str] = &[
+        "tamil", "kollywood", "anirudh", "sai abhyankkar", "yuvan", "ilaiyaraaja",
+        "harris jayaraj", "g.v. prakash", "gv prakash", "santhosh narayanan",
+        "sid sriram", "dhanush", "a.r. rahman", "ar rahman", "shashaa tirupati",
+        "pradeep kumar", "leon james", "sean roldan", "vijay antony", "hiphop tamizha",
+        "oorum blood", "aasa kooda", "pavazha malli", "radhimaa", "katchi sera",
+        "jailer", "leo", "vikram", "kaithi", "master", "varisu", "vettaiyan",
+        "deva", "karthik", "chinmayi", "andrea jeremiah", "saindhavi",
+    ];
+    if TAMIL_TOKENS.iter().any(|t| hay.contains(t)) {
+        return TrackLanguage::Tamil;
+    }
+    const HINDI_TOKENS: &[&str] = &[
+        "hindi", "bollywood", "arijit", "pritam", "kishore kumar", "lata mangeshkar",
+        "mohammed rafi", "mukesh", "kumar sanu", "udit narayan", "alka yagnik",
+        "sonu nigam", "shreya ghoshal", "sunidhi chauhan", "neha kakkar", "badshah",
+        "diljit", "jubin nautiyal", "atif aslam", "vishal-shekhar", "shankar-ehsaan-loy",
+        "amit trivedi", "r.d. burman", "rd burman", "qawwali", "mehfil", "ishq",
+        "tum hi ho", "khamoshiyan", "tujhe dekha", "pehla nasha", "lag ja gale",
+        "aashiqui", "pyaar", "dil hai", "tere naam", "zindagi", "mohabbat",
+    ];
+    if HINDI_TOKENS.iter().any(|t| hay.contains(t)) {
+        return TrackLanguage::Hindi;
+    }
+    const TELUGU_TOKENS: &[&str] = &[
+        "telugu", "tollywood", "devi sri prasad", "thaman", "keeravani", "arm",
+        "ram miriyala", "mangli", "pushpa", "rrr", "devara",
+    ];
+    if TELUGU_TOKENS.iter().any(|t| hay.contains(t)) {
+        return TrackLanguage::Telugu;
+    }
+    const KANNADA_TOKENS: &[&str] = &[
+        "kannada", "sandalwood", "ravi basrur", "charan raj", "raghu dixit",
+        "sanjith hegde", "kgf", "kantara", "vijay prakash",
+    ];
+    if KANNADA_TOKENS.iter().any(|t| hay.contains(t)) {
+        return TrackLanguage::Kannada;
+    }
+    const MALAYALAM_TOKENS: &[&str] = &[
+        "malayalam", "mollywood", "sushin shyam", "jakes bejoy", "hesham abdul",
+        "vineeth sreenivasan", "k.s. chithra", "yesudas", "aavesham", "premam",
+    ];
+    if MALAYALAM_TOKENS.iter().any(|t| hay.contains(t)) {
+        return TrackLanguage::Malayalam;
+    }
+    TrackLanguage::Unknown
+}
+
+/// Returns `true` when title/subtitle clearly represents 60s–90s, old, retro, evergreen, or classic music.
+pub fn is_retro_or_classic_text(text: &str) -> bool {
+    let hay = text.to_lowercase();
+    const RETRO_TOKENS: &[&str] = &[
+        "90s", "90's", "80s", "80's", "70s", "70's", "60s", "60's",
+        "1990", "1991", "1992", "1993", "1994", "1995", "1996", "1997", "1998", "1999",
+        "1980", "1981", "1982", "1983", "1984", "1985", "1986", "1987", "1988", "1989",
+        "1970", "1975", "1960", "1965",
+        "retro", "oldies", "old hindi", "old romantic", "classic", "evergreen",
+        "golden era", "nostalgia", "vintage", "mehfil", "qawwali",
+        "kishore kumar", "lata mangeshkar", "mohammed rafi", "mukesh", "rd burman",
+        "r.d. burman", "purani yaadein", "purane geet",
+    ];
+    RETRO_TOKENS.iter().any(|t| hay.contains(t))
+}
+
+/// Builds a language- and era-safe fallback search query strictly from the seed song.
+pub fn build_language_safe_fallback_query(seed: &Song, prefs: &TastePreferences) -> String {
+    let lang = detect_track_language(&seed.title, &seed.artist);
+    let lang_label = match lang {
+        TrackLanguage::Unknown => prefs
+            .preferred_languages
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or(""),
+        other => other.as_str(),
+    };
+    let era_word = match prefs.era_preference {
+        EraPreference::Modern => "latest",
+        EraPreference::Balanced => "",
+        EraPreference::Classic => "classic",
+    };
+    let artist = split_artists(&seed.artist)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| seed.artist.clone());
+    [artist.as_str(), lang_label, era_word, "songs"]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Deterministic AutoPlay filter + reranker enforcing:
+/// 1. Strict language lock (e.g. modern Tamil session rejects Hindi/unrelated tracks).
+/// 2. Era preference (Modern suppresses 90s/retro/old/classic/evergreen unless explicitly liked).
+/// 3. Exclusions, last-30 dedup, and `< 20s` skip cooldown penalties.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_rank_autoplay_candidates(
+    candidates: Vec<Song>,
+    seed_song: &Song,
+    prefs: &TastePreferences,
+    local_tracks: &[TrackRecord],
+    current_queue_ids: &HashSet<String>,
+    recent_played_ids: &HashSet<String>,
+    excluded_track_ids: &HashSet<String>,
+    excluded_artist_names: &HashSet<String>,
+    limit: usize,
+) -> Vec<Song> {
+    let excl_artists_lower: HashSet<String> = excluded_artist_names
+        .iter()
+        .map(|a| a.trim().to_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    let preferred_langs: HashSet<TrackLanguage> = prefs
+        .preferred_languages
+        .iter()
+        .map(|l| TrackLanguage::from_tag(l))
+        .filter(|l| *l != TrackLanguage::Unknown)
+        .collect();
+
+    let seed_lang = detect_track_language(&seed_song.title, &seed_song.artist);
+    let active_lang = if prefs.auto_follow_session_language && seed_lang != TrackLanguage::Unknown {
+        seed_lang
+    } else {
+        TrackLanguage::Unknown
+    };
+
+    let by_id: HashMap<&str, &TrackRecord> = local_tracks
+        .iter()
+        .map(|t| (t.song.id.as_str(), t))
+        .collect();
+
+    let seed_primary_artist = split_artists(&seed_song.artist)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+
+    let mut seen = HashSet::new();
+    let mut scored: Vec<(f64, Song)> = Vec::new();
+
+    for song in candidates {
+        if current_queue_ids.contains(&song.id)
+            || recent_played_ids.contains(&song.id)
+            || is_song_excluded(&song, excluded_track_ids, &excl_artists_lower)
+            || !seen.insert(song.id.clone())
+        {
+            continue;
+        }
+
+        let cand_lang = detect_track_language(&song.title, &song.artist);
+        let rec = by_id.get(song.id.as_str()).copied();
+        let is_liked = rec.is_some_and(|r| r.liked);
+        let is_short_skipped = rec.is_some_and(|r| r.skip_count > 0 && r.listened_seconds < 20.0);
+
+        // 1. Hard language lock when session language is known (never jump Tamil -> Hindi!)
+        if prefs.lock_autoplay_language
+            && active_lang != TrackLanguage::Unknown
+            && cand_lang != TrackLanguage::Unknown
+            && cand_lang != active_lang
+            && !preferred_langs.contains(&cand_lang)
+        {
+            continue;
+        }
+
+        // 2. Era suppression: Modern suppresses 90s/80s/retro/old/classic unless explicitly liked
+        let hay = format!("{} {}", song.title, song.artist);
+        if prefs.era_preference == EraPreference::Modern
+            && is_retro_or_classic_text(&hay)
+            && !is_liked
+        {
+            continue;
+        }
+
+        let mut score = 0.0;
+        if active_lang != TrackLanguage::Unknown && cand_lang == active_lang {
+            score += 10.0;
+        } else if preferred_langs.contains(&cand_lang) {
+            score += 6.0;
+        }
+        if is_liked {
+            score += 4.0;
+        }
+        if let Some(r) = rec {
+            score += (r.play_count as f64 * 0.6).min(3.0);
+            if r.skip_count > 0 {
+                score -= (r.skip_count as f64 * 3.0).min(12.0);
+            }
+        }
+        if is_short_skipped {
+            score -= 10.0;
+        }
+        // Slight diversity nudge so radio blends similar artists rather than spamming one artist
+        let cand_primary_artist = split_artists(&song.artist)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        if !seed_primary_artist.is_empty() && cand_primary_artist == seed_primary_artist {
+            score -= 0.5;
+        }
+
+        scored.push((score, song));
+    }
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(limit).map(|(_, s)| s).collect()
+}
 
 /// Builds a weighted `TasteProfile` from local SQLite listening records, optional authenticated
 /// InnerTube history tracks, and explicitly excluded artist names.
@@ -809,6 +1103,178 @@ mod tests {
         assert_eq!(featured.source, FeaturedSource::HomePersonalized);
         assert_eq!(featured.title, "Tamil Indie Essentials");
         assert!(featured.page_ref.is_some());
+    }
+
+    #[test]
+    fn modern_tamil_autoplay_strictly_rejects_90s_hindi_and_keeps_modern_tamil() {
+        let seed = Song {
+            id: "ta_seed".into(),
+            title: "Oorum Blood".into(),
+            artist: "Sai Abhyankkar".into(),
+            thumbnail: None,
+            duration: 210,
+        };
+        let candidates = vec![
+            Song {
+                id: "hi_90s".into(),
+                title: "Tujhe Dekha To (90s Classic)".into(),
+                artist: "Kumar Sanu, Lata Mangeshkar".into(),
+                thumbnail: None,
+                duration: 300,
+            },
+            Song {
+                id: "hi_old".into(),
+                title: "Lag Ja Gale".into(),
+                artist: "Lata Mangeshkar".into(),
+                thumbnail: None,
+                duration: 260,
+            },
+            Song {
+                id: "ta_mod_1".into(),
+                title: "Hukum".into(),
+                artist: "Anirudh Ravichander".into(),
+                thumbnail: None,
+                duration: 205,
+            },
+            Song {
+                id: "ta_mod_2".into(),
+                title: "ஆசை கூட (Tamil Indie)".into(),
+                artist: "Sai Abhyankkar".into(),
+                thumbnail: None,
+                duration: 220,
+            },
+        ];
+        let prefs = TastePreferences::default(); // Modern + lock_autoplay_language + auto_follow_session_language
+        let out = filter_and_rank_autoplay_candidates(
+            candidates,
+            &seed,
+            &prefs,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        );
+        let ids: Vec<&str> = out.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["ta_mod_1", "ta_mod_2"]);
+        let q = build_language_safe_fallback_query(&seed, &prefs);
+        assert!(q.contains("tamil"), "fallback query must carry tamil: {q}");
+        assert!(q.contains("latest"), "fallback query must carry latest: {q}");
+    }
+
+    #[test]
+    fn short_skipped_track_is_downranked_below_unskipped_same_language_track() {
+        let seed = Song {
+            id: "ta_seed".into(),
+            title: "Radhimaa".into(),
+            artist: "Sai Abhyankkar".into(),
+            thumbnail: None,
+            duration: 200,
+        };
+        let mut skipped = make_track("ta_skip", "Aasa Kooda", "Sai Abhyankkar", 1, false);
+        skipped.liked = false;
+        skipped.skip_count = 2;
+        skipped.listened_seconds = 9.0; // < 20s skip!
+
+        let candidates = vec![
+            skipped.song.clone(),
+            Song {
+                id: "ta_fresh".into(),
+                title: "Badass (From Leo)".into(),
+                artist: "Anirudh Ravichander".into(),
+                thumbnail: None,
+                duration: 230,
+            },
+        ];
+        let out = filter_and_rank_autoplay_candidates(
+            candidates,
+            &seed,
+            &TastePreferences::default(),
+            &[skipped],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(out[0].id, "ta_fresh");
+    }
+
+    #[test]
+    fn modern_era_suppresses_retro_tamil_unless_liked() {
+        let seed = Song {
+            id: "ta_seed".into(),
+            title: "Hukum".into(),
+            artist: "Anirudh Ravichander".into(),
+            thumbnail: None,
+            duration: 210,
+        };
+        let candidates = vec![
+            Song {
+                id: "ta_retro".into(),
+                title: "90s Evergreen Tamil Classics".into(),
+                artist: "Ilaiyaraaja".into(),
+                thumbnail: None,
+                duration: 260,
+            },
+            Song {
+                id: "ta_now".into(),
+                title: "Manasilaayo".into(),
+                artist: "Anirudh Ravichander".into(),
+                thumbnail: None,
+                duration: 220,
+            },
+        ];
+        let out = filter_and_rank_autoplay_candidates(
+            candidates,
+            &seed,
+            &TastePreferences::default(),
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "ta_now");
+    }
+
+    #[test]
+    fn takeout_watch_history_and_private_auth_file_roundtrip() {
+        use crate::innertube::auth::{
+            clear_auth_from_private_file, load_auth_from_private_file,
+            parse_takeout_watch_history, save_auth_to_private_file,
+        };
+        use crate::models::LocalAuthState;
+
+        let raw = r#"[
+          {"title":"Watched Oorum Blood","titleUrl":"https://www.youtube.com/watch?v=abc123XYZ01","subtitles":[{"name":"Sai Abhyankkar - Topic"}]},
+          {"title":"Watched Oorum Blood","titleUrl":"https://www.youtube.com/watch?v=abc123XYZ01","subtitles":[{"name":"Sai Abhyankkar - Topic"}]},
+          {"title":"Watched a video that has been removed","titleUrl":"https://www.youtube.com/watch?v=dead0000001"}
+        ]"#;
+        let parsed = parse_takeout_watch_history(raw).expect("takeout parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "abc123XYZ01");
+        assert_eq!(parsed[0].title, "Oorum Blood");
+        assert_eq!(parsed[0].artist, "Sai Abhyankkar");
+
+        let dir = std::env::temp_dir().join(format!("sv-auth-test-{}", std::process::id()));
+        let state = LocalAuthState {
+            cookie: Some("SAPISID=test; SID=xyz".into()),
+            visitor_data: None,
+            data_sync_id: None,
+            account_name: Some("Skanda".into()),
+            auth_user: Some("0".into()),
+            page_id: None,
+        };
+        save_auth_to_private_file(&dir, &state).expect("save private auth");
+        let loaded = load_auth_from_private_file(&dir).expect("load private auth");
+        assert_eq!(loaded.account_name.as_deref(), Some("Skanda"));
+        clear_auth_from_private_file(&dir);
+        assert!(load_auth_from_private_file(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

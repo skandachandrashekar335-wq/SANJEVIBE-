@@ -114,6 +114,63 @@ def patch_gradle(gradle_path: pathlib.Path, version_code: int, version_name: str
     gradle_path.write_text(text, encoding="utf-8")
 
 
+def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
+    """Configure edge-to-edge dark Nocturnal Sonic status/nav bars so there is zero black top band."""
+    res_dir = android_dir / "app" / "src" / "main" / "res"
+    for xml_name in ("values/themes.xml", "values-night/themes.xml"):
+        theme_path = res_dir / xml_name
+        if not theme_path.exists():
+            continue
+        text = theme_path.read_text(encoding="utf-8")
+        if "android:statusBarColor" not in text and "</style>" in text:
+            inject = (
+                '        <item name="android:statusBarColor">#0B0F14</item>\n'
+                '        <item name="android:navigationBarColor">#0B0F14</item>\n'
+                '        <item name="android:windowBackground">#0B0F14</item>\n'
+                '        <item name="android:windowLightStatusBar">false</item>\n'
+                '        <item name="android:windowLightNavigationBar">false</item>\n'
+                "    </style>"
+            )
+            text = text.replace("</style>", inject, 1)
+            theme_path.write_text(text, encoding="utf-8")
+
+    kt_files = list((android_dir / "app" / "src" / "main" / "java").rglob("MainActivity.kt"))
+    for kt in kt_files:
+        text = kt.read_text(encoding="utf-8")
+        if "statusBarColor" in text or "WindowCompat" in text:
+            continue
+        imports = (
+            "import android.graphics.Color\n"
+            "import android.os.Bundle\n"
+            "import androidx.core.view.WindowCompat\n"
+        )
+        if "package " in text:
+            lines = text.splitlines(keepends=True)
+            out = []
+            inserted = False
+            for line in lines:
+                out.append(line)
+                if not inserted and line.startswith("package "):
+                    out.append(imports)
+                    inserted = True
+            text = "".join(out)
+        override_block = (
+            "\n  override fun onCreate(savedInstanceState: Bundle?) {\n"
+            "    super.onCreate(savedInstanceState)\n"
+            "    WindowCompat.setDecorFitsSystemWindows(window, true)\n"
+            "    window.statusBarColor = Color.parseColor(\"#0B0F14\")\n"
+            "    window.navigationBarColor = Color.parseColor(\"#0B0F14\")\n"
+            "    val controller = WindowCompat.getInsetsController(window, window.decorView)\n"
+            "    controller.isAppearanceLightStatusBars = false\n"
+            "    controller.isAppearanceLightNavigationBars = false\n"
+            "  }\n"
+        )
+        if text.rstrip().endswith("}"):
+            idx = text.rfind("}")
+            text = text[:idx] + override_block + "}\n"
+            kt.write_text(text, encoding="utf-8")
+
+
 def audit_manifest(manifest_path: pathlib.Path) -> list[str]:
     tree = ET.parse(manifest_path)
     root = tree.getroot()
@@ -201,6 +258,7 @@ def main() -> int:
         return 1
 
     patch_gradle(gradle_path, args.version_code, args.version_name)
+    patch_themes_and_activity(android_dir)
     perms = audit_manifest(manifest_path)
     print(f"Patched {gradle_path} (compileSdk=36, targetSdk=35, versionCode={args.version_code}, versionName={args.version_name})")
     print(f"Audited {manifest_path} permissions: {perms}")

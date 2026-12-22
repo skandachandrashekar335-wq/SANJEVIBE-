@@ -115,6 +115,117 @@ pub fn cookie_key_names(cookie_header: &str) -> Vec<String> {
     names
 }
 
+/// Persists `LocalAuthState` in an app-private `0600` file for platforms without a desktop
+/// `keyring` daemon (e.g., Android app sandbox). Never logs secret values.
+pub fn save_auth_to_private_file(
+    app_dir: &std::path::Path,
+    state: &LocalAuthState,
+) -> std::result::Result<(), String> {
+    std::fs::create_dir_all(app_dir)
+        .map_err(|e| format!("Failed to create app-private auth directory: {e}"))?;
+    let path = app_dir.join(".ytmusic_session.json");
+    let json = serde_json::to_string(state).map_err(|e| format!("Auth serialize failed: {e}"))?;
+    let tmp = app_dir.join(".ytmusic_session.json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("Auth write failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Auth commit failed: {e}"))?;
+    Ok(())
+}
+
+/// Loads `LocalAuthState` from the app-private file if present. Degrades cleanly on errors.
+pub fn load_auth_from_private_file(app_dir: &std::path::Path) -> Option<LocalAuthState> {
+    let path = app_dir.join(".ytmusic_session.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<LocalAuthState>(&raw).ok()
+}
+
+/// Removes the app-private session file on sign-out.
+pub fn clear_auth_from_private_file(app_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(app_dir.join(".ytmusic_session.json"));
+    let _ = std::fs::remove_file(app_dir.join(".ytmusic_session.json.tmp"));
+}
+
+/// Parses Google Takeout `watch-history.json` (YouTube / YouTube Music) into deduplicated `Song`
+/// records so users can seed real listening history locally in one tap.
+pub fn parse_takeout_watch_history(raw_json: &str) -> std::result::Result<Vec<crate::models::Song>, String> {
+    let arr: Vec<Value> = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Invalid Takeout watch-history.json: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut songs = Vec::new();
+    for item in arr {
+        let url = item
+            .get("titleUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let Some(vid) = extract_video_id_from_url(url) else {
+            continue;
+        };
+        if !seen.insert(vid.clone()) {
+            continue;
+        }
+        let raw_title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        let title = raw_title
+            .strip_prefix("Watched ")
+            .or_else(|| raw_title.strip_prefix("Listened to "))
+            .unwrap_or(raw_title)
+            .trim();
+        if title.is_empty() || title == "a video that has been removed" {
+            continue;
+        }
+        let artist = item
+            .get("subtitles")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|o| o.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown Artist")
+            .trim()
+            .strip_suffix(" - Topic")
+            .unwrap_or_else(|| {
+                item.get("subtitles")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown Artist")
+                    .trim()
+            })
+            .to_string();
+        songs.push(crate::models::Song {
+            id: vid,
+            title: title.to_string(),
+            artist,
+            thumbnail: None,
+            duration: 0,
+        });
+    }
+    Ok(songs)
+}
+
+fn extract_video_id_from_url(url: &str) -> Option<String> {
+    if !url.contains("youtube.com") && !url.contains("youtu.be") {
+        return None;
+    }
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("v=") {
+            let clean = v.trim();
+            if !clean.is_empty() && clean.len() <= 20 && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Persists `LocalAuthState` into the OS keychain (`macOS Keychain` / `Windows Credential Manager`
 /// / Secret Service). Returns `Ok(())` on success or a descriptive error message on failure.
 #[cfg(all(not(test), not(target_os = "android")))]

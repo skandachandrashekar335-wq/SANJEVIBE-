@@ -221,7 +221,7 @@ export function MobileHome({
                   key={song.id}
                   type="button"
                   onClick={() => onPlaySong(song, quickPickSongs, quickPickSongs.indexOf(song))}
-                  className="flex min-h-[52px] items-center gap-2.5 overflow-hidden rounded-[8px] border border-white/[0.06] bg-[#131922] pr-2 text-left active:bg-[#161E29]"
+                  className="flex min-h-[52px] min-w-0 items-center gap-2.5 overflow-hidden rounded-[8px] border border-white/[0.06] bg-[#131922] pr-2 text-left active:bg-[#161E29]"
                 >
                   <ArtworkImage
                     src={song.thumbnail}
@@ -229,11 +229,25 @@ export function MobileHome({
                     alt={song.title}
                     className="h-12 w-12 shrink-0 object-cover"
                   />
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[#F4F6F9]">
+                  <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-[1.4] text-[#F4F6F9]">
                     {song.title}
                   </span>
                 </button>
               ))}
+              {quickPickSongs.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate("explore")}
+                  className="flex min-h-[52px] min-w-0 items-center gap-2.5 overflow-hidden rounded-[8px] border border-white/[0.06] bg-[#131922] pr-2 text-left active:bg-[#161E29]"
+                >
+                  <span className="flex h-12 w-12 shrink-0 items-center justify-center bg-[#15242B] text-[#3B82F6]">
+                    <Compass className="h-5 w-5" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-[1.4] text-[#F4F6F9]">
+                    Explore Music
+                  </span>
+                </button>
+              )}
             </div>
           )}
 

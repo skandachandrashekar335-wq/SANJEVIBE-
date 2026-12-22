@@ -84,6 +84,36 @@ async fn get_autoplay_similar_songs(state: State<'_, AppState>) -> Result<bool, 
 }
 
 #[tauri::command]
+async fn get_taste_preferences(
+    state: State<'_, AppState>,
+) -> Result<sanjevibe_core::taste::TastePreferences, String> {
+    Ok(state.core.get_taste_preferences())
+}
+
+#[tauri::command]
+async fn set_taste_preferences(
+    state: State<'_, AppState>,
+    prefs: sanjevibe_core::taste::TastePreferences,
+) -> Result<(), String> {
+    state.core.set_taste_preferences(&prefs).map_err(map_err)
+}
+
+#[tauri::command]
+async fn reset_taste_preferences(
+    state: State<'_, AppState>,
+) -> Result<sanjevibe_core::taste::TastePreferences, String> {
+    state.core.reset_taste_preferences().map_err(map_err)
+}
+
+#[tauri::command]
+async fn import_takeout_history(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<usize, String> {
+    state.core.import_takeout_history(&raw_json).map_err(map_err)
+}
+
+#[tauri::command]
 async fn set_repeat_mode(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1018,6 +1048,10 @@ pub fn run() {
             explore_personalized,
             set_autoplay_similar_songs,
             get_autoplay_similar_songs,
+            get_taste_preferences,
+            set_taste_preferences,
+            reset_taste_preferences,
+            import_takeout_history,
             set_repeat_mode,
             toggle_shuffle,
             set_brand_account_page_id,

@@ -25,6 +25,7 @@ pub struct PreparedAudio {
 /// Coordinates local compressed cache, offline downloads, parallel range fetching,
 /// SQLite library persistence, and one-time beat/silence analysis caching.
 pub struct CacheManager {
+    pub data_dir: std::path::PathBuf,
     pub db: Arc<LibraryDb>,
     pub lru: CacheLru,
     http: reqwest::Client,
@@ -42,6 +43,7 @@ impl CacheManager {
             .timeout(std::time::Duration::from_secs(45))
             .build()?;
         Ok(Self {
+            data_dir: root.to_path_buf(),
             db,
             lru,
             http,

@@ -2,6 +2,18 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.3.0] - 2026-12-22
+
+### Fixed
+- **Android Blank Top Black Bar:** Eliminated double safe-area top padding (removed global `padding-top: env(safe-area-inset-top)` from `src/index.css`) and configured matching `#0B0F14` status/nav bar colors in Android `themes.xml` and `MainActivity.kt` via `scripts/configure-android-release.py`.
+- **Android Auth Persistence & Real Signed-Out State:** Added app-private `0600` session storage (`.ytmusic_session.json`) in `sanjevibe-core` so YouTube Music sessions persist on Android (fixing the hard failure in `import_ytmusic_session` where desktop `keyring` is unavailable). Replaced the fake signed-out `"S"` avatar in `MobileShell.tsx` with a real `User` icon and green sync badge when authenticated.
+- **Strict Language + Era Taste & AutoPlay Engine:** Added Unicode script + artist/token language detection (`Tamil`, `Telugu`, `Kannada`, `Malayalam`, `Hindi`, `English`), `EraPreference` (`Modern` / `Balanced` / `Classic`), hard language locking (so modern Tamil sessions never jump to 90s Hindi), `< 20s` skip cooldown penalties, and language-safe fallback search queries.
+- **Google Takeout Importer:** Added `parse_takeout_watch_history` and `import_takeout_history` IPC + mobile `Tools -> Smart Mix & Taste` importer for `watch-history.json`.
+
+### Added
+- **Smart Mix & Taste Controls:** Preferred Languages multi-select chips, Era Preference selector, `Lock AutoPlay to current language` toggle, `Reset` button, and Takeout `watch-history.json` import inside `MobileTools.tsx`.
+- Bumped Android `versionCode` to `8` and version manifests to `1.3.0`.
+
 ## [1.2.1] - 2026-12-22
 
 ### Fixed

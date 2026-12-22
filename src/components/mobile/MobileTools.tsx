@@ -17,15 +17,27 @@ import {
   UserCheck,
   Volume2,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useDownloadStore } from "../../lib/downloads-store";
-import type {
-  AuthDiagnostics,
-  MixerConfig,
-  TasteProfile,
+import {
+  isTauriRuntime,
+  sanjeVibeApi,
+  type AuthDiagnostics,
+  type EraPreference,
+  type MixerConfig,
+  type TastePreferences,
+  type TasteProfile,
 } from "../../lib/sanjevibe-api";
 import type { FirebaseTasteUser } from "../../lib/firebase";
 import { formatBytes, type MobileRoute } from "./types";
+
+const LANG_OPTIONS = ["tamil", "english", "hindi", "telugu", "kannada", "malayalam"];
+const DEFAULT_TASTE_PREFS: TastePreferences = {
+  preferredLanguages: [],
+  eraPreference: "modern",
+  lockAutoplayLanguage: true,
+  autoFollowSessionLanguage: true,
+};
 
 interface MobileToolsProps {
   mixerConfig: MixerConfig;
@@ -60,6 +72,23 @@ export function MobileTools({
   );
 
   const ytSynced = Boolean(authDiagnostics?.sessionValid);
+  const [tastePrefs, setTastePrefs] = useState<TastePreferences>(DEFAULT_TASTE_PREFS);
+  const [takeoutStatus, setTakeoutStatus] = useState<string | null>(null);
+  const takeoutRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void sanjeVibeApi
+      .getTastePreferences()
+      .then(setTastePrefs)
+      .catch(() => {});
+  }, []);
+
+  const updateTastePrefs = (next: TastePreferences) => {
+    setTastePrefs(next);
+    if (!isTauriRuntime()) return;
+    void sanjeVibeApi.setTastePreferences(next).catch(() => {});
+  };
 
   return (
     <div className="space-y-4 px-4 pb-6 pt-3">
@@ -166,6 +195,163 @@ export function MobileTools({
             <ChevronRight className="h-3.5 w-3.5 text-[#8896AA]" />
           </button>
         </div>
+      </section>
+
+      {/* Smart Mix & Taste Controls */}
+      <section className="space-y-3 rounded-[12px] border border-white/[0.06] bg-[#131922] p-3.5">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-[14px] font-semibold text-[#F4F6F9]">
+              Smart Mix & Taste
+            </h3>
+            <p className="text-[11px] text-[#8896AA]">
+              Controls AutoPlay language lock, era, & history
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              updateTastePrefs(DEFAULT_TASTE_PREFS);
+              if (isTauriRuntime()) {
+                void sanjeVibeApi.resetTastePreferences().catch(() => {});
+              }
+            }}
+            className="text-[11px] font-medium text-[#3B82F6]"
+          >
+            Reset
+          </button>
+        </div>
+
+        {/* Preferred Languages */}
+        <div>
+          <p className="mb-1.5 text-[11px] font-medium text-[#94A3B8]">
+            Preferred Languages
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {LANG_OPTIONS.map((lang) => {
+              const selected = tastePrefs.preferredLanguages.includes(lang);
+              return (
+                <button
+                  key={lang}
+                  type="button"
+                  onClick={() => {
+                    const nextLangs = selected
+                      ? tastePrefs.preferredLanguages.filter((l) => l !== lang)
+                      : [...tastePrefs.preferredLanguages, lang];
+                    updateTastePrefs({
+                      ...tastePrefs,
+                      preferredLanguages: nextLangs,
+                    });
+                  }}
+                  className={`min-h-[32px] rounded-full px-3 text-[12px] capitalize ${
+                    selected
+                      ? "bg-[#3B82F6] font-semibold text-white"
+                      : "bg-[#161E29] text-[#94A3B8]"
+                  }`}
+                >
+                  {lang}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Era Preference */}
+        <div>
+          <p className="mb-1.5 text-[11px] font-medium text-[#94A3B8]">
+            Era Preference
+          </p>
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["modern", "Modern"],
+                ["balanced", "Balanced"],
+                ["classic", "Retro"],
+              ] as Array<[EraPreference, string]>
+            ).map(([era, label]) => (
+              <button
+                key={era}
+                type="button"
+                onClick={() =>
+                  updateTastePrefs({ ...tastePrefs, eraPreference: era })
+                }
+                className={`min-h-[34px] rounded-[8px] text-[12px] font-medium ${
+                  tastePrefs.eraPreference === era
+                    ? "bg-[#3B82F6] text-white"
+                    : "bg-[#161E29] text-[#94A3B8]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Lock AutoPlay Language toggle */}
+        <button
+          type="button"
+          onClick={() =>
+            updateTastePrefs({
+              ...tastePrefs,
+              lockAutoplayLanguage: !tastePrefs.lockAutoplayLanguage,
+            })
+          }
+          className="flex w-full items-center justify-between rounded-[10px] bg-[#161E29] px-3 py-2.5 text-left"
+        >
+          <div className="min-w-0 pr-2">
+            <p className="text-[13px] font-medium text-[#F4F6F9]">
+              Lock AutoPlay to current language
+            </p>
+            <p className="text-[11px] text-[#8896AA]">
+              Prevents Tamil sessions jumping to Hindi
+            </p>
+          </div>
+          <span
+            className={`h-6 w-11 shrink-0 rounded-full p-0.5 ${
+              tastePrefs.lockAutoplayLanguage ? "bg-[#3B82F6]" : "bg-[#202633]"
+            }`}
+          >
+            <span
+              className={`block h-5 w-5 rounded-full bg-white transition-transform ${
+                tastePrefs.lockAutoplayLanguage
+                  ? "translate-x-5"
+                  : "translate-x-0"
+              }`}
+            />
+          </span>
+        </button>
+
+        {/* Google Takeout watch-history.json importer */}
+        <button
+          type="button"
+          onClick={() => takeoutRef.current?.click()}
+          className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[10px] border border-white/[0.08] bg-[#161E29] text-[12px] font-medium text-[#F4F6F9]"
+        >
+          <FileSpreadsheet className="h-3.5 w-3.5 text-[#3B82F6]" />
+          Import Google Takeout watch-history.json
+        </button>
+        <input
+          ref={takeoutRef}
+          type="file"
+          accept="application/json,.json"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (!f || !isTauriRuntime()) return;
+            void f.text().then(async (raw) => {
+              try {
+                const count = await sanjeVibeApi.importTakeoutHistory(raw);
+                setTakeoutStatus(`Imported ${count} tracks from Takeout history.`);
+              } catch (err: unknown) {
+                setTakeoutStatus(err instanceof Error ? err.message : String(err));
+              }
+            });
+          }}
+        />
+        {takeoutStatus && (
+          <p className="text-[11px] text-[#94A3B8]">{takeoutStatus}</p>
+        )}
       </section>
 
       {/* Listening Activity (real taste data) */}

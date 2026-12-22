@@ -10,6 +10,7 @@ import {
   Play,
   Search,
   SlidersHorizontal,
+  User,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ArtworkImage } from "../ArtworkImage";
@@ -141,19 +142,25 @@ export function MobileShell(props: MobileShellProps) {
     return props.tracks.some((t) => t.song.id === id && t.liked);
   }, [props.playback.track?.id, props.tracks]);
 
+  const isAuthenticated = Boolean(
+    props.authDiagnostics?.sessionValid || props.firebaseUser
+  );
+
   const userInitials = useMemo(() => {
+    if (!isAuthenticated) return null;
     const label =
       props.firebaseUser?.displayName ||
       props.authDiagnostics?.accountLabel ||
       props.firebaseUser?.email ||
-      "SV";
-    return label
+      "";
+    const chars = label
       .split(/[\s@._-]+/)
       .filter(Boolean)
       .slice(0, 2)
       .map((s) => s[0]?.toUpperCase() ?? "")
-      .join("") || "SV";
-  }, [props.firebaseUser, props.authDiagnostics?.accountLabel]);
+      .join("");
+    return chars || "YT";
+  }, [isAuthenticated, props.firebaseUser, props.authDiagnostics?.accountLabel]);
 
   const showMiniPlayer = Boolean(props.playback.track) && !keyboardOpen;
 
@@ -171,8 +178,8 @@ export function MobileShell(props: MobileShellProps) {
         appearance.reducedMotion ? "sv-reduced-motion" : ""
       }`}
     >
-      {/* Sticky Translucent Top Header */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/90 px-4 pb-2.5 pt-[calc(10px+env(safe-area-inset-top,0px))] backdrop-blur-md">
+      {/* Sticky Translucent Top Header — sits flush below native status bar (#0B0F14) */}
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/95 px-4 py-2.5 backdrop-blur-md">
         <button
           type="button"
           onClick={() => switchTab("home")}
@@ -187,16 +194,29 @@ export function MobileShell(props: MobileShellProps) {
         </button>
 
         <div className="flex items-center gap-1">
-          <WhatsNewPopover currentVersion="1.2.1" />
+          <WhatsNewPopover currentVersion="1.3.0" />
           <button
             type="button"
-            aria-label="Account & Settings"
+            aria-label={
+              isAuthenticated
+                ? "YouTube Music synced — Account & Settings"
+                : "Sign in to sync YouTube Music"
+            }
             onClick={props.onOpenAuthModal}
-            className="flex h-10 w-10 items-center justify-center rounded-full"
+            className="relative flex h-10 w-10 items-center justify-center rounded-full"
           >
-            <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#161E29] text-[12px] font-semibold text-[#F4F6F9]">
-              {userInitials}
-            </span>
+            {isAuthenticated && userInitials ? (
+              <>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full border border-[#22C55E]/40 bg-[#15242B] text-[12px] font-semibold text-[#F4F6F9]">
+                  {userInitials}
+                </span>
+                <span className="absolute bottom-1 right-1 h-2.5 w-2.5 rounded-full border-2 border-[#0B0F14] bg-[#22C55E]" />
+              </>
+            ) : (
+              <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#161E29] text-[#94A3B8]">
+                <User className="h-4 w-4" />
+              </span>
+            )}
           </button>
         </div>
       </header>

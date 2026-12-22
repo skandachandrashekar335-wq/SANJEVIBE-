@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build and publish (e.g. v1.0.0)"
         required: true
-        default: "v1.2.1"
+        default: "v1.3.0"
         type: string
 
 permissions:
@@ -120,7 +120,7 @@ jobs:
     secrets: inherit
     with:
       tag: ${{ inputs.tag || github.ref_name }}
-      version_code: 7
+      version_code: 8
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)

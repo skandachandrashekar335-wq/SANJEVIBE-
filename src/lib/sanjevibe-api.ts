@@ -259,6 +259,15 @@ export interface ArtistWeight {
   playCount: number;
 }
 
+export type EraPreference = "modern" | "balanced" | "classic";
+
+export interface TastePreferences {
+  preferredLanguages: string[];
+  eraPreference: EraPreference;
+  lockAutoplayLanguage: boolean;
+  autoFollowSessionLanguage: boolean;
+}
+
 export interface TasteProfile {
   topArtists: ArtistWeight[];
   recentTracks: Song[];
@@ -356,6 +365,13 @@ export const sanjeVibeApi = {
   setAutoplaySimilarSongs: (enabled: boolean) =>
     call<PlaybackStateEvent>("set_autoplay_similar_songs", { enabled }),
   getAutoplaySimilarSongs: () => call<boolean>("get_autoplay_similar_songs"),
+  getTastePreferences: () => call<TastePreferences>("get_taste_preferences"),
+  setTastePreferences: (prefs: TastePreferences) =>
+    call<void>("set_taste_preferences", { prefs }),
+  resetTastePreferences: () =>
+    call<TastePreferences>("reset_taste_preferences"),
+  importTakeoutHistory: (rawJson: string) =>
+    call<number>("import_takeout_history", { rawJson }),
   setRepeatMode: (mode: RepeatMode) =>
     call<PlaybackStateEvent>("set_repeat_mode", { mode }),
   toggleShuffle: () => call<PlaybackStateEvent>("toggle_shuffle"),
