@@ -20,7 +20,7 @@
           "date": "2026-12-22",
           "localizedDescription": "v1.4.0: Native Android Credential Manager Google Sign-In, Desktop system-browser loopback OAuth with PKCE, clean AuthModal, timestamp-aware two-way Taste sync, 7-stage pipeline facade, and allowBackup=false. Experimental unsigned iOS build.",
           "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.4.0/SanjeVibe-v1.4.0-ios-unsigned.ipa",
-          "size": 8219452
+          "size": 8220214
         }
       ]
     }
