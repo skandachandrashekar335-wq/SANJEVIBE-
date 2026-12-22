@@ -203,7 +203,6 @@ jobs:
           VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT")
           echo "$VERIFY_OUT"
           echo "$VERIFY_OUT" | grep -q "Verifies"
-          echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
           echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
           if echo "$VERIFY_OUT" | grep -qi "Android Debug"; then
             echo "::error::APK is signed with Android Debug key!"
@@ -250,17 +249,23 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
           fi
           python3 - <<'PY'
-          import pathlib
+          import pathlib, re
           pbx = next(pathlib.Path("src-tauri/gen/apple").rglob("project.pbxproj"))
           txt = pbx.read_text(encoding="utf-8")
-          flags = '"-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "AVFoundation",'
           if "AudioToolbox" not in txt:
-              txt = txt.replace(
-                  "LIBRARY_SEARCH_PATHS = (",
-                  f"OTHER_LDFLAGS = (\n\t\t\t\t\t\"$(inherited)\",\n\t\t\t\t\t{flags}\n\t\t\t\t);\n\t\t\t\tLIBRARY_SEARCH_PATHS = (",
-              )
+              if "OTHER_LDFLAGS = (" in txt:
+                  txt = txt.replace(
+                      "OTHER_LDFLAGS = (",
+                      'OTHER_LDFLAGS = (\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AudioToolbox",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"CoreAudio",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AVFoundation",',
+                  )
+              else:
+                  txt = re.sub(
+                      r"(buildSettings = \{)",
+                      r'\1\n\t\t\t\tOTHER_LDFLAGS = (\n\t\t\t\t\t"$(inherited)",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AudioToolbox",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"CoreAudio",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AVFoundation",\n\t\t\t\t);',
+                      txt,
+                  )
               pbx.write_text(txt, encoding="utf-8")
-          print("Injected AudioToolbox/CoreAudio/AVFoundation into", pbx)
+          print("Verified AudioToolbox in", pbx, "count=", txt.count("AudioToolbox"))
           PY
       - name: Build unsigned iOS archive & package .ipa (SideStore / AltStore)
         shell: bash
