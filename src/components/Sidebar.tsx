@@ -78,7 +78,9 @@ export const Sidebar = memo(function Sidebar({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("sv_sidebar_collapsed") === "1";
+      const saved = localStorage.getItem("sv_sidebar_collapsed");
+      if (saved !== null) return saved === "1";
+      return typeof window !== "undefined" && window.innerWidth < 768;
     } catch {
       return false;
     }

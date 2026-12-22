@@ -104,17 +104,7 @@ impl AudioEngine {
     }
 
     fn with_hardware(open_device: bool) -> Self {
-        let mut chosen_rate = 48_000u32;
-        let mut chosen_channels = 2usize;
-
-        if open_device {
-            if let Some(device) = cpal::default_host().default_output_device() {
-                if let Ok(cfg) = device.default_output_config() {
-                    chosen_rate = cfg.sample_rate().0;
-                    chosen_channels = cfg.channels() as usize;
-                }
-            }
-        }
+        let chosen_rate = 48_000u32;
 
         let cap_samples = chosen_rate as usize * 2 * RING_SECONDS;
         let rb0 = HeapRb::<f32>::new(cap_samples);
@@ -138,14 +128,15 @@ impl AudioEngine {
             let _ = std::thread::Builder::new()
                 .name("sanjevibe-cpal-host".into())
                 .spawn(move || {
+                    // Probe and open hardware audio strictly off the UI thread (prevents Android Oboe/AAudio ANR).
                     if let Some(device) = cpal::default_host().default_output_device() {
                         if let Ok(default_cfg) = device.default_output_config() {
-                            let stream_cfg: cpal::StreamConfig = default_cfg.into();
-                            let ch = chosen_channels.max(1);
+                            let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
+                            preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
+                            let ch = (preferred_cfg.channels as usize).max(1);
                             let proc_cell = std::cell::RefCell::new(proc_owned);
-                            // cpal audio callback closure runs on dedicated real-time OS thread
                             if let Ok(stream) = device.build_output_stream(
-                                &stream_cfg,
+                                &preferred_cfg,
                                 move |data: &mut [f32], _| {
                                     // Safety: cpal guarantees serialized callback execution on the audio thread
                                     if let Ok(mut guard) = proc_cell.try_borrow_mut() {

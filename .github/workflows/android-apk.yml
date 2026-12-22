@@ -1,0 +1,113 @@
+name: Build Signed Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Install Android NDK, configure release signing & initialize Tauri Android project
+        shell: bash
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEY_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "::error::Missing ANDROID_KEY_BASE64, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD secret (fail-closed)"
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_ROOT"
+          sdkmanager "ndk;27.2.12479018" "platforms;android-36" "build-tools;35.0.0"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          npx tauri android init --ci
+          echo "${ANDROID_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/sanjevibe-release.jks"
+          chmod 600 "${RUNNER_TEMP}/sanjevibe-release.jks"
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=${RUNNER_TEMP}/sanjevibe-release.jks
+          keyAlias=${ANDROID_KEY_ALIAS}
+          storePassword=${ANDROID_KEY_PASSWORD}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+          chmod 600 src-tauri/gen/android/keystore.properties
+          VERSION=$(node -p "require('./package.json').version")
+          python3 scripts/configure-android-release.py --version-code 3 --version-name "$VERSION"
+      - name: Build, align & verify signed Android APK
+        shell: bash
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/35.0.0"
+          npx tauri android build --apk --target aarch64 --target armv7 --ci
+          mkdir -p artifacts
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          if [ -z "$APK" ]; then
+            APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          fi
+          if [ -z "$APK" ]; then
+            echo "::error::No signed release APK found"
+            exit 1
+          fi
+          OUT="artifacts/SanjeVibe-v${VERSION}-android.apk"
+          "${BUILD_TOOLS}/zipalign" -p -f 4 "$APK" "$OUT"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --ks-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "$OUT"
+          "${BUILD_TOOLS}/zipalign" -c -v 4 "$OUT" >/dev/null
+          VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT")
+          echo "$VERIFY_OUT"
+          echo "$VERIFY_OUT" | grep -q "Verifies"
+          echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          unzip -l "$OUT" | grep -q "lib/arm64-v8a/libsanjevibe_app_lib.so"
+          unzip -l "$OUT" | grep -q "lib/armeabi-v7a/libsanjevibe_app_lib.so"
+      - name: Scrub temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/sanjevibe-release.jks" src-tauri/gen/android/keystore.properties
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-android
+          path: artifacts/SanjeVibe-v*-android.apk
