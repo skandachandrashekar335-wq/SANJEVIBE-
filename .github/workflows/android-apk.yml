@@ -1,12 +1,12 @@
-name: Build Signed Android APK
+name: Build & Emulator-Verify Signed Android APK
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.1.1)"
         required: true
-        default: "v1.1.0"
+        default: "v1.1.1"
         type: string
 
 permissions:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-android:
-    name: Build Android (.apk)
+    name: Build & Statically Verify Android APKs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
           packages: "platform-tools"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
@@ -65,7 +65,7 @@ jobs:
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
           python3 scripts/configure-android-release.py --version-code 5 --version-name "$VERSION"
-      - name: Build, align & verify signed Android APK
+      - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash
         env:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -75,39 +75,62 @@ jobs:
           VERSION=$(node -p "require('./package.json').version")
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           BUILD_TOOLS="${SDK_ROOT}/build-tools/35.0.0"
-          npx tauri android build --apk --target aarch64 --target armv7 --ci
+          LLVM_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           mkdir -p artifacts
-          APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
-          if [ -z "$APK" ]; then
-            APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "::error::No signed release APK found"
-            exit 1
-          fi
-          OUT="artifacts/SanjeVibe-v${VERSION}-android.apk"
-          "${BUILD_TOOLS}/zipalign" -p -f 4 "$APK" "$OUT"
-          "${BUILD_TOOLS}/apksigner" sign \
-            --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
-            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
-            --ks-pass "pass:${ANDROID_KEY_PASSWORD}" \
-            --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            "$OUT"
-          "${BUILD_TOOLS}/zipalign" -c -v 4 "$OUT" >/dev/null
-          VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT")
-          echo "$VERIFY_OUT"
-          echo "$VERIFY_OUT" | grep -q "Verifies"
-          echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
-          unzip -l "$OUT" | grep -q "lib/arm64-v8a/libsanjevibe_app_lib.so"
-          unzip -l "$OUT" | grep -q "lib/armeabi-v7a/libsanjevibe_app_lib.so"
-          READELF="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          if "$READELF" --dyn-syms target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -E "UND.*__cxa_pure_virtual"; then
+
+          sign_and_verify() {
+            local IN_APK="$1"
+            local OUT_APK="$2"
+            "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "$IN_APK" "$OUT_APK"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --ks-pass "pass:${ANDROID_KEY_PASSWORD}" \
+              --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "$OUT_APK"
+            "${BUILD_TOOLS}/zipalign" -c -P 16 -v 4 "$OUT_APK" >/dev/null
+            local VERIFY_OUT
+            VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT_APK")
+            echo "$VERIFY_OUT"
+            echo "$VERIFY_OUT" | grep -q "Verifies"
+            echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+            echo "$VERIFY_OUT" | grep -q "38c0016798e014d5b4e7b099ef00716aa92d07f48ccee313af23235fe862d8c4"
+            if echo "$VERIFY_OUT" | grep -qi "Android Debug"; then
+              echo "::error::APK is signed with Android Debug key!"
+              exit 1
+            fi
+          }
+
+          # 1. Public release APK (arm64-v8a + armeabi-v7a)
+          npx tauri android build --apk --target aarch64 --target armv7 --ci
+          ARM_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          test -n "$ARM_APK"
+          OUT_REL="artifacts/SanjeVibe-v${VERSION}-android.apk"
+          sign_and_verify "$ARM_APK" "$OUT_REL"
+          unzip -l "$OUT_REL" | grep -q "lib/arm64-v8a/libsanjevibe_app_lib.so"
+          unzip -l "$OUT_REL" | grep -q "lib/armeabi-v7a/libsanjevibe_app_lib.so"
+
+          # Verify 16 KB ELF LOAD alignment & zero unresolved C++ ABI / missing NEEDED libs
+          "${LLVM_BIN}/llvm-objdump" -p target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -E "LOAD|align"
+          "${LLVM_BIN}/llvm-objdump" -p target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -q "2\*\*14"
+          "${LLVM_BIN}/llvm-readelf" -d target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep "NEEDED"
+          if "${LLVM_BIN}/llvm-readelf" --dyn-syms target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -E "UND.*__cxa_pure_virtual"; then
             echo "::error::Unresolved __cxa_pure_virtual in arm64 libsanjevibe_app_lib.so"
             exit 1
           fi
+
+          # 2. x86_64 APK for headless KVM Android Emulator smoke tests
+          npx tauri android build --apk --target x86_64 --ci
+          X64_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*x86_64*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          if [ -z "$X64_APK" ]; then
+            X64_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          fi
+          test -n "$X64_APK"
+          sign_and_verify "$X64_APK" "artifacts/SanjeVibe-v${VERSION}-android-x86_64-test.apk"
       - name: Scrub temporary keystore
         if: always()
         shell: bash
@@ -116,3 +139,88 @@ jobs:
         with:
           name: sanjevibe-android
           path: artifacts/SanjeVibe-v*-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-android-x86_64-test
+          path: artifacts/SanjeVibe-v*-android-x86_64-test.apk
+
+  emulator-smoke-test:
+    name: Emulator Smoke Test (API ${{ matrix.api-level }})
+    needs: build-android
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 35]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanjevibe-android-x86_64-test
+          path: test-apk
+      - name: Enable KVM for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run Emulator Launch, Lifecycle & Logcat Verification
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            APK=$(ls test-apk/SanjeVibe-v*-android-x86_64-test.apk | head -n 1)
+            adb install -r "$APK"
+            adb logcat -c
+
+            # 1. Cold launch & 15s stability check
+            adb shell am start -W -n com.sanjevibe.app/.MainActivity
+            sleep 15
+            PID1=$(adb shell pidof com.sanjevibe.app || true)
+            echo "Cold launch PID: ${PID1}"
+            test -n "$PID1"
+
+            # 2. Background & resume check
+            adb shell input keyevent KEYCODE_HOME
+            sleep 3
+            adb shell am start -W -n com.sanjevibe.app/.MainActivity
+            sleep 5
+            PID2=$(adb shell pidof com.sanjevibe.app || true)
+            echo "Resumed PID: ${PID2}"
+            test -n "$PID2"
+
+            # 3. Force-stop & cold relaunch (catches logger re-init bugs)
+            adb shell am force-stop com.sanjevibe.app
+            sleep 2
+            adb shell am start -W -n com.sanjevibe.app/.MainActivity
+            sleep 10
+            PID3=$(adb shell pidof com.sanjevibe.app || true)
+            echo "Cold relaunch PID: ${PID3}"
+            test -n "$PID3"
+
+            # 4. Screenshot capture
+            adb exec-out screencap -p > "emulator-api-${{ matrix.api-level }}.png"
+
+            # 5. Crash & panic logcat gate
+            adb logcat -b crash -d > "crash-api-${{ matrix.api-level }}.log" || true
+            adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLinkError|SIGABRT|SIGSEGV|FORTIFY|panicked at|SanjeVibe|tauri|wry" > "filtered-api-${{ matrix.api-level }}.log" || true
+            echo "=== Crash Buffer ==="
+            cat "crash-api-${{ matrix.api-level }}.log"
+            echo "=== Filtered Logcat (tail 80) ==="
+            tail -n 80 "filtered-api-${{ matrix.api-level }}.log"
+            if grep -qE "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at" "crash-api-${{ matrix.api-level }}.log" "filtered-api-${{ matrix.api-level }}.log"; then
+              echo "::error::Crash or Rust panic detected in Android emulator logcat!"
+              exit 1
+            fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-evidence-api-${{ matrix.api-level }}
+          path: |
+            emulator-api-*.png
+            crash-api-*.log
+            filtered-api-*.log

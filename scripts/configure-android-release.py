@@ -79,6 +79,14 @@ def patch_gradle(gradle_path: pathlib.Path, version_code: int, version_name: str
     elif "defaultConfig {" in text:
         text = text.replace("defaultConfig {", f'defaultConfig {{\n        versionName = "{version_name}"', 1)
 
+    # Ensure uncompressed 16 KB aligned jniLibs packaging
+    if "useLegacyPackaging" not in text:
+        text = text.replace(
+            "android {",
+            "android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }",
+            1,
+        )
+
     # Inject release signingConfig inside android { ... }
     if 'signingConfigs' not in text:
         assert "android {" in text, "Expected android { block in build.gradle.kts"
@@ -157,6 +165,7 @@ android {
         out = g.read_text(encoding="utf-8")
         assert "compileSdk = 36" in out
         assert "targetSdk = 35" in out
+        assert "useLegacyPackaging = false" in out
         assert "versionCode = 2" in out
         assert 'versionName = "1.1.0"' in out
         assert "enableV1Signing = true" in out
