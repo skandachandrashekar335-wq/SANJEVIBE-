@@ -62,8 +62,8 @@ def patch_gradle(gradle_path: pathlib.Path, version_code: int, version_name: str
     if "import java.util.Properties" not in text:
         text = SIGNING_IMPORTS + text
 
-    # Ensure modern compileSdk & targetSdk >= 35
-    text = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 35", text)
+    # Ensure modern compileSdk >= 36 (required by :tauri-android) & targetSdk >= 35
+    text = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", text)
     text = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", text)
     if "targetSdk =" not in text and "defaultConfig {" in text:
         text = text.replace("defaultConfig {", "defaultConfig {\n        targetSdk = 35", 1)
@@ -151,7 +151,7 @@ android {
         m.write_text(sample_manifest, encoding="utf-8")
         patch_gradle(g, version_code=2, version_name="1.1.0")
         out = g.read_text(encoding="utf-8")
-        assert "compileSdk = 35" in out
+        assert "compileSdk = 36" in out
         assert "targetSdk = 35" in out
         assert "versionCode = 2" in out
         assert 'versionName = "1.1.0"' in out
@@ -188,7 +188,7 @@ def main() -> int:
 
     patch_gradle(gradle_path, args.version_code, args.version_name)
     perms = audit_manifest(manifest_path)
-    print(f"Patched {gradle_path} (compileSdk=35, targetSdk=35, versionCode={args.version_code}, versionName={args.version_name})")
+    print(f"Patched {gradle_path} (compileSdk=36, targetSdk=35, versionCode={args.version_code}, versionName={args.version_name})")
     print(f"Audited {manifest_path} permissions: {perms}")
     return 0
 

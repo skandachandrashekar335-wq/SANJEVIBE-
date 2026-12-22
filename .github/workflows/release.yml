@@ -152,7 +152,7 @@ jobs:
           fi
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           test -n "$SDK_ROOT"
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager "ndk;27.2.12479018" "platforms;android-36" "build-tools;35.0.0"
           echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           npx tauri android init --ci
@@ -251,6 +251,19 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
           fi
+          python3 - <<'PY'
+          import pathlib
+          pbx = next(pathlib.Path("src-tauri/gen/apple").rglob("project.pbxproj"))
+          txt = pbx.read_text(encoding="utf-8")
+          flags = '"-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "AVFoundation",'
+          if "AudioToolbox" not in txt:
+              txt = txt.replace(
+                  "LIBRARY_SEARCH_PATHS = (",
+                  f"OTHER_LDFLAGS = (\n\t\t\t\t\t\"$(inherited)\",\n\t\t\t\t\t{flags}\n\t\t\t\t);\n\t\t\t\tLIBRARY_SEARCH_PATHS = (",
+              )
+              pbx.write_text(txt, encoding="utf-8")
+          print("Injected AudioToolbox/CoreAudio/AVFoundation into", pbx)
+          PY
       - name: Build unsigned iOS archive & package .ipa (SideStore / AltStore)
         shell: bash
         run: |
