@@ -347,8 +347,12 @@ fn decoder_loop(
                             }
                         }
                     }
-                    Err(SymphoniaError::DecodeError(_)) => continue,
-                    Err(_) => {
+                    Err(SymphoniaError::DecodeError(e)) => {
+                        tracing::debug!("Deck {deck_idx} transient decode error: {e}");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Deck {deck_idx} fatal decode error: {e}");
                         atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                         active = None;
                     }
@@ -357,7 +361,14 @@ fn decoder_loop(
             Err(SymphoniaError::ResetRequired) => {
                 stream.decoder.reset();
             }
-            Err(_) => {
+            Err(SymphoniaError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                active = None;
+            }
+            Err(e) => {
+                tracing::warn!("Deck {deck_idx} stream packet error: {e}");
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 active = None;
             }

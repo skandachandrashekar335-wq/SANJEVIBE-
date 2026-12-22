@@ -1,14 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for SanjeVibe main and external vinyl display windows",
-  "windows": ["main", "external-display", "google-signin"],
+  "description": "Least-privilege capability strictly for the local SanjeVibe main application window (external remote windows like google-signin receive zero capabilities).",
+  "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:event:default",
     "core:window:allow-create",
     "core:window:allow-close",
     "core:window:allow-set-fullscreen",
-    "core:window:allow-set-focus",
-    "core:event:default"
+    "core:window:allow-set-focus"
   ]
 }

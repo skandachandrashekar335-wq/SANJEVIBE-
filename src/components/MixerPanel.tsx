@@ -8,7 +8,8 @@ import {
   Undo2,
   Wrench,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
+import { createDefaultMixerConfig } from "../lib/defaults";
 import { computeEqCurve, formatFreq } from "../lib/eq-curve";
 import {
   ISO_EQ_FREQUENCIES,
@@ -75,7 +76,7 @@ const AUDIO_MODE_CARDS: {
   },
 ];
 
-export function MixerPanel({
+export const MixerPanel = memo(function MixerPanel({
   section,
   config,
   engineerParams,
@@ -120,15 +121,10 @@ export function MixerPanel({
     onChangeConfig({ ...config, bands });
   };
 
-  const resetFlat = () => {
+  const resetFlatEq = () => {
     onChangeConfig({
       ...config,
       presetName: "Flat Reference",
-      preampDb: 0,
-      gainDb: 0,
-      stereoWidth: 1,
-      balance: 0,
-      audioMode: "standard",
       bands: ISO_EQ_FREQUENCIES.map((freqHz, idx) => ({
         freqHz,
         q: 1,
@@ -137,6 +133,13 @@ export function MixerPanel({
           idx === 0 ? "lowShelf" : idx === 9 ? "highShelf" : "peaking",
         enabled: true,
       })),
+    });
+  };
+
+  const resetMixerDefaults = () => {
+    onChangeConfig({
+      ...createDefaultMixerConfig(),
+      automixEnabled: config.automixEnabled,
     });
   };
 
@@ -152,7 +155,45 @@ export function MixerPanel({
             : "10-band parametric equalizer, master stage, and one-tap Studio Presets."}
         </p>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {section === "modes" && config.audioMode !== "standard" && (
+            <button
+              type="button"
+              onClick={() => onChangeConfig({ ...config, audioMode: "standard" })}
+              className="flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] px-3 py-1.5 text-xs font-medium text-[#9299A6] transition-colors hover:border-[#269FD6]/50 hover:text-[#F1F2F5]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to Standard
+            </button>
+          )}
+          {section === "automix" && (
+            <button
+              type="button"
+              onClick={() => {
+                onChangeConfig({ ...config, automixEnabled: true });
+                onChangeEngineerParams({
+                  ...engineerParams,
+                  automixEnabled: true,
+                  crossfadeSec: 8,
+                  bassSwapHz: 200,
+                });
+              }}
+              className="flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] px-3 py-1.5 text-xs font-medium text-[#9299A6] transition-colors hover:border-[#269FD6]/50 hover:text-[#F1F2F5]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset AutoMix
+            </button>
+          )}
+          {section === "mixer" && (
+            <button
+              type="button"
+              onClick={resetMixerDefaults}
+              className="flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] px-3 py-1.5 text-xs font-medium text-[#9299A6] transition-colors hover:border-[#269FD6]/50 hover:text-[#F1F2F5]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Mixer
+            </button>
+          )}
           {hasPreviousNormalProfile && (
             <button
               type="button"
@@ -273,30 +314,62 @@ export function MixerPanel({
                   AutoMix Engine
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeConfig({
-                    ...config,
-                    automixEnabled: !config.automixEnabled,
-                  })
-                }
-                className={`rounded-full px-3.5 py-1 text-xs font-semibold transition-colors ${
-                  config.automixEnabled
-                    ? "bg-[#269FD6] text-[#07080B]"
-                    : "border border-[#272D38] bg-[#191E28] text-[#9299A6]"
-                }`}
-              >
-                {config.automixEnabled ? "Enabled" : "Disabled"}
-              </button>
+              <div className="flex items-center gap-2">
+                {!config.automixEnabled && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({ ...config, automixEnabled: true })
+                    }
+                    title="Reset AutoMix to Enabled"
+                    className="rounded-[5px] border border-[#272D38] bg-[#191E28] p-1 text-[#9299A6] hover:text-[#F1F2F5]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...config,
+                      automixEnabled: !config.automixEnabled,
+                    })
+                  }
+                  className={`rounded-full px-3.5 py-1 text-xs font-semibold transition-colors ${
+                    config.automixEnabled
+                      ? "bg-[#269FD6] text-[#07080B]"
+                      : "border border-[#272D38] bg-[#191E28] text-[#9299A6]"
+                  }`}
+                >
+                  {config.automixEnabled ? "Enabled" : "Disabled"}
+                </button>
+              </div>
             </div>
 
             <div className="space-y-3 border-t border-[#272D38] pt-4 text-xs">
               <div className="flex items-center justify-between">
                 <span className="text-[#9299A6]">Crossfade Overlap</span>
-                <span className="tabular-nums text-[#F1F2F5]">
-                  {engineerParams.crossfadeSec.toFixed(1)} s
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="tabular-nums text-[#F1F2F5]">
+                    {engineerParams.crossfadeSec.toFixed(1)} s
+                  </span>
+                  {Math.abs(engineerParams.crossfadeSec - 8) > 0.05 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeEngineerParams({
+                          ...engineerParams,
+                          crossfadeSec: 8,
+                        })
+                      }
+                      title="Reset Crossfade Overlap to 8.0 s"
+                      aria-label="Reset Crossfade Overlap"
+                      className="text-[#626B79] hover:text-[#269FD6]"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               </div>
               <input
                 type="range"
@@ -317,9 +390,27 @@ export function MixerPanel({
                 <span className="text-[#9299A6]">
                   LR4 Bass-Swap Crossover
                 </span>
-                <span className="tabular-nums text-[#FF3D87]">
-                  {Math.round(engineerParams.bassSwapHz)} Hz
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="tabular-nums text-[#FF3D87]">
+                    {Math.round(engineerParams.bassSwapHz)} Hz
+                  </span>
+                  {Math.abs(engineerParams.bassSwapHz - 200) > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeEngineerParams({
+                          ...engineerParams,
+                          bassSwapHz: 200,
+                        })
+                      }
+                      title="Reset Bass-Swap Crossover to 200 Hz"
+                      aria-label="Reset Bass-Swap Crossover"
+                      className="text-[#626B79] hover:text-[#FF3D87]"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               </div>
               <input
                 type="range"
@@ -383,11 +474,11 @@ export function MixerPanel({
               </div>
               <button
                 type="button"
-                onClick={resetFlat}
+                onClick={resetFlatEq}
                 className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2.5 py-1 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
               >
                 <RotateCcw className="h-3 w-3" />
-                Reset Flat
+                Reset EQ
               </button>
             </div>
 
@@ -453,6 +544,17 @@ export function MixerPanel({
                   <span className="text-[10px] font-medium tabular-nums text-[#9299A6]">
                     {formatFreq(band.freqHz)}
                   </span>
+                  {Math.abs(band.gainDb) > 0.05 && (
+                    <button
+                      type="button"
+                      onClick={() => setBandGain(idx, 0)}
+                      title={`Reset ${formatFreq(band.freqHz)} Hz`}
+                      aria-label={`Reset ${formatFreq(band.freqHz)} Hz`}
+                      className="text-[10px] text-[#626B79] hover:text-[#269FD6]"
+                    >
+                      0 dB
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -461,12 +563,31 @@ export function MixerPanel({
           {/* Master & Spatial Stage + Saved Presets */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <section className="space-y-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-              <h2 className="text-sm font-semibold text-[#F1F2F5]">
-                Master &amp; Spatial Stage
-              </h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-[#F1F2F5]">
+                  Master &amp; Spatial Stage
+                </h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...config,
+                      preampDb: 0,
+                      gainDb: 0,
+                      stereoWidth: 1,
+                      balance: 0,
+                    })
+                  }
+                  className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2 py-1 text-[11px] text-[#9299A6] hover:text-[#F1F2F5]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset Stage
+                </button>
+              </div>
               <SliderRow
                 label="Preamp"
                 value={config.preampDb}
+                defaultValue={0}
                 min={-12}
                 max={12}
                 step={0.5}
@@ -476,6 +597,7 @@ export function MixerPanel({
               <SliderRow
                 label="Output Gain"
                 value={config.gainDb}
+                defaultValue={0}
                 min={-12}
                 max={12}
                 step={0.5}
@@ -485,6 +607,7 @@ export function MixerPanel({
               <SliderRow
                 label="Stereo Width"
                 value={config.stereoWidth}
+                defaultValue={1}
                 min={0}
                 max={2}
                 step={0.05}
@@ -494,6 +617,7 @@ export function MixerPanel({
               <SliderRow
                 label="Balance (L / R)"
                 value={config.balance}
+                defaultValue={0}
                 min={-1}
                 max={1}
                 step={0.05}
@@ -565,11 +689,12 @@ export function MixerPanel({
       )}
     </div>
   );
-}
+});
 
 function SliderRow({
   label,
   value,
+  defaultValue,
   min,
   max,
   step,
@@ -578,17 +703,32 @@ function SliderRow({
 }: {
   label: string;
   value: number;
+  defaultValue: number;
   min: number;
   max: number;
   step: number;
   display: string;
   onChange: (v: number) => void;
 }) {
+  const isModified = Math.abs(value - defaultValue) > 0.005;
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between text-xs">
         <span className="text-[#9299A6]">{label}</span>
-        <span className="tabular-nums text-[#F1F2F5]">{display}</span>
+        <div className="flex items-center gap-2">
+          <span className="tabular-nums text-[#F1F2F5]">{display}</span>
+          {isModified && (
+            <button
+              type="button"
+              onClick={() => onChange(defaultValue)}
+              title={`Reset ${label}`}
+              aria-label={`Reset ${label}`}
+              className="text-[#626B79] transition-colors hover:text-[#269FD6]"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
       <input
         type="range"

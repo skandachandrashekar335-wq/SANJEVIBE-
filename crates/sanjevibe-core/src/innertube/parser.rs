@@ -126,7 +126,7 @@ pub fn parse_browse_page(json: &Value) -> BrowsePage {
                 .filter_map(|k| runs_text(h.get(*k)))
                 .filter(|s| !s.is_empty())
                 .collect();
-            let subtitle = parts.join(" • ");
+            let subtitle = format_subtitle_runs(parts);
             header = Some(BrowseHeader {
                 title,
                 subtitle,
@@ -140,6 +140,7 @@ pub fn parse_browse_page(json: &Value) -> BrowsePage {
         json,
         &[
             "musicShelfRenderer",
+            "musicImmersiveCarouselShelfRenderer",
             "musicCarouselShelfRenderer",
             "gridRenderer",
             "musicPlaylistShelfRenderer",
@@ -151,6 +152,10 @@ pub fn parse_browse_page(json: &Value) -> BrowsePage {
                 .get("title")
                 .or_else(|| {
                     hdr.and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"))
+                        .and_then(|h| h.get("title"))
+                })
+                .or_else(|| {
+                    hdr.and_then(|h| h.get("musicImmersiveCarouselShelfBasicHeaderRenderer"))
                         .and_then(|h| h.get("title"))
                 })
                 .or_else(|| {
@@ -247,7 +252,7 @@ pub fn parse_item(r: &Value) -> Option<BrowseItem> {
                 kind,
                 id: clean_id,
                 title,
-                subtitle: sub.join(" • "),
+                subtitle: format_subtitle_runs(sub),
                 thumbnail: thumbnail_url(r),
                 params: None,
                 color: None,
@@ -286,7 +291,7 @@ pub fn parse_song(r: &Value) -> Option<Song> {
     let artist = byline_runs
         .into_iter()
         .map(|s| s.trim().to_string())
-        .find(|s| s != "•" && !s.is_empty())
+        .find(|s| !s.is_empty() && !is_separator_run(s))
         .unwrap_or_default();
     let duration = extract_duration_secs(r);
 
@@ -530,6 +535,51 @@ fn title_text(r: &Value) -> Option<String> {
     runs_text(r.get("title"))
 }
 
+/// Returns `true` when an InnerTube text run is purely a separator or punctuation/whitespace
+/// (e.g. `","`, `"•"`, `"&"`, `"and"`, `"·"`, `"|"`, `" • "`).
+pub fn is_separator_run(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, "," | "•" | "·" | "&" | "|" | "/" | "-" | "–" | "—" | ":" | ";") {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("and") {
+        return true;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, ',' | '•' | '·' | '&' | '|' | '/' | '-' | ';' | ':'))
+}
+
+/// Cleans InnerTube subtitle runs by removing separator-only runs, trimming stray boundary
+/// separators, deduplicating consecutive identical entries, and joining with `" • "`.
+pub fn format_subtitle_runs(runs: Vec<String>) -> String {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in runs {
+        if is_separator_run(&raw) {
+            continue;
+        }
+        let item = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, ',' | '•' | '·' | '|' | ';'))
+            .trim()
+            .to_string();
+        if item.is_empty() || is_separator_run(&item) {
+            continue;
+        }
+        if cleaned
+            .last()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(&item))
+        {
+            continue;
+        }
+        cleaned.push(item);
+    }
+    cleaned.join(" • ")
+}
+
 fn subtitle_texts(r: &Value) -> Vec<String> {
     let raw = if let Some(flex) = r.get("flexColumns").and_then(|v| v.as_array()) {
         if flex.len() > 1 {
@@ -541,8 +591,14 @@ fn subtitle_texts(r: &Value) -> Vec<String> {
         runs_texts(r.get("subtitle"))
     };
     raw.into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "•")
+        .filter(|s| !is_separator_run(s))
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c: char| matches!(c, ',' | '•' | '·' | '|' | ';'))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
         .collect()
 }
 
@@ -590,9 +646,39 @@ fn extract_video_id(r: &Value) -> Option<String> {
     {
         return Some(id.to_string());
     }
+    // Check explicit top-level navigation endpoints before buttons/runs
     for key in ["navigationEndpoint", "onTap"] {
         if let Some(id) = r
             .get(key)
+            .and_then(|e| e.get("watchEndpoint"))
+            .and_then(|w| w.get("videoId"))
+            .and_then(|v| v.as_str())
+        {
+            return Some(id.to_string());
+        }
+    }
+    // musicCardShelfRenderer Play button command binding
+    if let Some(btns) = r.get("buttons").and_then(|v| v.as_array()) {
+        for b in btns {
+            if let Some(id) = b
+                .get("buttonRenderer")
+                .and_then(|br| br.get("command"))
+                .and_then(|c| c.get("watchEndpoint"))
+                .and_then(|w| w.get("videoId"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    if let Some(runs) = r
+        .get("title")
+        .and_then(|t| t.get("runs"))
+        .and_then(|arr| arr.as_array())
+    {
+        if let Some(id) = runs
+            .first()
+            .and_then(|run| run.get("navigationEndpoint"))
             .and_then(|e| e.get("watchEndpoint"))
             .and_then(|w| w.get("videoId"))
             .and_then(|v| v.as_str())
@@ -622,15 +708,18 @@ fn extract_video_id(r: &Value) -> Option<String> {
 fn thumbnail_url(r: &Value) -> Option<String> {
     for key in ["thumbnail", "thumbnailRenderer"] {
         if let Some(t) = r.get(key) {
-            let inner = t.get("musicThumbnailRenderer").unwrap_or(t);
-            if let Some(url) = last_thumb(inner.get("thumbnail").and_then(|x| x.get("thumbnails")))
-                .or_else(|| last_thumb(inner.get("thumbnails")))
+            let inner = t
+                .get("musicThumbnailRenderer")
+                .or_else(|| t.get("croppedSquareThumbnailRenderer"))
+                .unwrap_or(t);
+            if let Some(url) = best_thumb(inner.get("thumbnail").and_then(|x| x.get("thumbnails")))
+                .or_else(|| best_thumb(inner.get("thumbnails")))
             {
                 return Some(url);
             }
         }
     }
-    last_thumb(
+    best_thumb(
         r.get("thumbnail")
             .and_then(|t| t.get("musicThumbnailRenderer"))
             .and_then(|m| m.get("thumbnail"))
@@ -638,12 +727,29 @@ fn thumbnail_url(r: &Value) -> Option<String> {
     )
 }
 
-fn last_thumb(val: Option<&Value>) -> Option<String> {
-    val?.as_array()?
-        .last()?
-        .get("url")
-        .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
+/// Selects the highest-resolution valid thumbnail URL by `width` (falling back to array order).
+fn best_thumb(val: Option<&Value>) -> Option<String> {
+    let arr = val?.as_array()?;
+    let mut best: Option<(u64, &str)> = None;
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(url) = item.get("url").and_then(|u| u.as_str()).filter(|u| !u.trim().is_empty()) else {
+            continue;
+        };
+        let width = item
+            .get("width")
+            .and_then(|w| w.as_u64())
+            .unwrap_or(idx as u64 + 1);
+        if best.is_none_or(|(bw, _)| width >= bw) {
+            best = Some((width, url));
+        }
+    }
+    best.map(|(_, url)| {
+        if url.starts_with("//") {
+            format!("https:{url}")
+        } else {
+            url.to_string()
+        }
+    })
 }
 
 fn extract_duration_secs(r: &Value) -> u32 {
@@ -780,5 +886,192 @@ mod tests {
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].itag, 140);
         assert_eq!(cands[0].duration_secs, Some(210));
+    }
+
+    #[test]
+    fn parses_radhimaa_top_result_without_leaking_nested_ids() {
+        let fixture = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCardShelfRenderer": {
+                                            "title": {
+                                                "runs": [{
+                                                    "text": "Radhimaa",
+                                                    "navigationEndpoint": {
+                                                        "watchEndpoint": { "videoId": "jR3rWCBeO6M" }
+                                                    }
+                                                }]
+                                            },
+                                            "subtitle": {
+                                                "runs": [
+                                                    { "text": "Video" },
+                                                    { "text": " • " },
+                                                    { "text": "Sai Abhyankkar, Nargis Teji, Asma Teji & Sai Smriti" },
+                                                    { "text": " • " },
+                                                    { "text": "151M views" },
+                                                    { "text": " • " },
+                                                    { "text": "5:48" }
+                                                ]
+                                            },
+                                            "onTap": { "watchEndpoint": { "videoId": "jR3rWCBeO6M" } },
+                                            "buttons": [
+                                                { "buttonRenderer": { "text": { "runs": [{ "text": "Play" }] }, "command": { "watchEndpoint": { "videoId": "jR3rWCBeO6M" } } } }
+                                            ],
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "b68HETiNO98" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Pavazha Malli" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }, { "text": " • " }, { "text": "Think Music India" }] } } }
+                                                    ]
+                                                }
+                                            }],
+                                            "thumbnail": {
+                                                "musicThumbnailRenderer": {
+                                                    "thumbnail": {
+                                                        "thumbnails": [{ "url": "https://i.ytimg.com/vi/jR3rWCBeO6M/hqdefault.jpg" }]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let page = parse_search_page(&fixture);
+        match page.top {
+            Some(BrowseItem::Song { song }) => {
+                assert_eq!(song.id, "jR3rWCBeO6M");
+                assert_eq!(song.title, "Radhimaa");
+                assert!(song.artist.contains("Sai Abhyankkar"));
+                assert_ne!(song.id, "b68HETiNO98");
+            }
+            other => panic!("expected Top Result Song Radhimaa, got {other:?}"),
+        }
+        assert_eq!(page.items.len(), 1);
+        match &page.items[0] {
+            BrowseItem::Song { song } => assert_eq!(song.id, "b68HETiNO98"),
+            _ => panic!("expected nested song item separately"),
+        }
+    }
+
+    #[test]
+    fn cleans_subtitle_separator_runs_without_comma_bullets() {
+        let formatted = format_subtitle_runs(vec![
+            "Arijit Singh".into(),
+            " , ".into(),
+            "Pritam".into(),
+            " • ".into(),
+            ",".into(),
+            "&".into(),
+            "Pritam".into(),
+            " ".into(),
+            "Shreya Ghoshal".into(),
+        ]);
+        assert_eq!(formatted, "Arijit Singh • Pritam • Shreya Ghoshal");
+
+        let card = json!({
+            "title": {
+                "runs": [{
+                    "text": "Uncut Bollywood",
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "VLPL123",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_PLAYLIST" }
+                            }
+                        }
+                    }
+                }]
+            },
+            "subtitle": {
+                "runs": [
+                    { "text": "Arijit Singh" },
+                    { "text": ", " },
+                    { "text": "Pritam" },
+                    { "text": ", " },
+                    { "text": "Vishal-Shekhar" },
+                    { "text": " & " },
+                    { "text": "Shreya Ghoshal" }
+                ]
+            }
+        });
+        match parse_item(&card) {
+            Some(BrowseItem::Page { page }) => {
+                assert_eq!(
+                    page.subtitle,
+                    "Arijit Singh • Pritam • Vishal-Shekhar • Shreya Ghoshal"
+                );
+                assert!(!page.subtitle.contains("• , •"));
+            }
+            other => panic!("expected PageRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_explore_category_tiles_separately_and_picks_highest_res_thumbnail() {
+        let nav_btn = json!({
+            "buttonText": { "runs": [{ "text": "New releases" }] },
+            "solid": { "leftStripeColor": 4294923520u64 },
+            "clickCommand": {
+                "browseEndpoint": {
+                    "browseId": "FEmusic_new_releases",
+                    "params": "ggMPOg1uX19uZXc="
+                }
+            }
+        });
+        match parse_item(&nav_btn) {
+            Some(BrowseItem::Page { page }) => {
+                assert_eq!(page.kind, RefKind::Category);
+                assert_eq!(page.title, "New releases");
+                assert!(page.thumbnail.is_none());
+                assert_eq!(page.color, Some(4294923520));
+                assert_eq!(page.params.as_deref(), Some("ggMPOg1uX19uZXc="));
+            }
+            other => panic!("expected Category PageRef, got {other:?}"),
+        }
+
+        let two_row = json!({
+            "title": { "runs": [{ "text": "Coolie" }] },
+            "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "Anirudh Ravichander" }, { "text": " • " }, { "text": "2026" }] },
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://lh3.googleusercontent.com/art=w544-h544", "width": 544 },
+                            { "url": "//lh3.googleusercontent.com/art=w226-h226", "width": 226 }
+                        ]
+                    }
+                }
+            },
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "MPREb_coolie",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                    }
+                }
+            }
+        });
+        match parse_item(&two_row) {
+            Some(BrowseItem::Page { page }) => {
+                assert_eq!(page.kind, RefKind::Album);
+                assert_eq!(
+                    page.thumbnail.as_deref(),
+                    Some("https://lh3.googleusercontent.com/art=w544-h544")
+                );
+            }
+            other => panic!("expected Album PageRef, got {other:?}"),
+        }
     }
 }

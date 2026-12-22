@@ -1,9 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
+
+mod media_controls;
+
 use sanjevibe_core::models::{
-    AudioMode, BrowsePage, BrowseSection, DjDeckControls, EngineerParams, ImportSummary,
-    LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord, RefKind,
-    SearchFilter, SearchPage, Song, StudioPreset, TrackRecord,
+    AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
+    DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
+    ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
+    RefKind, RepeatMode, SearchFilter, SearchPage, Song, StudioPreset, TasteProfile, TrackRecord,
 };
 use sanjevibe_core::SanjeVibeCore;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -13,6 +20,7 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub const PLAYBACK_EVENT_NAME: &str = "sanjevibe://playback-state";
 pub const AUTH_EVENT_NAME: &str = "sanjevibe://auth-updated";
+pub const DOWNLOAD_PROGRESS_EVENT_NAME: &str = "sanjevibe://download-progress";
 
 struct AppState {
     core: Arc<SanjeVibeCore>,
@@ -46,12 +54,144 @@ async fn search_suggestions(
 
 #[tauri::command]
 async fn home_feed(state: State<'_, AppState>) -> Result<Vec<BrowseSection>, String> {
-    state.core.home().await.map_err(map_err)
+    Ok(state.core.get_home_sections_cached().await)
 }
 
 #[tauri::command]
 async fn explore_feed(state: State<'_, AppState>) -> Result<Vec<BrowseSection>, String> {
     state.core.explore().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn explore_personalized(state: State<'_, AppState>) -> Result<ExploreSyncPayload, String> {
+    state.core.explore_personalized().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn set_autoplay_similar_songs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.set_autoplay_similar_songs(enabled).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn get_autoplay_similar_songs(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.core.get_autoplay_similar_songs())
+}
+
+#[tauri::command]
+async fn set_repeat_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: RepeatMode,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.set_repeat_mode(mode).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn toggle_shuffle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.toggle_shuffle().await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn set_brand_account_page_id(
+    state: State<'_, AppState>,
+    page_id: Option<String>,
+) -> Result<AuthDiagnostics, String> {
+    let mut auth = state.core.innertube.auth_state().await;
+    auth.page_id = page_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    state.core.set_auth(auth).await.map_err(map_err)?;
+    Ok(state.core.get_auth_diagnostics().await)
+}
+
+#[tauri::command]
+async fn import_ytmusic_session(
+    state: State<'_, AppState>,
+    raw_input: String,
+    account_label: Option<String>,
+) -> Result<HomeSyncPayload, String> {
+    state
+        .core
+        .import_ytmusic_session(&raw_input, account_label)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn play_next(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song: Song,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.play_next(song).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn add_to_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song: Song,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.add_to_queue(song).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn clear_manual_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.clear_manual_queue().await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn remove_manual_queue_at(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.remove_manual_queue_at(index).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn move_manual_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from: usize,
+    to: usize,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.move_manual_queue(from, to).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn remove_up_next_at(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    context_index: usize,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.remove_up_next_at(context_index).await;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -86,23 +226,43 @@ async fn clear_auth_state(state: State<'_, AppState>) -> Result<(), String> {
     state.core.clear_auth().await.map_err(map_err)
 }
 
+/// Extracts cookies across `music.youtube.com`, `www.google.com`, and `google.com` so secure /
+/// HttpOnly auth cookies (`SAPISID`, `__Secure-3PAPISID`, `__Secure-1PAPISID`, `SID`, `HSID`,
+/// `SSID`, `APISID`, `LOGIN_INFO`) are never dropped. Never logs cookie values.
 #[cfg(desktop)]
 fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
     let win = app.get_webview_window("google-signin")?;
-    let url = "https://music.youtube.com".parse().ok()?;
-    let cookies = win.cookies_for_url(url).ok()?;
-    let has_sapisid = cookies.iter().any(|c| {
-        let name = c.name();
-        name == "SAPISID" || name == "__Secure-3PAPISID" || name == "__Secure-1PAPISID"
-    });
+    let mut merged: HashMap<String, String> = HashMap::new();
+    // Read Google origins first, then music.youtube.com last so YT Music values win on conflicts
+    for raw_url in [
+        "https://google.com",
+        "https://www.google.com",
+        "https://music.youtube.com",
+    ] {
+        if let Ok(url) = raw_url.parse() {
+            if let Ok(cookies) = win.cookies_for_url(url) {
+                for c in cookies {
+                    let name = c.name().trim();
+                    let val = c.value().trim();
+                    if !name.is_empty() && !val.is_empty() {
+                        merged.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let has_sapisid = merged.contains_key("SAPISID")
+        || merged.contains_key("__Secure-3PAPISID")
+        || merged.contains_key("__Secure-1PAPISID");
     if !has_sapisid {
         return None;
     }
-    let header = cookies
-        .iter()
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let mut pairs: Vec<String> = merged
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    pairs.sort();
+    let header = pairs.join("; ");
     if header.is_empty() { None } else { Some(header) }
 }
 
@@ -151,9 +311,15 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
                         visitor_data: None,
                         data_sync_id: None,
                         account_name: Some("Google Account".to_string()),
+                        auth_user: Some("0".to_string()),
+                        page_id: None,
                     };
                     if core_poll.set_auth(auth.clone()).await.is_ok() {
                         let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
+                        let sync_core = core_poll.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = sync_core.sync_home_taste().await;
+                        });
                     }
                     if let Some(w) = app_poll.get_webview_window("google-signin") {
                         let _ = w.close();
@@ -187,9 +353,15 @@ async fn complete_google_signin(
             visitor_data: None,
             data_sync_id: None,
             account_name: Some("Google Account".to_string()),
+            auth_user: Some("0".to_string()),
+            page_id: None,
         };
         state.core.set_auth(auth.clone()).await.map_err(map_err)?;
         let _ = app.emit(AUTH_EVENT_NAME, &auth);
+        let sync_core = state.core.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = sync_core.sync_home_taste().await;
+        });
         if let Some(w) = app.get_webview_window("google-signin") {
             let _ = w.close();
         }
@@ -232,6 +404,7 @@ async fn play_song(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.play_song(song).await.map_err(map_err)?;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -248,6 +421,7 @@ async fn play_queue(
         .await
         .map_err(map_err)?;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -258,6 +432,7 @@ async fn toggle_play_pause(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.toggle_play_pause().await;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -269,6 +444,7 @@ async fn seek_to(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.seek(seconds).await;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -279,6 +455,7 @@ async fn next_track(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.next_track().await.map_err(map_err)?;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -289,6 +466,7 @@ async fn previous_track(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.previous_track().await.map_err(map_err)?;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
 }
 
@@ -443,6 +621,16 @@ async fn get_dj_deck_controls(state: State<'_, AppState>) -> Result<DjDeckContro
 }
 
 #[tauri::command]
+async fn reset_all_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.reset_all_settings().await.map_err(map_err)?;
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn toggle_like(state: State<'_, AppState>, song: Song) -> Result<bool, String> {
     state.core.toggle_like(&song).map_err(map_err)
 }
@@ -472,9 +660,83 @@ async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<TrackRecord>, 
 }
 
 #[tauri::command]
-async fn download_offline(state: State<'_, AppState>, song: Song) -> Result<String, String> {
-    let p = state.core.download_offline(&song).await.map_err(map_err)?;
-    Ok(p.to_string_lossy().to_string())
+async fn list_offline_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadRecord>, String> {
+    state.core.list_download_records().map_err(map_err)
+}
+
+#[tauri::command]
+async fn get_download_status(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Option<DownloadRecord>, String> {
+    state.core.get_download_status(&video_id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn remove_download(state: State<'_, AppState>, video_id: String) -> Result<(), String> {
+    state.core.remove_download(&video_id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn download_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song: Song,
+) -> Result<DownloadRecord, String> {
+    let app_cb = app.clone();
+    let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
+    });
+    state
+        .core
+        .download_track_with_progress(&song, Some(on_event))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn download_collection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    songs: Vec<Song>,
+) -> Result<Vec<DownloadRecord>, String> {
+    let mut completed = Vec::new();
+    for s in &songs {
+        let _ = app.emit(
+            DOWNLOAD_PROGRESS_EVENT_NAME,
+            &DownloadProgressEvent {
+                video_id: s.id.clone(),
+                status: sanjevibe_core::models::DownloadStatus::Queued,
+                bytes_downloaded: 0,
+                total_bytes: 0,
+                error: None,
+            },
+        );
+    }
+    for s in songs {
+        let app_cb = app.clone();
+        let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
+        });
+        if let Ok(rec) = state
+            .core
+            .download_track_with_progress(&s, Some(on_event))
+            .await
+        {
+            completed.push(rec);
+        }
+    }
+    Ok(completed)
+}
+
+#[tauri::command]
+async fn download_offline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song: Song,
+) -> Result<String, String> {
+    let rec = download_track(app, state, song).await?;
+    Ok(rec.local_path)
 }
 
 #[tauri::command]
@@ -510,7 +772,11 @@ async fn delete_playlist(state: State<'_, AppState>, id: i64) -> Result<(), Stri
 
 #[tauri::command]
 async fn export_backup_json(state: State<'_, AppState>) -> Result<String, String> {
-    state.core.export_backup_json().map_err(map_err)
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.export_backup_json())
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -518,7 +784,11 @@ async fn import_backup_json(
     state: State<'_, AppState>,
     json: String,
 ) -> Result<ImportSummary, String> {
-    state.core.import_backup_json(&json).map_err(map_err)
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.import_backup_json(&json))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
 }
 
 /// Spawns a frameless fullscreen second window (`external-display`) rendering Vinyl Disc Mode,
@@ -604,6 +874,44 @@ async fn get_monitor_count(app: AppHandle) -> Result<usize, String> {
     }
 }
 
+#[tauri::command]
+async fn sync_taste_now(state: State<'_, AppState>) -> Result<FeaturedSelection, String> {
+    state.core.sync_taste_now().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn sync_home_taste(state: State<'_, AppState>) -> Result<HomeSyncPayload, String> {
+    state.core.sync_home_taste().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn get_auth_diagnostics(state: State<'_, AppState>) -> Result<AuthDiagnostics, String> {
+    Ok(state.core.get_auth_diagnostics().await)
+}
+
+#[tauri::command]
+async fn get_featured_selection(state: State<'_, AppState>) -> Result<FeaturedSelection, String> {
+    Ok(state.core.get_featured_selection().await)
+}
+
+#[tauri::command]
+async fn get_taste_profile(state: State<'_, AppState>) -> Result<TasteProfile, String> {
+    state.core.get_taste_profile().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn check_ytmusic_session(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.core.check_session_valid().await)
+}
+
+#[tauri::command]
+async fn exclude_artist(
+    state: State<'_, AppState>,
+    artist: String,
+) -> Result<FeaturedSelection, String> {
+    state.core.exclude_artist(&artist).await.map_err(map_err)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -623,7 +931,14 @@ pub fn run() {
                 let _ = restore_core.restore_auth().await;
             });
 
-            // 60 Hz internal engine step + ~30 Hz playback/RMS/beat-pulse event broadcaster
+            // Initialize OS MediaControls (macOS F7/F8/F9 & Control Center / Windows SMTC) on main thread
+            media_controls::init_on_main_thread(
+                app.handle().clone(),
+                core.clone(),
+                PLAYBACK_EVENT_NAME,
+            );
+
+            // 60 Hz internal engine step + immediate coarse-change / ~15 Hz telemetry broadcaster
             let tick_core = core.clone();
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -632,10 +947,12 @@ pub fn run() {
                 loop {
                     interval.tick().await;
                     tick_count = tick_count.wrapping_add(1);
-                    if let Some(snap) = tick_core.tick_60hz().await {
-                        if (snap.is_playing || snap.is_mixing) && tick_count.is_multiple_of(2) {
-                            let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
-                        }
+                    if let Some(snap) = tick_core
+                        .tick_60hz_throttled(tick_count.is_multiple_of(4))
+                        .await
+                    {
+                        let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
+                        media_controls::sync_snapshot(&app_handle, &snap, false);
                     }
                 }
             });
@@ -648,6 +965,19 @@ pub fn run() {
             search_suggestions,
             home_feed,
             explore_feed,
+            explore_personalized,
+            set_autoplay_similar_songs,
+            get_autoplay_similar_songs,
+            set_repeat_mode,
+            toggle_shuffle,
+            set_brand_account_page_id,
+            import_ytmusic_session,
+            play_next,
+            add_to_queue,
+            clear_manual_queue,
+            remove_manual_queue_at,
+            move_manual_queue,
+            remove_up_next_at,
             browse_page,
             get_auth_state,
             set_auth_state,
@@ -679,11 +1009,17 @@ pub fn run() {
             get_engineer_params,
             set_dj_deck_controls,
             get_dj_deck_controls,
+            reset_all_settings,
             toggle_like,
             set_disliked,
             list_liked,
             list_tracks,
             list_downloads,
+            list_offline_downloads,
+            get_download_status,
+            remove_download,
+            download_track,
+            download_collection,
             download_offline,
             list_playlists,
             create_playlist,
@@ -694,6 +1030,13 @@ pub fn run() {
             open_external_display,
             close_external_display,
             get_monitor_count,
+            sync_taste_now,
+            sync_home_taste,
+            get_auth_diagnostics,
+            get_featured_selection,
+            get_taste_profile,
+            check_ytmusic_session,
+            exclude_artist,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SanjeVibe application");

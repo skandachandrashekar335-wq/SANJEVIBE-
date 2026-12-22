@@ -1,9 +1,27 @@
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 500 * 1024 * 1024; // 500 MiB
+
+/// Sanitizes a track `video_id` for safe local filesystem filenames, preventing path traversal
+/// (`../`, `/`, `\`, null bytes, or arbitrary names). Allows strictly `[A-Za-z0-9_-]`.
+pub fn sanitize_video_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(CoreError::InvalidState(format!(
+            "Invalid track ID for local file path: {trimmed:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntryMeta {
@@ -189,5 +207,16 @@ mod tests {
                 PathBuf::from("/tmp/mid.m4a")
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_video_id_blocks_path_traversal() {
+        assert_eq!(sanitize_video_id("jR3rWCBeO6M").unwrap(), "jR3rWCBeO6M");
+        assert_eq!(sanitize_video_id("track_1-abc").unwrap(), "track_1-abc");
+        assert!(sanitize_video_id("").is_err());
+        assert!(sanitize_video_id("..").is_err());
+        assert!(sanitize_video_id("../../etc/passwd").is_err());
+        assert!(sanitize_video_id("foo/bar").is_err());
+        assert!(sanitize_video_id("foo\\bar").is_err());
     }
 }

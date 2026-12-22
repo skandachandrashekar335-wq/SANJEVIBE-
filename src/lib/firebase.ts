@@ -1,0 +1,272 @@
+import { initializeApp, type FirebaseApp } from "firebase/app";
+import {
+  getAuth,
+  getRedirectResult,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type Auth,
+  type User,
+} from "firebase/auth";
+import {
+  deleteDoc,
+  doc,
+  getDoc,
+  getFirestore,
+  setDoc,
+  type Firestore,
+} from "firebase/firestore";
+
+/**
+ * SanjeVibe Firebase configuration (`sanjevibe` project).
+ * Note: Intentionally does NOT initialize Firebase Analytics — zero tracking or telemetry.
+ * OAuth scopes are restricted to basic identity (`openid email profile`) only.
+ */
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyDvOX5Db4Tk4e2hdpHdNb2LfTmGb_YLZso",
+  authDomain: "sanjevibe.firebaseapp.com",
+  projectId: "sanjevibe",
+  storageBucket: "sanjevibe.firebasestorage.app",
+  messagingSenderId: "572664807218",
+  appId: "1:572664807218:web:df3d9383524bdcb89b612b",
+};
+
+export interface FirebaseTasteUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+}
+
+export interface TasteSyncMetadata {
+  version: number;
+  updatedAt: string;
+  trackCount: number;
+  likedCount: number;
+  playlistCount: number;
+  presetCount: number;
+  /** Portable SanjeVibe `LibraryBackupFile` JSON containing music taste only. */
+  backupJson: string;
+}
+
+let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
+let cachedDb: Firestore | null = null;
+
+function getFirebaseInstances(): { auth: Auth; db: Firestore } {
+  if (!cachedApp) {
+    cachedApp = initializeApp(FIREBASE_CONFIG);
+  }
+  if (!cachedAuth) {
+    cachedAuth = getAuth(cachedApp);
+  }
+  if (!cachedDb) {
+    cachedDb = getFirestore(cachedApp);
+  }
+  return { auth: cachedAuth, db: cachedDb };
+}
+
+function toTasteUser(user: User | null): FirebaseTasteUser | null {
+  if (!user) return null;
+  return {
+    uid: user.uid,
+    email: user.email,
+    displayName: user.displayName,
+    photoURL: user.photoURL,
+  };
+}
+
+export function subscribeFirebaseAuth(
+  onChange: (user: FirebaseTasteUser | null) => void
+): () => void {
+  try {
+    const { auth } = getFirebaseInstances();
+    return onAuthStateChanged(auth, (user) => {
+      onChange(toTasteUser(user));
+    });
+  } catch {
+    onChange(null);
+    return () => {};
+  }
+}
+
+/**
+ * Signs in with Google using only basic Gmail identity scopes (`openid email profile`).
+ * Never requests Gmail messages, Drive, Contacts, or Calendar access.
+ * Automatically falls back to `signInWithRedirect` when popups are blocked (e.g. Tauri WKWebView).
+ */
+export async function signInWithGoogleFirebase(): Promise<FirebaseTasteUser | null> {
+  const { auth } = getFirebaseInstances();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const mapped = toTasteUser(result.user);
+    if (!mapped) {
+      throw new Error("Google sign-in completed without user profile.");
+    }
+    return mapped;
+  } catch (err: unknown) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (
+      code === "auth/popup-blocked" ||
+      code === "auth/operation-not-supported-in-this-environment"
+    ) {
+      await signInWithRedirect(auth, provider);
+      return null;
+    }
+    if (code === "auth/popup-closed-by-user") {
+      throw new Error("Google sign-in window was closed before completing.");
+    }
+    throw err instanceof Error
+      ? err
+      : new Error("Failed to sign in with Google.");
+  }
+}
+
+export async function completeFirebaseRedirect(): Promise<FirebaseTasteUser | null> {
+  try {
+    const { auth } = getFirebaseInstances();
+    const result = await getRedirectResult(auth);
+    return toTasteUser(result?.user ?? null);
+  } catch {
+    return null;
+  }
+}
+
+export async function signOutFirebase(): Promise<void> {
+  const { auth } = getFirebaseInstances();
+  await signOut(auth);
+}
+
+/**
+ * Strips local filesystem fields and stores strictly the user's music taste payload
+ * under `users/{uid}/taste/profile` in Cloud Firestore.
+ */
+function sanitizeTastePayload(backupJson: string): TasteSyncMetadata {
+  const parsed = JSON.parse(backupJson) as {
+    version?: number;
+    exported?: string;
+    tracks?: Array<{
+      song: {
+        id: string;
+        title: string;
+        artist: string;
+        thumbnail: string | null;
+        duration: number;
+      };
+      liked?: boolean;
+      likedAt?: string | null;
+      playCount?: number;
+      skipCount?: number;
+      lastPlayed?: string | null;
+      disliked?: boolean;
+      listenedSeconds?: number;
+      downloaded?: boolean;
+    }>;
+    playlists?: Array<{
+      name: string;
+      createdAt: string;
+      trackIds: string[];
+    }>;
+    mixerPresets?: unknown[];
+    studioPresets?: unknown[];
+  };
+
+  const tracks = (parsed.tracks ?? []).map((t) => ({
+    song: {
+      id: t.song.id,
+      title: t.song.title,
+      artist: t.song.artist,
+      thumbnail: t.song.thumbnail ?? null,
+      duration: t.song.duration ?? 0,
+    },
+    liked: Boolean(t.liked),
+    likedAt: t.likedAt ?? null,
+    playCount: t.playCount ?? 0,
+    skipCount: t.skipCount ?? 0,
+    lastPlayed: t.lastPlayed ?? null,
+    disliked: Boolean(t.disliked),
+    listenedSeconds: t.listenedSeconds ?? 0,
+    // Offline audio files stay strictly local on device, never uploaded to Firestore
+    downloaded: false,
+  }));
+
+  const playlists = (parsed.playlists ?? []).map((p) => ({
+    name: p.name,
+    createdAt: p.createdAt,
+    trackIds: p.trackIds,
+  }));
+
+  const mixerPresets = parsed.mixerPresets ?? [];
+  const studioPresets = parsed.studioPresets ?? [];
+
+  const sanitizedJson = JSON.stringify({
+    version: parsed.version ?? 1,
+    exported: new Date().toISOString(),
+    tracks,
+    playlists,
+    mixerPresets,
+    studioPresets,
+  });
+
+  if (sanitizedJson.length > 900_000) {
+    throw new Error(
+      "Music taste snapshot exceeds Firestore 1 MiB document limit. Trim old tracks or export locally."
+    );
+  }
+
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    trackCount: tracks.length,
+    likedCount: tracks.filter((t) => t.liked).length,
+    playlistCount: playlists.length,
+    presetCount: mixerPresets.length + studioPresets.length,
+    backupJson: sanitizedJson,
+  };
+}
+
+export async function pushTasteToCloud(
+  uid: string,
+  backupJson: string
+): Promise<TasteSyncMetadata> {
+  const { db } = getFirebaseInstances();
+  const payload = sanitizeTastePayload(backupJson);
+  await setDoc(doc(db, "users", uid, "taste", "profile"), payload, {
+    merge: false,
+  });
+  return payload;
+}
+
+export async function pullTasteFromCloud(
+  uid: string
+): Promise<TasteSyncMetadata | null> {
+  const { db } = getFirebaseInstances();
+  const snap = await getDoc(doc(db, "users", uid, "taste", "profile"));
+  if (!snap.exists()) return null;
+  const data = snap.data() as Partial<TasteSyncMetadata>;
+  if (typeof data.backupJson !== "string" || !data.backupJson.trim()) {
+    return null;
+  }
+  return {
+    version: data.version ?? 1,
+    updatedAt: data.updatedAt ?? new Date().toISOString(),
+    trackCount: data.trackCount ?? 0,
+    likedCount: data.likedCount ?? 0,
+    playlistCount: data.playlistCount ?? 0,
+    presetCount: data.presetCount ?? 0,
+    backupJson: data.backupJson,
+  };
+}
+
+export async function deleteCloudTaste(uid: string): Promise<void> {
+  const { db } = getFirebaseInstances();
+  await deleteDoc(doc(db, "users", uid, "taste", "profile"));
+}

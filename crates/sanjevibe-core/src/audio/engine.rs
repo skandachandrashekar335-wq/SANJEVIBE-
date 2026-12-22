@@ -78,6 +78,7 @@ struct EngineInner {
 pub enum EngineTickEvent {
     Swapped { new_song_id: String },
     Finished,
+    DecodeFailed { song_id: String },
     MixingChanged(bool),
 }
 
@@ -209,6 +210,40 @@ impl AudioEngine {
         inner.active = 0;
         self.atomics.active_deck.store(0, Ordering::Release);
         self.load_and_play_locked(&mut inner, 0, prepared, start_sec, true, 1.0);
+    }
+
+    /// Immediately silences and flushes both decks when switching tracks or clearing playback.
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.scheduled = None;
+        inner.transition = None;
+        inner.rate_ease = None;
+        inner.paused_at = None;
+        self.atomics.automix_active.store(false, Ordering::Release);
+        for idx in 0..2 {
+            self.stop_deck_locked(&mut inner, idx);
+        }
+        inner.active = 0;
+        self.atomics.active_deck.store(0, Ordering::Release);
+    }
+
+    /// Updates beat/BPM/duration analysis asynchronously once background analysis finishes
+    /// without interrupting or delaying audio playback.
+    pub fn update_analysis(&self, song_id: &str, analysis: TrackAnalysis) {
+        let mut inner = self.inner.lock().unwrap();
+        for deck in &mut inner.decks {
+            if deck.song_id.as_deref() == Some(song_id) {
+                if analysis.duration > 0.5 {
+                    deck.duration_sec = analysis.duration;
+                }
+                deck.analysis = Some(analysis.clone());
+            }
+        }
+        if let Some(ref mut sched) = inner.scheduled {
+            if sched.track.song_id == song_id {
+                sched.track.analysis = analysis;
+            }
+        }
     }
 
     pub fn pause(&self) {
@@ -533,6 +568,31 @@ impl AudioEngine {
         self.inner.lock().unwrap().previous_normal_profile.is_some()
     }
 
+    /// Resets all audio/DSP/DJ/volume settings to factory defaults without touching playback queue,
+    /// SQLite library/taste data, or account authentication.
+    pub fn reset_all_settings(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let default_mixer = MixerConfig::default();
+        let default_eng = EngineerParams::default();
+        let default_dj = DjDeckControls::default();
+
+        inner.mixer_config = default_mixer.clone();
+        inner.engineer_params = default_eng.clone();
+        inner.dj_controls = default_dj;
+        inner.automix_enabled = default_mixer.automix_enabled;
+        inner.active_preset_id = None;
+        inner.previous_normal_profile = None;
+
+        self.atomics
+            .master_volume_bits
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
+        self.atomics.write_mixer_config(&default_mixer);
+        self.atomics.write_engineer_params(&default_eng);
+        self.atomics.write_dj_controls(&default_dj);
+        let active = inner.active;
+        self.atomics.deck_tempo_rate_bits[active].store(1.0_f32.to_bits(), Ordering::Release);
+    }
+
     pub fn is_playing(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         self.is_playing_locked(&inner)
@@ -582,6 +642,19 @@ impl AudioEngine {
             && self.atomics.deck_finished[active].load(Ordering::Acquire)
         {
             self.atomics.deck_playing[active].store(false, Ordering::Release);
+            let consumed = self.atomics.deck_frames_consumed[active].load(Ordering::Relaxed);
+            let base = inner.decks[active].base_frames_snapshot;
+            let decoded_frames = consumed.saturating_sub(base);
+            let dur_a = inner.decks[active].duration_sec;
+            if decoded_frames < (self.sample_rate as u64 / 4) && dur_a > 5.0 {
+                if let Some(song_id) = inner.decks[active].song_id.clone() {
+                    tracing::warn!(
+                        "Deck {active} finished prematurely for song={song_id} (decoded_frames={decoded_frames}, dur={dur_a:.1}s)"
+                    );
+                    events.push(EngineTickEvent::DecodeFailed { song_id });
+                    return events;
+                }
+            }
             if let Some(ref mut tr) = inner.transition {
                 if !tr.swapped {
                     tr.swapped = true;

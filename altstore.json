@@ -1,0 +1,29 @@
+{
+  "name": "SanjeVibe",
+  "identifier": "com.sanjevibe.app.source",
+  "subtitle": "Free, ad-free, Rust-powered music player for SideStore & AltStore",
+  "description": "Experimental unsigned iOS build of SanjeVibe powered by the shared sanjevibe-core Rust engine. Distributed directly via GitHub Releases under GPL-3.0.",
+  "iconURL": "https://raw.githubusercontent.com/skandachandrashekar335-wq/SANJEVIBE-/main/src-tauri/icons/icon.png",
+  "website": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-",
+  "apps": [
+    {
+      "name": "SanjeVibe",
+      "bundleIdentifier": "com.sanjevibe.app",
+      "developerName": "Skanda Chandrashekhar",
+      "subtitle": "Ad-free Rust audio & DSP music player",
+      "localizedDescription": "Unofficial, privacy-first music streaming client with 10-band Parametric EQ, AutoMix bass swap, word-synced transliterated lyrics, and offline downloads. Experimental iOS beta build.",
+      "iconURL": "https://raw.githubusercontent.com/skandachandrashekar335-wq/SANJEVIBE-/main/src-tauri/icons/icon.png",
+      "tintColor": "269FD6",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "date": "2026-12-22",
+          "localizedDescription": "Initial v1.0.0 experimental unsigned iOS build (requires SideStore / AltStore / Sideloadly). See DISCLAIMER.md and docs/LEGAL_AND_STORE_NOTES.md.",
+          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.0.0/SanjeVibe_1.0.0_unsigned.ipa",
+          "size": 0
+        }
+      ]
+    }
+  ],
+  "news": []
+}

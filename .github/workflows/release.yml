@@ -1,0 +1,238 @@
+name: Release v1.0.0 (4-Platform Draft Pipeline)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  security-check:
+    name: Security, Test & Lint Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Install Linux audio/WebKit dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libdbus-1-dev
+      - run: npm ci
+      - run: npm audit --omit=dev
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: npm run build
+      - name: Run cargo-audit (advisory check)
+        continue-on-error: true
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
+
+  release-macos:
+    name: Build macOS (arm64 .dmg)
+    needs: security-check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Build macOS .app bundle
+        run: npx tauri build --target aarch64-apple-darwin --bundles app
+      - name: Package & verify macOS DMG (bypasses Finder AppleScript -10006)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          APP="target/aarch64-apple-darwin/release/bundle/macos/SanjeVibe.app"
+          OUT="artifacts"
+          DMG="${OUT}/SanjeVibe_${VERSION}_aarch64.dmg"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$OUT"
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-macos
+          path: artifacts/*.dmg
+
+  release-windows:
+    name: Build Windows (x64 .msi / .exe)
+    needs: security-check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - run: npx tauri build --bundles msi,nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-windows
+          path: |
+            target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*.exe
+
+  release-android:
+    name: Build Android (.apk — experimental)
+    needs: security-check
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Install Android NDK & initialize Tauri Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          npx tauri android init --ci
+      - name: Build Android APK
+        run: npx tauri android build --apk --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-android-experimental
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
+
+  release-ios:
+    name: Build iOS (unsigned .ipa — experimental)
+    needs: security-check
+    continue-on-error: true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Initialize Tauri iOS project & enable background audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tauri ios init --ci
+          PLIST=$(find src-tauri/gen/apple -name "Info.plist" -maxdepth 3 | head -n 1)
+          if [ -n "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
+          fi
+      - name: Build unsigned iOS archive & package .ipa (SideStore / AltStore)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          mkdir -p artifacts
+          if npx tauri ios build -- --no-sign 2>/tmp/ios-build.log; then
+            IPA=$(find src-tauri/gen/apple -name "*.ipa" | head -n 1 || true)
+            [ -n "$IPA" ] && cp "$IPA" "artifacts/SanjeVibe_${VERSION}_unsigned.ipa"
+          else
+            cat /tmp/ios-build.log
+            SCHEME_DIR=$(find src-tauri/gen/apple -name "*.xcodeproj" -maxdepth 2 | head -n 1)
+            xcodebuild archive \
+              -project "$SCHEME_DIR" \
+              -scheme "sanjevibe-desktop_iOS" \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath /tmp/SanjeVibe.xcarchive \
+              CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+            mkdir -p /tmp/ipa/Payload
+            cp -R /tmp/SanjeVibe.xcarchive/Products/Applications/*.app /tmp/ipa/Payload/
+            (cd /tmp/ipa && zip -r "${GITHUB_WORKSPACE}/artifacts/SanjeVibe_${VERSION}_unsigned.ipa" Payload)
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-ios-experimental
+          path: artifacts/*.ipa
+          if-no-files-found: warn
+
+  publish-draft-release:
+    name: Create Draft GitHub Release + SHA256SUMS
+    needs: [release-macos, release-windows, release-android, release-ios]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.release-macos.result == 'success' && needs.release-windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          find . -type f ! -name "SHA256SUMS.txt" -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          draft: true
+          prerelease: false
+          name: "SanjeVibe ${{ github.ref_name }}"
+          files: |
+            release-artifacts/*
+            altstore.json
+          body: |
+            > **Unofficial, independent, open-source client (GPL-3.0).** Not affiliated with YouTube, Google, Spotify, or Apple. See [DISCLAIMER.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/DISCLAIMER.md) and [PRIVACY.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/PRIVACY.md).
+
+            ### Artifacts & Install Notes
+            - **macOS (`arm64` `.dmg`):** Unsigned/ad-hoc build — see [docs/INSTALL-MAC.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/INSTALL-MAC.md) (`System Settings → Privacy & Security → Open Anyway`).
+            - **Windows (`x64` `.msi` / `.exe`):** Unsigned installer (click *More info → Run anyway* if SmartScreen prompts).
+            - **Android (`.apk`, experimental)** & **iOS (unsigned `.ipa`, experimental for SideStore / AltStore):** See [docs/LEGAL_AND_STORE_NOTES.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/LEGAL_AND_STORE_NOTES.md) and `altstore.json`.
+            - **Checksums:** Verify downloads against `SHA256SUMS.txt`.

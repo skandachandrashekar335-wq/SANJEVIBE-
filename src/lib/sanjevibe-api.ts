@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getArtworkFallbackChain, upgradeArtworkUrl } from "./artwork";
+
+export { getArtworkFallbackChain, upgradeArtworkUrl };
 
 export interface Song {
   id: string;
@@ -196,6 +199,91 @@ export interface LocalAuthState {
   visitorData: string | null;
   dataSyncId: string | null;
   accountName: string | null;
+  authUser?: string | null;
+  pageId?: string | null;
+}
+
+export interface AuthDiagnostics {
+  isSignedIn: boolean;
+  sessionValid: boolean;
+  cookieKeyNames: string[];
+  hasSapisid: boolean;
+  accountLabel: string | null;
+  authUser?: string | null;
+  pageId?: string | null;
+  historyCount: number;
+  likedSongsCount: number;
+  likedPlaylistsCount: number;
+  keychainStatus: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface ExploreSyncPayload {
+  categories: PageRef[];
+  sections: BrowseSection[];
+  globalSections: BrowseSection[];
+  hasPersonalization: boolean;
+}
+
+export type RepeatMode = "off" | "all" | "one";
+
+export interface HomeSyncPayload {
+  featured: FeaturedSelection;
+  sections: BrowseSection[];
+  diagnostics: AuthDiagnostics;
+}
+
+export type DownloadStatus = "queued" | "downloading" | "completed" | "failed";
+
+export interface DownloadRecord {
+  song: Song;
+  localPath: string;
+  byteSize: number;
+  codec: string;
+  bitrateKbps: number;
+  downloadedAt: string;
+}
+
+export interface DownloadProgressEvent {
+  videoId: string;
+  status: DownloadStatus;
+  bytesDownloaded: number;
+  totalBytes: number;
+  error: string | null;
+}
+
+export interface ArtistWeight {
+  name: string;
+  score: number;
+  playCount: number;
+}
+
+export interface TasteProfile {
+  topArtists: ArtistWeight[];
+  recentTracks: Song[];
+  excludedTrackIds: string[];
+  excludedArtistNames: string[];
+  lastSyncedAt: string | null;
+  sessionValid: boolean;
+}
+
+export type FeaturedSource =
+  | "homePersonalized"
+  | "tasteMix"
+  | "regionalFallback";
+
+export interface FeaturedSelection {
+  badge: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string | null;
+  source: FeaturedSource;
+  pageRef: PageRef | null;
+  seedSong: Song | null;
+  tracks: Song[];
+  sessionValid: boolean;
+  lastSyncedAt: string | null;
 }
 
 export interface PlaybackStateEvent {
@@ -213,15 +301,21 @@ export interface PlaybackStateEvent {
   volume: number;
   audioMode: AudioMode;
   automixEnabled: boolean;
+  repeatMode: RepeatMode;
+  shuffleEnabled: boolean;
+  autoplaySimilarSongs: boolean;
   activePresetId: string | null;
   hasPreviousNormalProfile: boolean;
   queue: Song[];
   queueIndex: number;
+  manualQueue: Song[];
+  autoplayFinding: boolean;
   error: string | null;
 }
 
 export const PLAYBACK_EVENT_NAME = "sanjevibe://playback-state";
 export const AUTH_EVENT_NAME = "sanjevibe://auth-updated";
+export const DOWNLOAD_PROGRESS_EVENT_NAME = "sanjevibe://download-progress";
 
 export const ISO_EQ_FREQUENCIES = [
   31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
@@ -258,6 +352,15 @@ export const sanjeVibeApi = {
   homeFeed: () => call<BrowseSection[]>("home_feed"),
 
   exploreFeed: () => call<BrowseSection[]>("explore_feed"),
+  explorePersonalized: () => call<ExploreSyncPayload>("explore_personalized"),
+  setAutoplaySimilarSongs: (enabled: boolean) =>
+    call<PlaybackStateEvent>("set_autoplay_similar_songs", { enabled }),
+  getAutoplaySimilarSongs: () => call<boolean>("get_autoplay_similar_songs"),
+  setRepeatMode: (mode: RepeatMode) =>
+    call<PlaybackStateEvent>("set_repeat_mode", { mode }),
+  toggleShuffle: () => call<PlaybackStateEvent>("toggle_shuffle"),
+  setBrandAccountPageId: (pageId: string | null) =>
+    call<AuthDiagnostics>("set_brand_account_page_id", { pageId }),
 
   browsePage: (kind: RefKind, id: string, params?: string) =>
     call<BrowsePage>("browse_page", { kind, id, params: params ?? null }),
@@ -268,6 +371,11 @@ export const sanjeVibeApi = {
   clearAuthState: () => call<void>("clear_auth_state"),
   openGoogleSignIn: () => call<void>("open_google_signin"),
   completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
+  importYtmusicSession: (rawInput: string, accountLabel?: string) =>
+    call<HomeSyncPayload>("import_ytmusic_session", {
+      rawInput,
+      accountLabel: accountLabel ?? null,
+    }),
 
   // Lyrics
   fetchLyrics: (song: Song) => call<LyricLine[]>("fetch_lyrics", { song }),
@@ -278,6 +386,16 @@ export const sanjeVibeApi = {
   playSong: (song: Song) => call<PlaybackStateEvent>("play_song", { song }),
   playQueue: (songs: Song[], startIndex = 0) =>
     call<PlaybackStateEvent>("play_queue", { songs, startIndex }),
+  playNext: (song: Song) => call<PlaybackStateEvent>("play_next", { song }),
+  addToQueue: (song: Song) =>
+    call<PlaybackStateEvent>("add_to_queue", { song }),
+  clearManualQueue: () => call<PlaybackStateEvent>("clear_manual_queue"),
+  removeManualQueueAt: (index: number) =>
+    call<PlaybackStateEvent>("remove_manual_queue_at", { index }),
+  moveManualQueue: (from: number, to: number) =>
+    call<PlaybackStateEvent>("move_manual_queue", { from, to }),
+  removeUpNextAt: (contextIndex: number) =>
+    call<PlaybackStateEvent>("remove_up_next_at", { contextIndex }),
   togglePlayPause: () => call<PlaybackStateEvent>("toggle_play_pause"),
   seekTo: (seconds: number) => call<PlaybackStateEvent>("seek_to", { seconds }),
   nextTrack: () => call<PlaybackStateEvent>("next_track"),
@@ -329,6 +447,7 @@ export const sanjeVibeApi = {
       manualActive: manualActive ?? null,
     }),
   getDjDeckControls: () => call<DjDeckControls>("get_dj_deck_controls"),
+  resetAllSettings: () => call<PlaybackStateEvent>("reset_all_settings"),
 
   // SQLite Library, Playlists, Offline Downloads & Backup
   toggleLike: (song: Song) => call<boolean>("toggle_like", { song }),
@@ -337,6 +456,15 @@ export const sanjeVibeApi = {
   listLiked: () => call<TrackRecord[]>("list_liked"),
   listTracks: () => call<TrackRecord[]>("list_tracks"),
   listDownloads: () => call<TrackRecord[]>("list_downloads"),
+  listOfflineDownloads: () => call<DownloadRecord[]>("list_offline_downloads"),
+  getDownloadStatus: (videoId: string) =>
+    call<DownloadRecord | null>("get_download_status", { videoId }),
+  removeDownload: (videoId: string) =>
+    call<void>("remove_download", { videoId }),
+  downloadTrack: (song: Song) =>
+    call<DownloadRecord>("download_track", { song }),
+  downloadCollection: (songs: Song[]) =>
+    call<DownloadRecord[]>("download_collection", { songs }),
   downloadOffline: (song: Song) => call<string>("download_offline", { song }),
   listPlaylists: () => call<PlaylistRecord[]>("list_playlists"),
   createPlaylist: (name: string, songs: Song[] = []) =>
@@ -352,6 +480,17 @@ export const sanjeVibeApi = {
   openExternalDisplay: () => call<void>("open_external_display"),
   closeExternalDisplay: () => call<void>("close_external_display"),
   getMonitorCount: () => call<number>("get_monitor_count"),
+
+  // Taste-Synced Featured Selection, Full Home Feed & Session Diagnostics
+  syncTasteNow: () => call<FeaturedSelection>("sync_taste_now"),
+  syncHomeTaste: () => call<HomeSyncPayload>("sync_home_taste"),
+  getAuthDiagnostics: () => call<AuthDiagnostics>("get_auth_diagnostics"),
+  getFeaturedSelection: () =>
+    call<FeaturedSelection>("get_featured_selection"),
+  getTasteProfile: () => call<TasteProfile>("get_taste_profile"),
+  checkYtmusicSession: () => call<boolean>("check_ytmusic_session"),
+  excludeArtist: (artist: string) =>
+    call<FeaturedSelection>("exclude_artist", { artist }),
 
   // Real-time event listener
   onPlaybackState: async (
@@ -375,23 +514,25 @@ export const sanjeVibeApi = {
       handler(event.payload);
     });
   },
+
+  onDownloadProgress: async (
+    handler: (progress: DownloadProgressEvent) => void
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<DownloadProgressEvent>(
+      DOWNLOAD_PROGRESS_EVENT_NAME,
+      (event) => {
+        handler(event.payload);
+      }
+    );
+  },
 };
 
 export function songArtwork(song: Song | null, px = 320): string {
   if (!song) return "";
-  if (song.thumbnail) {
-    if (
-      song.thumbnail.includes("lh3.googleusercontent.com") ||
-      song.thumbnail.includes("yt3.ggpht.com")
-    ) {
-      const idx = song.thumbnail.lastIndexOf("=");
-      if (idx > 0) {
-        return `${song.thumbnail.slice(0, idx)}=w${px}-h${px}-l90-rj`;
-      }
-    }
-    return song.thumbnail;
-  }
-  return `https://i.ytimg.com/vi/${song.id}/hqdefault.jpg`;
+  return upgradeArtworkUrl(song.thumbnail, song.id, px);
 }
 
 export function formatTime(seconds: number): string {

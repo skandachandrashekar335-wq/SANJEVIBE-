@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
+
 pub mod analysis;
 pub mod audio;
 pub mod cache;
@@ -6,42 +9,91 @@ pub mod error;
 pub mod innertube;
 pub mod lyrics;
 pub mod models;
+pub mod taste;
 
 use crate::analysis::plan_transition_with_crossfade;
 use crate::audio::{AudioEngine, EngineTickEvent};
 use crate::cache::{CacheManager, PreparedAudio, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::error::Result;
+use crate::innertube::auth::{
+    clear_auth_from_keychain, cookie_key_names, extract_sapisid, load_auth_from_keychain,
+    parse_ytmusic_cookie_input, save_auth_to_keychain,
+};
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::LyricsClient;
+pub use crate::models::RepeatMode;
 use crate::models::{
-    AudioMode, BrowsePage, BrowseSection, DjDeckControls, EngineerParams, ImportSummary,
-    LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord, RefKind,
-    SearchFilter, SearchPage, Song, StudioPreset, TrackRecord,
+    AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
+    DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
+    ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
+    RefKind, SearchFilter, SearchPage, Song, StudioPreset, TasteProfile, TrackRecord,
 };
-use std::collections::HashSet;
+use crate::taste::{
+    build_personalized_explore, build_personalized_home_sections, build_taste_profile,
+    filter_autoplay_candidates, resolve_featured_selection, select_seed_song,
+};
+use chrono::Utc;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
+
+const AUTOPLAY_SETTING_KEY: &str = "autoplay_similar_songs";
+const MAX_RECENT_PLAYED: usize = 30;
 
 struct QueueState {
+    /// Context playlist / album / AutoPlay queue.
     items: Vec<Song>,
     original_items: Vec<Song>,
+    /// Spotify-style priority manual queue (`Next in queue`) played before context `items`.
+    manual_queue: Vec<Song>,
+    /// Currently playing track popped from `manual_queue` (preserves context `items[index]`).
+    active_manual_track: Option<Song>,
+    recent_played_ids: VecDeque<String>,
     index: usize,
     repeat_mode: RepeatMode,
+    shuffle_enabled: bool,
     current_prepared: Option<PreparedAudio>,
     next_prepared: Option<PreparedAudio>,
     is_loading: bool,
+    autoplay_finding: bool,
     last_error: Option<String>,
     listened_accum_sec: f64,
     play_recorded_for_current: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepeatMode {
-    Off,
-    All,
-    One,
+impl QueueState {
+    fn current_track(&self) -> Option<&Song> {
+        self.active_manual_track
+            .as_ref()
+            .or_else(|| self.items.get(self.index))
+    }
+
+    fn peek_next_track(&self) -> Option<&Song> {
+        self.manual_queue
+            .first()
+            .or_else(|| self.items.get(self.index + 1))
+    }
+}
+
+fn push_recent_played(recent: &mut VecDeque<String>, song_id: &str) {
+    recent.retain(|id| id != song_id);
+    recent.push_back(song_id.to_string());
+    while recent.len() > MAX_RECENT_PLAYED {
+        recent.pop_front();
+    }
+}
+
+pub fn should_trigger_autoplay(
+    remaining_after_current: usize,
+    autoplay_enabled: bool,
+    repeat_mode: RepeatMode,
+) -> bool {
+    autoplay_enabled
+        && repeat_mode == RepeatMode::Off
+        && remaining_after_current <= 2
 }
 
 /// High-level shared SanjeVibe core orchestrator used identically across desktop & mobile platforms.
@@ -54,6 +106,56 @@ pub struct SanjeVibeCore {
     queue: Arc<Mutex<QueueState>>,
     /// Monotonic generation token cancelling stale async downloads when users switch tracks rapidly.
     playback_gen: Arc<AtomicU64>,
+    load_abort: Arc<Mutex<Option<AbortHandle>>>,
+    prefetch_abort: Arc<Mutex<Option<AbortHandle>>>,
+    analysis_abort: Arc<Mutex<Option<AbortHandle>>>,
+    mix_abort: Arc<Mutex<Option<AbortHandle>>>,
+    last_coarse_sig: Arc<Mutex<Option<CoarseStateSig>>>,
+    featured_selection: Arc<Mutex<Option<FeaturedSelection>>>,
+    home_sections_cache: Arc<Mutex<Option<Vec<BrowseSection>>>>,
+    last_auth_error: Arc<Mutex<Option<String>>>,
+    keychain_status: Arc<Mutex<String>>,
+    autoplay_similar_songs: Arc<AtomicBool>,
+    history_count: Arc<AtomicUsize>,
+    liked_songs_count: Arc<AtomicUsize>,
+    liked_playlists_count: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoarseStateSig {
+    track_id: Option<String>,
+    is_playing: bool,
+    is_loading: bool,
+    is_mixing: bool,
+    duration_ms: u64,
+    bpm_tenths: Option<u32>,
+    queue_len: usize,
+    queue_index: usize,
+    repeat_mode: RepeatMode,
+    shuffle_enabled: bool,
+    autoplay_similar_songs: bool,
+    active_preset_id: Option<String>,
+    error: Option<String>,
+}
+
+impl CoarseStateSig {
+    fn from_snapshot(s: &PlaybackStateEvent) -> Self {
+        Self {
+            track_id: s.track.as_ref().map(|t| t.id.clone()),
+            is_playing: s.is_playing,
+            is_loading: s.is_loading,
+            is_mixing: s.is_mixing,
+            duration_ms: (s.duration_sec.max(0.0) * 1000.0) as u64,
+            bpm_tenths: s.bpm.map(|b| (b.max(0.0) * 10.0) as u32),
+            queue_len: s.queue.len(),
+            queue_index: s.queue_index,
+            repeat_mode: s.repeat_mode,
+            shuffle_enabled: s.shuffle_enabled,
+            autoplay_similar_songs: s.autoplay_similar_songs,
+            active_preset_id: s.active_preset_id.clone(),
+            error: s.error.clone(),
+        }
+    }
 }
 
 impl SanjeVibeCore {
@@ -84,6 +186,7 @@ impl SanjeVibeCore {
         if let Ok(Some(saved)) = cache.db.load_normal_profile() {
             audio.seed_previous_normal_profile(saved);
         }
+        let autoplay = cache.db.get_bool_setting(AUTOPLAY_SETTING_KEY, true);
 
         Ok(Self {
             data_dir: dir,
@@ -94,35 +197,348 @@ impl SanjeVibeCore {
             queue: Arc::new(Mutex::new(QueueState {
                 items: Vec::new(),
                 original_items: Vec::new(),
+                manual_queue: Vec::new(),
+                active_manual_track: None,
+                recent_played_ids: VecDeque::new(),
                 index: 0,
                 repeat_mode: RepeatMode::Off,
+                shuffle_enabled: false,
                 current_prepared: None,
                 next_prepared: None,
                 is_loading: false,
+                autoplay_finding: false,
                 last_error: None,
                 listened_accum_sec: 0.0,
                 play_recorded_for_current: false,
             })),
             playback_gen: Arc::new(AtomicU64::new(0)),
+            load_abort: Arc::new(Mutex::new(None)),
+            prefetch_abort: Arc::new(Mutex::new(None)),
+            analysis_abort: Arc::new(Mutex::new(None)),
+            mix_abort: Arc::new(Mutex::new(None)),
+            last_coarse_sig: Arc::new(Mutex::new(None)),
+            featured_selection: Arc::new(Mutex::new(None)),
+            home_sections_cache: Arc::new(Mutex::new(None)),
+            last_auth_error: Arc::new(Mutex::new(None)),
+            keychain_status: Arc::new(Mutex::new("uninitialized".to_string())),
+            autoplay_similar_songs: Arc::new(AtomicBool::new(autoplay)),
+            history_count: Arc::new(AtomicUsize::new(0)),
+            liked_songs_count: Arc::new(AtomicUsize::new(0)),
+            liked_playlists_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub async fn restore_auth(&self) -> Result<LocalAuthState> {
-        let auth = self.cache.db.load_auth_state()?;
+        let auth = match load_auth_from_keychain() {
+            Ok(Some(kc)) => {
+                *self.keychain_status.lock().await = "os-keychain".to_string();
+                kc
+            }
+            Ok(None) => {
+                let db_auth = self.cache.db.load_auth_state()?;
+                *self.keychain_status.lock().await = if db_auth.cookie.is_some() {
+                    "sqlite-fallback".to_string()
+                } else {
+                    "os-keychain-ready".to_string()
+                };
+                db_auth
+            }
+            Err(err) => {
+                *self.keychain_status.lock().await = format!("keychain-error: {err}");
+                *self.last_auth_error.lock().await = Some(err);
+                self.cache.db.load_auth_state()?
+            }
+        };
         self.innertube.set_auth(auth.clone()).await;
         Ok(auth)
     }
 
     pub async fn set_auth(&self, state: LocalAuthState) -> Result<()> {
         self.innertube.set_auth(state.clone()).await;
-        self.cache.db.save_auth_state(&state)?;
+        // Prefer OS keychain so HttpOnly cookies are never left in plaintext SQLite.
+        // Surface any Keychain error cleanly and fall back to SQLite only if keychain fails.
+        match save_auth_to_keychain(&state) {
+            Ok(()) => {
+                *self.keychain_status.lock().await = "os-keychain".to_string();
+                *self.last_auth_error.lock().await = None;
+                let _ = self.cache.db.clear_auth_state();
+            }
+            Err(err) => {
+                *self.keychain_status.lock().await = "sqlite-fallback".to_string();
+                *self.last_auth_error.lock().await = Some(err);
+                self.cache.db.save_auth_state(&state)?;
+            }
+        }
         Ok(())
     }
 
     pub async fn clear_auth(&self) -> Result<()> {
         self.innertube.set_auth(LocalAuthState::default()).await;
+        clear_auth_from_keychain();
         self.cache.db.clear_auth_state()?;
+        *self.featured_selection.lock().await = None;
+        *self.home_sections_cache.lock().await = None;
+        *self.last_auth_error.lock().await = None;
+        *self.keychain_status.lock().await = "os-keychain-ready".to_string();
+        self.history_count.store(0, Ordering::Relaxed);
+        self.liked_songs_count.store(0, Ordering::Relaxed);
+        self.liked_playlists_count.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Parses a YouTube Music `Cookie` header or Netscape `cookies.txt`, stores it STRICTLY
+    /// in the OS Keychain (never plaintext SQLite, never logged), and immediately validates
+    /// against `FEmusic_history` and `FEmusic_liked_playlists`.
+    pub async fn import_ytmusic_session(
+        &self,
+        raw_input: &str,
+        account_label: Option<String>,
+    ) -> Result<HomeSyncPayload> {
+        let cookie = parse_ytmusic_cookie_input(raw_input)
+            .map_err(crate::error::CoreError::InvalidState)?;
+        let auth = LocalAuthState {
+            cookie: Some(cookie),
+            visitor_data: None,
+            data_sync_id: None,
+            account_name: Some(
+                account_label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "YouTube Music".to_string()),
+            ),
+            auth_user: Some("0".to_string()),
+            page_id: None,
+        };
+        save_auth_to_keychain(&auth).map_err(|e| {
+            let msg = format!("Could not store session securely in OS Keychain: {e}");
+            crate::error::CoreError::InvalidState(msg)
+        })?;
+        let _ = self.cache.db.clear_auth_state();
+        *self.keychain_status.lock().await = "os-keychain".to_string();
+        *self.last_auth_error.lock().await = None;
+        self.innertube.set_auth(auth).await;
+        let payload = self.sync_home_taste().await?;
+        if !payload.diagnostics.session_valid {
+            *self.last_auth_error.lock().await = Some(
+                "Session imported, but YouTube Music returned a logged-out response. Re-export fresh cookies while signed in on music.youtube.com."
+                    .to_string(),
+            );
+        }
+        Ok(HomeSyncPayload {
+            diagnostics: self.get_auth_diagnostics().await,
+            ..payload
+        })
+    }
+
+    pub async fn get_auth_diagnostics(&self) -> AuthDiagnostics {
+        let auth = self.innertube.auth_state().await;
+        let is_signed_in = auth.cookie.is_some();
+        let (cookie_names, has_sapisid) = match auth.cookie.as_deref() {
+            Some(c) => (cookie_key_names(c), extract_sapisid(c).is_some()),
+            None => (Vec::new(), false),
+        };
+        let profile = self.cache.db.load_taste_profile().ok().flatten();
+        let session_valid = if is_signed_in {
+            profile.as_ref().map(|p| p.session_valid).unwrap_or(false)
+        } else {
+            false
+        };
+        let last_sync_at = profile.and_then(|p| p.last_synced_at);
+        let last_error = self.last_auth_error.lock().await.clone();
+        let keychain_status = self.keychain_status.lock().await.clone();
+
+        AuthDiagnostics {
+            is_signed_in,
+            session_valid,
+            cookie_key_names: cookie_names,
+            has_sapisid,
+            account_label: auth.account_name,
+            auth_user: auth.auth_user,
+            page_id: auth.page_id,
+            history_count: self.history_count.load(Ordering::Relaxed),
+            liked_songs_count: self.liked_songs_count.load(Ordering::Relaxed),
+            liked_playlists_count: self.liked_playlists_count.load(Ordering::Relaxed),
+            last_sync_at,
+            last_error,
+            keychain_status,
+        }
+    }
+
+    pub async fn check_session_valid(&self) -> bool {
+        self.innertube.is_session_valid().await
+    }
+
+    /// Refreshes the full taste-synced Home experience: hero card + ranked personalized shelves +
+    /// safe auth diagnostics (cookie key names only).
+    pub async fn sync_home_taste(&self) -> Result<HomeSyncPayload> {
+        let has_cookie = self.innertube.auth_state().await.cookie.is_some();
+        let session_valid = if has_cookie {
+            self.innertube.is_session_valid().await
+        } else {
+            false
+        };
+
+        let home_sections = self.innertube.home().await.unwrap_or_default();
+        let mut remote_history: Vec<Song> = Vec::new();
+        let mut liked_songs: Vec<Song> = Vec::new();
+        let mut liked_playlists: Vec<BrowseSection> = Vec::new();
+
+        if session_valid {
+            let (hist, likes, pls) = tokio::join!(
+                self.innertube.history(),
+                self.innertube.liked_songs(),
+                self.innertube.liked_playlists(),
+            );
+            if let Ok(h) = hist {
+                remote_history = h;
+            }
+            if let Ok(l) = likes {
+                liked_songs = l;
+            }
+            if let Ok(p) = pls {
+                liked_playlists = p;
+            }
+        }
+        self.history_count.store(remote_history.len(), Ordering::Relaxed);
+        self.liked_songs_count.store(liked_songs.len(), Ordering::Relaxed);
+        let playlist_item_count: usize = liked_playlists.iter().map(|s| s.items.len()).sum();
+        self.liked_playlists_count
+            .store(playlist_item_count, Ordering::Relaxed);
+
+        let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
+        let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();
+        let profile = build_taste_profile(
+            &local_tracks,
+            &remote_history,
+            &excluded_artists,
+            session_valid,
+            Utc::now(),
+        );
+        let _ = self.cache.db.save_taste_profile(&profile);
+
+        // Seed radio mixes from the top 2–3 non-excluded recent tracks/artists
+        let seed_song = select_seed_song(&profile);
+        let mut hero_radio_tracks = Vec::new();
+        let mut artist_radio_shelves: Vec<(String, Vec<Song>)> = Vec::new();
+        let mut used_artists: HashSet<String> = HashSet::new();
+
+        for cand in profile.recent_tracks.iter().take(6) {
+            if artist_radio_shelves.len() >= 3 {
+                break;
+            }
+            let primary_artist = crate::taste::split_artists(&cand.artist)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if primary_artist.is_empty()
+                || !used_artists.insert(primary_artist.to_lowercase())
+            {
+                continue;
+            }
+            if let Ok(tracks) = self.innertube.radio_mix(&cand.id).await {
+                if seed_song.as_ref().map(|s| s.id.as_str()) == Some(cand.id.as_str()) {
+                    hero_radio_tracks = tracks.clone();
+                }
+                if !tracks.is_empty() {
+                    artist_radio_shelves.push((primary_artist, tracks));
+                }
+            }
+        }
+        if hero_radio_tracks.is_empty() {
+            if let Some(ref seed) = seed_song {
+                hero_radio_tracks = self.innertube.radio_mix(&seed.id).await.unwrap_or_default();
+            }
+        }
+
+        let featured =
+            resolve_featured_selection(&profile, &home_sections, hero_radio_tracks, seed_song);
+        let sections = build_personalized_home_sections(
+            &profile,
+            &remote_history,
+            &liked_songs,
+            &liked_playlists,
+            &home_sections,
+            artist_radio_shelves,
+        );
+
+        *self.featured_selection.lock().await = Some(featured.clone());
+        *self.home_sections_cache.lock().await = Some(sections.clone());
+        let diagnostics = self.get_auth_diagnostics().await;
+
+        Ok(HomeSyncPayload {
+            featured,
+            sections,
+            diagnostics,
+        })
+    }
+
+    pub async fn sync_taste_now(&self) -> Result<FeaturedSelection> {
+        Ok(self.sync_home_taste().await?.featured)
+    }
+
+    pub async fn get_home_sections_cached(&self) -> Vec<BrowseSection> {
+        if let Some(cached) = self.home_sections_cache.lock().await.clone() {
+            return cached;
+        }
+        let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
+        let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();
+        let profile = build_taste_profile(
+            &local_tracks,
+            &[],
+            &excluded_artists,
+            false,
+            Utc::now(),
+        );
+        if !profile.recent_tracks.is_empty() {
+            return build_personalized_home_sections(&profile, &[], &[], &[], &[], Vec::new());
+        }
+        self.innertube.home().await.unwrap_or_default()
+    }
+
+    pub async fn get_featured_selection(&self) -> FeaturedSelection {
+        if let Some(cached) = self.featured_selection.lock().await.clone() {
+            return cached;
+        }
+        // Build instant local-only preview without network blocking if not synced yet
+        let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
+        let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();
+        let session_valid = self
+            .cache
+            .db
+            .load_taste_profile()
+            .ok()
+            .flatten()
+            .map(|p| p.session_valid)
+            .unwrap_or(false);
+        let profile = build_taste_profile(
+            &local_tracks,
+            &[],
+            &excluded_artists,
+            session_valid,
+            Utc::now(),
+        );
+        let seed_song = select_seed_song(&profile);
+        resolve_featured_selection(&profile, &[], Vec::new(), seed_song)
+    }
+
+    pub async fn get_taste_profile(&self) -> Result<TasteProfile> {
+        if let Some(saved) = self.cache.db.load_taste_profile()? {
+            return Ok(saved);
+        }
+        let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
+        let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();
+        Ok(build_taste_profile(
+            &local_tracks,
+            &[],
+            &excluded_artists,
+            false,
+            Utc::now(),
+        ))
+    }
+
+    pub async fn exclude_artist(&self, artist_name: &str) -> Result<FeaturedSelection> {
+        self.cache.db.exclude_artist(artist_name)?;
+        self.sync_taste_now().await
     }
 
     // --- InnerTube Discovery & Browse ---
@@ -145,7 +561,73 @@ impl SanjeVibeCore {
     }
 
     pub async fn explore(&self) -> Result<Vec<BrowseSection>> {
-        self.innertube.explore().await
+        Ok(self.explore_personalized().await?.sections)
+    }
+
+    pub async fn explore_personalized(&self) -> Result<ExploreSyncPayload> {
+        let has_cookie = self.innertube.auth_state().await.cookie.is_some();
+        let raw = self.innertube.explore().await?;
+        let (likes, pls) = if has_cookie {
+            let (l, p) = tokio::join!(self.innertube.liked_songs(), self.innertube.liked_playlists());
+            (l.unwrap_or_default(), p.unwrap_or_default())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let profile = self.get_taste_profile().await.unwrap_or_default();
+        Ok(build_personalized_explore(&profile, &raw, &likes, &pls))
+    }
+
+    pub async fn set_autoplay_similar_songs(&self, enabled: bool) -> PlaybackStateEvent {
+        self.autoplay_similar_songs.store(enabled, Ordering::SeqCst);
+        let _ = self.cache.db.set_bool_setting(AUTOPLAY_SETTING_KEY, enabled);
+        self.snapshot().await
+    }
+
+    pub fn get_autoplay_similar_songs(&self) -> bool {
+        self.autoplay_similar_songs.load(Ordering::SeqCst)
+    }
+
+    pub async fn set_repeat_mode(&self, mode: RepeatMode) -> PlaybackStateEvent {
+        {
+            self.queue.lock().await.repeat_mode = mode;
+        }
+        self.snapshot().await
+    }
+
+    pub async fn toggle_shuffle(&self) -> PlaybackStateEvent {
+        {
+            let mut q = self.queue.lock().await;
+            q.shuffle_enabled = !q.shuffle_enabled;
+            if let Some(current) = q.items.get(q.index).cloned() {
+                if q.shuffle_enabled && q.items.len() > 2 {
+                    let mut rest: Vec<Song> = q
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != q.index)
+                        .map(|(_, s)| s.clone())
+                        .collect();
+                    // Deterministic time-seeded Fisher-Yates shuffle without adding rand dependency
+                    let mut seed = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+                    for i in (1..rest.len()).rev() {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let j = (seed as usize) % (i + 1);
+                        rest.swap(i, j);
+                    }
+                    let mut new_items = Vec::with_capacity(rest.len() + 1);
+                    new_items.push(current);
+                    new_items.extend(rest);
+                    q.items = new_items;
+                    q.index = 0;
+                } else if !q.shuffle_enabled && !q.original_items.is_empty() {
+                    let orig = q.original_items.clone();
+                    let pos = orig.iter().position(|s| s.id == current.id).unwrap_or(0);
+                    q.items = orig;
+                    q.index = pos;
+                }
+            }
+        }
+        self.snapshot().await
     }
 
     pub async fn browse_page(
@@ -179,32 +661,146 @@ impl SanjeVibeCore {
             return Ok(self.snapshot().await);
         }
         let idx = start_index.min(songs.len() - 1);
-        let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.abort_all_and_bump_gen().await;
+        self.audio.stop();
         {
             let mut q = self.queue.lock().await;
+            if let Some(cur) = songs.get(idx) {
+                push_recent_played(&mut q.recent_played_ids, &cur.id);
+            }
             q.items = songs.clone();
             q.original_items = songs;
+            q.active_manual_track = None;
             q.index = idx;
+            q.current_prepared = None;
             q.next_prepared = None;
             q.is_loading = true;
+            q.autoplay_finding = false;
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
         }
-        self.load_current_and_prefetch(gen).await;
+        let seed_for_autoplay = {
+            let q = self.queue.lock().await;
+            let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
+            if self.autoplay_similar_songs.load(Ordering::SeqCst)
+                && q.repeat_mode == RepeatMode::Off
+                && rem <= 2
+            {
+                q.items.last().or_else(|| q.current_track()).map(|s| s.id.clone())
+            } else {
+                None
+            }
+        };
+        self.spawn_load_current_and_prefetch(gen).await;
+        if let Some(seed_id) = seed_for_autoplay {
+            self.spawn_up_next_mix(gen, seed_id).await;
+        }
         Ok(self.snapshot().await)
     }
 
     pub async fn play_song(&self, song: Song) -> Result<PlaybackStateEvent> {
-        let mut queue = vec![song.clone()];
-        if let Ok(mix) = self.innertube.up_next_mix(&song.id).await {
-            for s in mix.into_iter().take(25) {
-                if !self.is_disliked(&s.id) {
-                    queue.push(s);
+        let gen = self.abort_all_and_bump_gen().await;
+        self.audio.stop();
+        {
+            let mut q = self.queue.lock().await;
+            push_recent_played(&mut q.recent_played_ids, &song.id);
+            q.items = vec![song.clone()];
+            q.original_items = vec![song.clone()];
+            q.active_manual_track = None;
+            q.index = 0;
+            q.current_prepared = None;
+            q.next_prepared = None;
+            q.is_loading = true;
+            q.autoplay_finding = false;
+            q.last_error = None;
+            q.listened_accum_sec = 0.0;
+            q.play_recorded_for_current = false;
+        }
+        self.spawn_load_current_and_prefetch(gen).await;
+        let should_prefetch_radio = self.autoplay_similar_songs.load(Ordering::SeqCst)
+            && self.queue.lock().await.repeat_mode == RepeatMode::Off;
+        if should_prefetch_radio {
+            self.spawn_up_next_mix(gen, song.id).await;
+        }
+        Ok(self.snapshot().await)
+    }
+
+    /// Inserts a track at the FRONT of the manual priority queue (`Next in queue`).
+    pub async fn play_next(&self, song: Song) -> PlaybackStateEvent {
+        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let should_prefetch = {
+            let mut q = self.queue.lock().await;
+            q.manual_queue.retain(|s| s.id != song.id);
+            q.manual_queue.insert(0, song);
+            q.manual_queue.len() == 1 && q.current_prepared.is_some()
+        };
+        if should_prefetch {
+            self.spawn_prefetch_next(gen).await;
+        }
+        self.snapshot().await
+    }
+
+    /// Appends a track to the END of the manual priority queue (`Next in queue`).
+    pub async fn add_to_queue(&self, song: Song) -> PlaybackStateEvent {
+        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let should_prefetch = {
+            let mut q = self.queue.lock().await;
+            q.manual_queue.retain(|s| s.id != song.id);
+            q.manual_queue.push(song);
+            q.manual_queue.len() == 1 && q.current_prepared.is_some()
+        };
+        if should_prefetch {
+            self.spawn_prefetch_next(gen).await;
+        }
+        self.snapshot().await
+    }
+
+    /// Clears manual priority queue additions WITHOUT stopping the current song or losing `Up Next`.
+    pub async fn clear_manual_queue(&self) -> PlaybackStateEvent {
+        let gen = self.playback_gen.load(Ordering::SeqCst);
+        {
+            let mut q = self.queue.lock().await;
+            q.manual_queue.clear();
+            q.next_prepared = None;
+        }
+        self.spawn_prefetch_next(gen).await;
+        self.snapshot().await
+    }
+
+    pub async fn remove_manual_queue_at(&self, idx: usize) -> PlaybackStateEvent {
+        {
+            let mut q = self.queue.lock().await;
+            if idx < q.manual_queue.len() {
+                q.manual_queue.remove(idx);
+            }
+        }
+        self.snapshot().await
+    }
+
+    pub async fn move_manual_queue(&self, from: usize, to: usize) -> PlaybackStateEvent {
+        {
+            let mut q = self.queue.lock().await;
+            let len = q.manual_queue.len();
+            if from < len && to < len && from != to {
+                let item = q.manual_queue.remove(from);
+                q.manual_queue.insert(to, item);
+            }
+        }
+        self.snapshot().await
+    }
+
+    pub async fn remove_up_next_at(&self, context_index: usize) -> PlaybackStateEvent {
+        {
+            let mut q = self.queue.lock().await;
+            if context_index < q.items.len() && context_index != q.index {
+                q.items.remove(context_index);
+                if context_index < q.index {
+                    q.index = q.index.saturating_sub(1);
                 }
             }
         }
-        self.play_queue(queue, 0).await
+        self.snapshot().await
     }
 
     pub async fn toggle_play_pause(&self) -> PlaybackStateEvent {
@@ -233,47 +829,117 @@ impl SanjeVibeCore {
 
     pub async fn next_track(&self) -> Result<PlaybackStateEvent> {
         if let Some(swapped_id) = self.audio.cut_to_scheduled() {
-            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut q = self.queue.lock().await;
-            if let Some(pos) = q.items.iter().position(|s| s.id == swapped_id) {
-                q.index = pos;
+            let gen = self.abort_all_and_bump_gen().await;
+            let seed_for_autoplay = {
+                let mut q = self.queue.lock().await;
+                if q.manual_queue.first().map(|s| s.id.as_str()) == Some(swapped_id.as_str()) {
+                    let m = q.manual_queue.remove(0);
+                    q.active_manual_track = Some(m);
+                } else if let Some(pos) = q.items.iter().position(|s| s.id == swapped_id) {
+                    q.active_manual_track = None;
+                    q.index = pos;
+                }
+                push_recent_played(&mut q.recent_played_ids, &swapped_id);
                 q.current_prepared = q.next_prepared.take();
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
+                let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
+                if should_trigger_autoplay(
+                    rem,
+                    self.autoplay_similar_songs.load(Ordering::SeqCst),
+                    q.repeat_mode,
+                ) {
+                    q.items.last().or_else(|| q.current_track()).map(|s| s.id.clone())
+                } else {
+                    None
+                }
+            };
+            self.spawn_prefetch_next(gen).await;
+            if let Some(seed_id) = seed_for_autoplay {
+                self.spawn_up_next_mix(gen, seed_id).await;
             }
-            drop(q);
-            self.prefetch_next(gen).await;
             return Ok(self.snapshot().await);
         }
 
-        let next_idx_opt = {
+        let (advanced, replay_one, empty_queue_seed, bg_autoplay_seed) = {
             let mut q = self.queue.lock().await;
-            if let Some(cur_song) = q.items.get(q.index).cloned() {
-                if !q.play_recorded_for_current {
-                    let _ = self.cache.db.record_skip(&cur_song);
-                }
-            }
-            if q.index + 1 < q.items.len() {
-                q.index += 1;
-                Some(q.index)
-            } else if q.repeat_mode == RepeatMode::All && !q.items.is_empty() {
-                q.index = 0;
-                Some(0)
+            if q.repeat_mode == RepeatMode::One && q.current_track().is_some() {
+                (false, true, None, None)
             } else {
-                None
+                if let Some(cur_song) = q.current_track().cloned() {
+                    if !q.play_recorded_for_current {
+                        let _ = self.cache.db.record_skip(&cur_song);
+                    }
+                }
+                let mut did_advance = false;
+                if !q.manual_queue.is_empty() {
+                    let next_manual = q.manual_queue.remove(0);
+                    push_recent_played(&mut q.recent_played_ids, &next_manual.id);
+                    q.active_manual_track = Some(next_manual);
+                    did_advance = true;
+                } else if q.index + 1 < q.items.len() {
+                    q.active_manual_track = None;
+                    q.index += 1;
+                    if let Some(s) = q.items.get(q.index).cloned() {
+                        push_recent_played(&mut q.recent_played_ids, &s.id);
+                    }
+                    did_advance = true;
+                } else if q.repeat_mode == RepeatMode::All && !q.items.is_empty() {
+                    q.active_manual_track = None;
+                    q.index = 0;
+                    if let Some(s) = q.items.first().cloned() {
+                        push_recent_played(&mut q.recent_played_ids, &s.id);
+                    }
+                    did_advance = true;
+                }
+
+                let autoplay_on = self.autoplay_similar_songs.load(Ordering::SeqCst)
+                    && q.repeat_mode == RepeatMode::Off;
+                if !did_advance && autoplay_on {
+                    // End-of-track safety net: immediately fetch similar tracks instead of dropping to Idle
+                    let seed = q.current_track().cloned();
+                    if seed.is_some() {
+                        q.autoplay_finding = true;
+                    }
+                    (false, false, seed, None)
+                } else {
+                    let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
+                    let bg_seed = if autoplay_on && rem <= 2 {
+                        q.items.last().or_else(|| q.current_track()).map(|s| s.id.clone())
+                    } else {
+                        None
+                    };
+                    (did_advance, false, None, bg_seed)
+                }
             }
         };
 
-        if next_idx_opt.is_some() {
-            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if replay_one {
+            return Ok(self.seek(0.0).await);
+        }
+
+        if advanced {
+            let gen = self.abort_all_and_bump_gen().await;
+            self.audio.stop();
             {
                 let mut q = self.queue.lock().await;
                 q.is_loading = true;
+                q.autoplay_finding = false;
+                q.last_error = None;
+                q.current_prepared = None;
                 q.next_prepared = None;
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
             }
-            self.load_current_and_prefetch(gen).await;
+            self.spawn_load_current_and_prefetch(gen).await;
+        }
+        if let Some(seed_id) = bg_autoplay_seed {
+            let gen = self.playback_gen.load(Ordering::SeqCst);
+            self.spawn_up_next_mix(gen, seed_id).await;
+        }
+        if let Some(seed_song) = empty_queue_seed {
+            let gen = self.abort_all_and_bump_gen().await;
+            self.spawn_autoplay_find_and_play(gen, seed_song).await;
         }
         Ok(self.snapshot().await)
     }
@@ -292,15 +958,18 @@ impl SanjeVibeCore {
             }
         };
         if prev_idx_opt.is_some() {
-            let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let gen = self.abort_all_and_bump_gen().await;
+            self.audio.stop();
             {
                 let mut q = self.queue.lock().await;
                 q.is_loading = true;
+                q.last_error = None;
+                q.current_prepared = None;
                 q.next_prepared = None;
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
             }
-            self.load_current_and_prefetch(gen).await;
+            self.spawn_load_current_and_prefetch(gen).await;
         }
         Ok(self.snapshot().await)
     }
@@ -331,8 +1000,15 @@ impl SanjeVibeCore {
     }
 
     pub async fn tick_60hz(&self) -> Option<PlaybackStateEvent> {
+        self.tick_60hz_throttled(true).await
+    }
+
+    /// 60 Hz internal engine step that emits immediately on coarse state/event changes and
+    /// skips cloning full `PlaybackStateEvent` snapshots on non-telemetry ticks.
+    pub async fn tick_60hz_throttled(&self, allow_telemetry: bool) -> Option<PlaybackStateEvent> {
         let events = self.audio.step();
         let is_playing = self.audio.is_playing();
+        let is_mixing = self.audio.is_mixing();
         {
             let mut q = self.queue.lock().await;
             if is_playing {
@@ -341,39 +1017,113 @@ impl SanjeVibeCore {
                     if let Some(song) = q.items.get(q.index).cloned() {
                         let _ = self.cache.db.record_play(&song, 30.0);
                         q.play_recorded_for_current = true;
+                        // Invalidate cached featured selection so the next refresh reflects this play
+                        let fs = self.featured_selection.clone();
+                        tokio::spawn(async move {
+                            *fs.lock().await = None;
+                        });
                     }
                 }
             }
         }
 
+        let mut had_event = false;
         for ev in events {
+            had_event = true;
             match ev {
                 EngineTickEvent::Swapped { new_song_id } => {
                     let gen = self.playback_gen.load(Ordering::SeqCst);
-                    {
+                    let seed_for_autoplay = {
                         let mut q = self.queue.lock().await;
-                        if let Some(pos) = q.items.iter().position(|s| s.id == new_song_id) {
+                        if q.manual_queue.first().map(|s| s.id.as_str()) == Some(new_song_id.as_str()) {
+                            let m = q.manual_queue.remove(0);
+                            q.active_manual_track = Some(m);
+                        } else if let Some(pos) = q.items.iter().position(|s| s.id == new_song_id) {
+                            q.active_manual_track = None;
                             q.index = pos;
-                            q.current_prepared = q.next_prepared.take();
-                            q.listened_accum_sec = 0.0;
-                            q.play_recorded_for_current = false;
                         }
+                        push_recent_played(&mut q.recent_played_ids, &new_song_id);
+                        q.current_prepared = q.next_prepared.take();
+                        q.listened_accum_sec = 0.0;
+                        q.play_recorded_for_current = false;
+                        let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
+                        if should_trigger_autoplay(
+                            rem,
+                            self.autoplay_similar_songs.load(Ordering::SeqCst),
+                            q.repeat_mode,
+                        ) {
+                            q.items.last().or_else(|| q.current_track()).map(|s| s.id.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    self.spawn_prefetch_next(gen).await;
+                    if let Some(seed_id) = seed_for_autoplay {
+                        self.spawn_up_next_mix(gen, seed_id).await;
                     }
-                    self.prefetch_next(gen).await;
                 }
                 EngineTickEvent::Finished => {
                     let _ = self.next_track().await;
                 }
+                EngineTickEvent::DecodeFailed { song_id } => {
+                    let mut q = self.queue.lock().await;
+                    q.is_loading = false;
+                    q.last_error = Some(format!("Playback failed to decode '{song_id}'"));
+                }
                 EngineTickEvent::MixingChanged(_) => {}
             }
         }
-        Some(self.snapshot().await)
+
+        // Fast check without cloning `queue: Vec<Song>` on quiet idle ticks
+        let coarse_changed = {
+            let q = self.queue.lock().await;
+            let track_id = q.current_track().map(|t| t.id.as_str());
+            let analysis = self.audio.current_analysis();
+            let dur = {
+                let d = self.audio.current_duration_sec();
+                if d > 0.0 {
+                    d
+                } else {
+                    q.current_track().map(|t| t.duration as f64).unwrap_or(0.0)
+                }
+            };
+            let sig = CoarseStateSig {
+                track_id: track_id.map(str::to_string),
+                is_playing,
+                is_loading: q.is_loading || q.autoplay_finding,
+                is_mixing,
+                duration_ms: (dur.max(0.0) * 1000.0) as u64,
+                bpm_tenths: analysis.as_ref().map(|a| (a.bpm.max(0.0) * 10.0) as u32),
+                queue_len: q.items.len() + q.manual_queue.len(),
+                queue_index: q.index,
+                repeat_mode: q.repeat_mode,
+                shuffle_enabled: q.shuffle_enabled,
+                autoplay_similar_songs: self.autoplay_similar_songs.load(Ordering::SeqCst),
+                active_preset_id: self.audio.active_preset_id(),
+                error: q.last_error.clone(),
+            };
+            let mut last = self.last_coarse_sig.lock().await;
+            if last.as_ref() != Some(&sig) {
+                *last = Some(sig);
+                true
+            } else {
+                false
+            }
+        };
+
+        if had_event || coarse_changed || (allow_telemetry && (is_playing || is_mixing)) {
+            let snap = self.snapshot().await;
+            *self.last_coarse_sig.lock().await = Some(CoarseStateSig::from_snapshot(&snap));
+            Some(snap)
+        } else {
+            None
+        }
     }
 
     pub async fn snapshot(&self) -> PlaybackStateEvent {
         let q = self.queue.lock().await;
-        let track = q.items.get(q.index).cloned();
-        let artwork_url = track.as_ref().map(|s| s.artwork_url(600));
+        let track = q.current_track().cloned();
+        let artwork_url = track.as_ref().map(|s| s.artwork_url(1200));
         let analysis = self.audio.current_analysis();
         let duration_sec = {
             let d = self.audio.current_duration_sec();
@@ -400,10 +1150,15 @@ impl SanjeVibeCore {
             volume: self.audio.volume(),
             audio_mode: cfg.audio_mode,
             automix_enabled: cfg.automix_enabled,
+            repeat_mode: q.repeat_mode,
+            shuffle_enabled: q.shuffle_enabled,
+            autoplay_similar_songs: self.autoplay_similar_songs.load(Ordering::SeqCst),
             active_preset_id: self.audio.active_preset_id(),
             has_previous_normal_profile: self.audio.has_previous_normal_profile(),
             queue: q.items.clone(),
             queue_index: q.index,
+            manual_queue: q.manual_queue.clone(),
+            autoplay_finding: q.autoplay_finding,
             error: q.last_error.clone(),
         }
     }
@@ -439,9 +1194,31 @@ impl SanjeVibeCore {
         self.cache.db.list_downloads()
     }
 
+    pub fn list_download_records(&self) -> Result<Vec<DownloadRecord>> {
+        self.cache.db.list_download_records()
+    }
+
+    pub fn get_download_status(&self, video_id: &str) -> Result<Option<DownloadRecord>> {
+        self.cache.db.get_download_record(video_id)
+    }
+
+    pub fn remove_download(&self, video_id: &str) -> Result<()> {
+        self.cache.remove_download(video_id, &self.data_dir)
+    }
+
     pub async fn download_offline(&self, song: &Song) -> Result<PathBuf> {
         self.cache
             .download_offline(song, &self.innertube, &self.data_dir)
+            .await
+    }
+
+    pub async fn download_track_with_progress(
+        &self,
+        song: &Song,
+        on_event: Option<Arc<dyn Fn(DownloadProgressEvent) + Send + Sync>>,
+    ) -> Result<DownloadRecord> {
+        self.cache
+            .download_offline_with_progress(song, &self.innertube, &self.data_dir, on_event)
             .await
     }
 
@@ -561,6 +1338,16 @@ impl SanjeVibeCore {
         self.audio.dj_deck_controls()
     }
 
+    /// Resets all audio, EQ, DSP, AutoMix, DJ deck, AutoPlay, and volume settings to factory defaults.
+    /// Preserves all music taste (`tracks`, `playlists`, `downloads`) and account auth data.
+    pub async fn reset_all_settings(&self) -> Result<PlaybackStateEvent> {
+        self.audio.reset_all_settings();
+        self.autoplay_similar_songs.store(true, Ordering::SeqCst);
+        let _ = self.cache.db.set_bool_setting(AUTOPLAY_SETTING_KEY, true);
+        let _ = self.cache.db.clear_normal_profile();
+        Ok(self.snapshot().await)
+    }
+
     pub fn export_backup_json(&self) -> Result<String> {
         self.cache.db.export_backup_json()
     }
@@ -569,108 +1356,433 @@ impl SanjeVibeCore {
         self.cache.db.import_backup_json(json)
     }
 
-    async fn load_current_and_prefetch(&self, gen: u64) {
-        let (song_opt, pinned) = {
-            let q = self.queue.lock().await;
-            let song = q.items.get(q.index).cloned();
-            let mut p = HashSet::new();
-            if let Some(ref s) = song {
-                p.insert(s.id.clone());
-            }
-            if let Some(n) = q.items.get(q.index + 1) {
-                p.insert(n.id.clone());
-            }
-            (song, p)
-        };
-
-        let Some(song) = song_opt else {
-            if self.playback_gen.load(Ordering::SeqCst) == gen {
-                self.queue.lock().await.is_loading = false;
-            }
-            return;
-        };
-
-        match self.cache.prepare_track(&song, &self.innertube, &pinned).await {
-            Ok(prepared) => {
-                // Drop stale download result if user already clicked a newer song
-                if self.playback_gen.load(Ordering::SeqCst) != gen {
-                    tracing::info!(
-                        "Discarding stale load for song={} (gen={gen} != current)",
-                        song.id
-                    );
-                    return;
-                }
-                self.audio
-                    .start_track(&prepared, prepared.analysis.leading_silence);
-                let mut q = self.queue.lock().await;
-                q.current_prepared = Some(prepared);
-                q.is_loading = false;
-                q.last_error = None;
-            }
-            Err(err) => {
-                if self.playback_gen.load(Ordering::SeqCst) != gen {
-                    return;
-                }
-                let mut q = self.queue.lock().await;
-                q.is_loading = false;
-                q.last_error = Some(err.to_string());
+    async fn abort_all_and_bump_gen(&self) -> u64 {
+        let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        for slot in [
+            &self.load_abort,
+            &self.prefetch_abort,
+            &self.analysis_abort,
+            &self.mix_abort,
+        ] {
+            if let Some(h) = slot.lock().await.take() {
+                h.abort();
             }
         }
-        drop(pinned);
-        self.prefetch_next(gen).await;
+        gen
     }
 
-    async fn prefetch_next(&self, gen: u64) {
-        if self.playback_gen.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let (cur_opt, next_song_opt, pinned) = {
-            let q = self.queue.lock().await;
-            let cur = q.current_prepared.clone();
-            let next_song = q.items.get(q.index + 1).cloned();
-            let mut p = HashSet::new();
-            if let Some(ref c) = cur {
-                p.insert(c.song_id.clone());
-            }
-            if let Some(ref n) = next_song {
-                p.insert(n.id.clone());
-            }
-            (cur, next_song, p)
-        };
+    async fn spawn_up_next_mix(&self, gen: u64, seed_song_id: String) {
+        let innertube = self.innertube.clone();
+        let cache = self.cache.clone();
+        let queue = self.queue.clone();
+        let playback_gen = self.playback_gen.clone();
+        let prefetch_slot = self.prefetch_abort.clone();
+        let audio = self.audio.clone();
+        let autoplay_flag = self.autoplay_similar_songs.clone();
 
-        let Some(next_song) = next_song_opt else {
-            return;
-        };
-
-        if let Ok(next_prep) = self
-            .cache
-            .prepare_track(&next_song, &self.innertube, &pinned)
-            .await
-        {
-            if self.playback_gen.load(Ordering::SeqCst) != gen {
-                tracing::info!(
-                    "Discarding stale prefetch for song={} (gen={gen})",
-                    next_song.id
-                );
+        let task = tokio::spawn(async move {
+            if !autoplay_flag.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(cur_prep) = cur_opt {
-                if self.audio.mixer_config().automix_enabled {
-                    let pos = self.audio.current_position_sec();
-                    let xfade = self.audio.engineer_params().crossfade_sec;
-                    let plan = plan_transition_with_crossfade(
-                        &cur_prep.analysis,
-                        &next_prep.analysis,
-                        pos,
-                        xfade,
-                    );
-                    if plan.mix_start_a.is_finite() {
-                        self.audio.schedule_next(&next_prep, plan);
+            let Ok(mix) = innertube.up_next_mix(&seed_song_id).await else {
+                return;
+            };
+            if playback_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let excluded_artists: HashSet<String> = cache
+                .db
+                .list_excluded_artists()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let excluded_track_ids: HashSet<String> = cache
+                .db
+                .list_tracks()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.disliked)
+                .map(|t| t.song.id)
+                .collect();
+
+            let added = {
+                let mut q = queue.lock().await;
+                if q.repeat_mode != RepeatMode::Off || !autoplay_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
+                let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
+                let filtered = filter_autoplay_candidates(
+                    mix,
+                    &queue_ids,
+                    &recent_ids,
+                    &excluded_track_ids,
+                    &excluded_artists,
+                    20,
+                );
+                let count = filtered.len();
+                for s in filtered {
+                    q.items.push(s.clone());
+                    q.original_items.push(s);
+                }
+                count
+            };
+            if added > 0 && playback_gen.load(Ordering::SeqCst) == gen {
+                Self::spawn_prefetch_next_inner(
+                    gen,
+                    innertube,
+                    cache,
+                    audio,
+                    queue,
+                    playback_gen,
+                    prefetch_slot,
+                )
+                .await;
+            }
+        });
+        if let Some(prev) = self.mix_abort.lock().await.replace(task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    async fn spawn_load_current_and_prefetch(&self, gen: u64) {
+        let innertube = self.innertube.clone();
+        let cache = self.cache.clone();
+        let audio = self.audio.clone();
+        let queue = self.queue.clone();
+        let playback_gen = self.playback_gen.clone();
+        let analysis_slot = self.analysis_abort.clone();
+        let prefetch_slot = self.prefetch_abort.clone();
+
+        let task = tokio::spawn(async move {
+            let (song_opt, pinned) = {
+                let q = queue.lock().await;
+                let song = q.current_track().cloned();
+                let mut p = HashSet::new();
+                if let Some(ref s) = song {
+                    p.insert(s.id.clone());
+                }
+                if let Some(n) = q.peek_next_track() {
+                    p.insert(n.id.clone());
+                }
+                (song, p)
+            };
+
+            let Some(song) = song_opt else {
+                if playback_gen.load(Ordering::SeqCst) == gen {
+                    queue.lock().await.is_loading = false;
+                }
+                return;
+            };
+
+            match cache.prepare_audio_fast(&song, &innertube, &pinned).await {
+                Ok(prepared) => {
+                    if playback_gen.load(Ordering::SeqCst) != gen {
+                        tracing::info!(
+                            "Discarding stale fast load for song={} (gen={gen} != current)",
+                            song.id
+                        );
+                        return;
+                    }
+                    audio.start_track(&prepared, prepared.analysis.leading_silence);
+                    let audio_path = prepared.audio_path.clone();
+                    {
+                        let mut q = queue.lock().await;
+                        q.current_prepared = Some(prepared);
+                        q.is_loading = false;
+                        q.last_error = None;
+                    }
+
+                    // Run beat/BPM/duration analysis asynchronously so playback starts immediately
+                    let cache_a = cache.clone();
+                    let audio_a = audio.clone();
+                    let queue_a = queue.clone();
+                    let pg_a = playback_gen.clone();
+                    let song_id_a = song.id.clone();
+                    let dur_hint = song.duration;
+                    let analysis_task = tokio::spawn(async move {
+                        if let Ok(analysis) = cache_a
+                            .compute_analysis_background(&song_id_a, audio_path, dur_hint)
+                            .await
+                        {
+                            if pg_a.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+                            audio_a.update_analysis(&song_id_a, analysis.clone());
+                            let mut q = queue_a.lock().await;
+                            if let Some(ref mut cur) = q.current_prepared {
+                                if cur.song_id == song_id_a {
+                                    cur.analysis = analysis.clone();
+                                }
+                            }
+                            if let (Some(cur), Some(nxt)) =
+                                (q.current_prepared.as_ref(), q.next_prepared.as_ref())
+                            {
+                                if cur.song_id == song_id_a
+                                    && audio_a.mixer_config().automix_enabled
+                                {
+                                    let pos = audio_a.current_position_sec();
+                                    let xfade = audio_a.engineer_params().crossfade_sec;
+                                    let plan = plan_transition_with_crossfade(
+                                        &cur.analysis,
+                                        &nxt.analysis,
+                                        pos,
+                                        xfade,
+                                    );
+                                    if plan.mix_start_a.is_finite() {
+                                        audio_a.schedule_next(nxt, plan);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some(prev) = analysis_slot
+                        .lock()
+                        .await
+                        .replace(analysis_task.abort_handle())
+                    {
+                        prev.abort();
                     }
                 }
+                Err(err) => {
+                    if playback_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let mut q = queue.lock().await;
+                    q.is_loading = false;
+                    q.last_error = Some(err.to_string());
+                    return;
+                }
             }
-            self.queue.lock().await.next_prepared = Some(next_prep);
+            drop(pinned);
+
+            Self::spawn_prefetch_next_inner(
+                gen,
+                innertube,
+                cache,
+                audio,
+                queue,
+                playback_gen,
+                prefetch_slot,
+            )
+            .await;
+        });
+
+        if let Some(prev) = self.load_abort.lock().await.replace(task.abort_handle()) {
+            prev.abort();
         }
+    }
+
+    async fn spawn_prefetch_next(&self, gen: u64) {
+        Self::spawn_prefetch_next_inner(
+            gen,
+            self.innertube.clone(),
+            self.cache.clone(),
+            self.audio.clone(),
+            self.queue.clone(),
+            self.playback_gen.clone(),
+            self.prefetch_abort.clone(),
+        )
+        .await;
+    }
+
+    async fn spawn_prefetch_next_inner(
+        gen: u64,
+        innertube: Arc<InnerTubeClient>,
+        cache: Arc<CacheManager>,
+        audio: Arc<AudioEngine>,
+        queue: Arc<Mutex<QueueState>>,
+        playback_gen: Arc<AtomicU64>,
+        prefetch_slot: Arc<Mutex<Option<AbortHandle>>>,
+    ) {
+        if playback_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let task = tokio::spawn(async move {
+            let (cur_opt, next_song_opt, pinned) = {
+                let q = queue.lock().await;
+                let cur = q.current_prepared.clone();
+                let next_song = q.peek_next_track().cloned();
+                let mut p = HashSet::new();
+                if let Some(ref c) = cur {
+                    p.insert(c.song_id.clone());
+                }
+                if let Some(ref n) = next_song {
+                    p.insert(n.id.clone());
+                }
+                (cur, next_song, p)
+            };
+
+            let Some(next_song) = next_song_opt else {
+                return;
+            };
+
+            if let Ok(next_prep) = cache.prepare_track(&next_song, &innertube, &pinned).await {
+                if playback_gen.load(Ordering::SeqCst) != gen {
+                    tracing::info!(
+                        "Discarding stale prefetch for song={} (gen={gen})",
+                        next_song.id
+                    );
+                    return;
+                }
+                if let Some(cur_prep) = cur_opt {
+                    if audio.mixer_config().automix_enabled {
+                        let pos = audio.current_position_sec();
+                        let xfade = audio.engineer_params().crossfade_sec;
+                        let plan = plan_transition_with_crossfade(
+                            &cur_prep.analysis,
+                            &next_prep.analysis,
+                            pos,
+                            xfade,
+                        );
+                        if plan.mix_start_a.is_finite() {
+                            audio.schedule_next(&next_prep, plan);
+                        }
+                    }
+                }
+                queue.lock().await.next_prepared = Some(next_prep);
+            }
+        });
+        if let Some(prev) = prefetch_slot.lock().await.replace(task.abort_handle()) {
+            prev.abort();
+        }
+    }
+    /// End-of-track AutoPlay safety net: tries `/next` radio with a 10s timeout, falls back to
+    /// similar-artist Search query, appends deduplicated tracks, and starts playing immediately.
+    async fn spawn_autoplay_find_and_play(&self, gen: u64, seed_song: Song) {
+        let innertube = self.innertube.clone();
+        let cache = self.cache.clone();
+        let audio = self.audio.clone();
+        let queue = self.queue.clone();
+        let playback_gen = self.playback_gen.clone();
+        let load_slot = self.load_abort.clone();
+        let analysis_slot = self.analysis_abort.clone();
+        let prefetch_slot = self.prefetch_abort.clone();
+        let autoplay_flag = self.autoplay_similar_songs.clone();
+
+        let task = tokio::spawn(async move {
+            let radio_res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                innertube.up_next_mix(&seed_song.id),
+            )
+            .await;
+            let mut candidates = match radio_res {
+                Ok(Ok(list)) => list,
+                _ => Vec::new(),
+            };
+            if candidates.is_empty() {
+                if let Ok(Ok(fallback)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    innertube.search_similar_tracks(&seed_song.artist, &seed_song.title),
+                )
+                .await
+                {
+                    candidates = fallback;
+                }
+            }
+            if playback_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let excluded_artists: HashSet<String> = cache
+                .db
+                .list_excluded_artists()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let excluded_track_ids: HashSet<String> = cache
+                .db
+                .list_tracks()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.disliked)
+                .map(|t| t.song.id)
+                .collect();
+
+            let next_song = {
+                let mut q = queue.lock().await;
+                q.autoplay_finding = false;
+                if !autoplay_flag.load(Ordering::SeqCst) || q.repeat_mode != RepeatMode::Off {
+                    return;
+                }
+                let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
+                let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
+                let filtered = filter_autoplay_candidates(
+                    candidates,
+                    &queue_ids,
+                    &recent_ids,
+                    &excluded_track_ids,
+                    &excluded_artists,
+                    20,
+                );
+                if filtered.is_empty() {
+                    return;
+                }
+                let start_idx = q.items.len();
+                for s in filtered {
+                    q.items.push(s.clone());
+                    q.original_items.push(s);
+                }
+                q.active_manual_track = None;
+                q.index = start_idx;
+                q.is_loading = true;
+                q.current_prepared = None;
+                q.next_prepared = None;
+                q.listened_accum_sec = 0.0;
+                q.play_recorded_for_current = false;
+                let s = q.items.get(start_idx).cloned();
+                if let Some(ref ns) = s {
+                    push_recent_played(&mut q.recent_played_ids, &ns.id);
+                }
+                s
+            };
+
+            if let Some(song) = next_song {
+                let pinned: HashSet<String> = [song.id.clone()].into_iter().collect();
+                if let Ok(prepared) = cache.prepare_audio_fast(&song, &innertube, &pinned).await {
+                    if playback_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    audio.start_track(&prepared, prepared.analysis.leading_silence);
+                    let audio_path = prepared.audio_path.clone();
+                    {
+                        let mut q = queue.lock().await;
+                        q.current_prepared = Some(prepared);
+                        q.is_loading = false;
+                        q.last_error = None;
+                    }
+                    let cache_a = cache.clone();
+                    let audio_a = audio.clone();
+                    let pg_a = playback_gen.clone();
+                    let sid = song.id.clone();
+                    let dur_hint = song.duration;
+                    let at = tokio::spawn(async move {
+                        if let Ok(a) = cache_a.compute_analysis_background(&sid, audio_path, dur_hint).await {
+                            if pg_a.load(Ordering::SeqCst) == gen {
+                                audio_a.update_analysis(&sid, a);
+                            }
+                        }
+                    });
+                    if let Some(prev) = analysis_slot.lock().await.replace(at.abort_handle()) {
+                        prev.abort();
+                    }
+                    Self::spawn_prefetch_next_inner(
+                        gen,
+                        innertube,
+                        cache,
+                        audio,
+                        queue,
+                        playback_gen,
+                        prefetch_slot,
+                    )
+                    .await;
+                } else if playback_gen.load(Ordering::SeqCst) == gen {
+                    queue.lock().await.is_loading = false;
+                }
+            }
+        });
+        if let Some(prev) = load_slot.lock().await.replace(task.abort_handle()) {
+            prev.abort();
+        };
     }
 }
 
@@ -724,5 +1836,237 @@ mod tests {
         assert_eq!(core.get_engineer_params(), expected_eng);
         assert!(!core.get_dj_deck_controls().manual_active);
         assert!((core.get_dj_deck_controls().tempo_nudge).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn rapid_play_queue_switch_only_keeps_latest_track() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+
+        let track_a = Song {
+            id: "b68HETiNO98".into(),
+            title: "Pavazha Malli".into(),
+            artist: "Sai Abhyankkar".into(),
+            thumbnail: Some("https://i.ytimg.com/vi/b68HETiNO98/hqdefault.jpg".into()),
+            duration: 309,
+        };
+        let track_b = Song {
+            id: "jR3rWCBeO6M".into(),
+            title: "Radhimaa".into(),
+            artist: "Sai Abhyankkar".into(),
+            thumbnail: Some("https://i.ytimg.com/vi/jR3rWCBeO6M/hqdefault.jpg".into()),
+            duration: 348,
+        };
+
+        let start = std::time::Instant::now();
+        let snap_a = core.play_queue(vec![track_a.clone()], 0).await.unwrap();
+        let snap_b = core.play_queue(vec![track_b.clone()], 0).await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_millis() < 200,
+            "play_queue must return optimistically under 200ms, took {:?}",
+            elapsed
+        );
+        assert_eq!(snap_a.track.as_ref().map(|t| t.id.as_str()), Some("b68HETiNO98"));
+        assert_eq!(snap_b.track.as_ref().map(|t| t.id.as_str()), Some("jR3rWCBeO6M"));
+        assert!(snap_b.is_loading);
+        assert_eq!(
+            snap_b.artwork_url.as_deref(),
+            Some("https://i.ytimg.com/vi/jR3rWCBeO6M/maxresdefault.jpg")
+        );
+
+        let cur = core.snapshot().await;
+        assert_eq!(cur.track.as_ref().map(|t| t.id.as_str()), Some("jR3rWCBeO6M"));
+        assert_eq!(cur.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_all_settings_preserves_music_taste_and_auth() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+
+        // Seed music taste (liked song + playlist) and local auth state
+        let song = Song {
+            id: "jR3rWCBeO6M".into(),
+            title: "Radhimaa".into(),
+            artist: "Sai Abhyankkar".into(),
+            thumbnail: None,
+            duration: 348,
+        };
+        assert!(core.toggle_like(&song).unwrap());
+        core.create_playlist("Favorites", std::slice::from_ref(&song))
+            .unwrap();
+        core.set_auth(LocalAuthState {
+            cookie: Some("SAPISID=test".into()),
+            visitor_data: None,
+            data_sync_id: None,
+            account_name: Some("Skanda".into()),
+            auth_user: Some("0".into()),
+            page_id: None,
+        })
+        .await
+        .unwrap();
+
+        // Mutate audio/DSP/DJ/volume/preset settings
+        core.set_volume(0.42).await;
+        core.apply_studio_preset("deep-bass-studio").await.unwrap();
+        core.set_dj_deck_controls(0.5, 0.8, 0.6, 280.0, 0.04, Some(false), Some(true))
+            .await;
+
+        let reset = core.reset_all_settings().await.unwrap();
+        assert!((reset.volume - 1.0).abs() < 1e-6);
+        assert_eq!(reset.audio_mode, AudioMode::Standard);
+        assert!(reset.automix_enabled);
+        assert_eq!(reset.active_preset_id, None);
+        assert!(!reset.has_previous_normal_profile);
+        assert_eq!(core.audio.mixer_config(), MixerConfig::default());
+        assert_eq!(core.get_engineer_params(), EngineerParams::default());
+        assert_eq!(core.get_dj_deck_controls(), DjDeckControls::default());
+
+        // Verify music taste and account auth remain completely intact
+        assert_eq!(core.list_liked().unwrap().len(), 1);
+        assert_eq!(core.list_playlists().unwrap().len(), 1);
+        assert_eq!(
+            core.innertube.auth_state().await.account_name.as_deref(),
+            Some("Skanda")
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_download_record_has_playback_priority_and_removes_cleanly() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        let dl_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let file_path = dl_dir.join("offline123.m4a");
+        std::fs::write(&file_path, b"FAKE_OFFLINE_AUDIO_BYTES").unwrap();
+
+        let song = Song {
+            id: "offline123".into(),
+            title: "Offline Track".into(),
+            artist: "Local Artist".into(),
+            thumbnail: None,
+            duration: 180,
+        };
+        let rec = DownloadRecord {
+            song: song.clone(),
+            local_path: file_path.to_string_lossy().to_string(),
+            byte_size: 24,
+            codec: "AAC/M4A".into(),
+            bitrate_kbps: Some(128),
+            downloaded_at: Utc::now().to_rfc3339(),
+        };
+        core.cache.db.upsert_download(&rec).unwrap();
+
+        // Offline file lookup must find the local file immediately without network
+        let resolved = core.cache.resolve_offline_file(&song.id);
+        assert_eq!(resolved, Some(file_path.clone()));
+        assert_eq!(core.list_download_records().unwrap().len(), 1);
+        assert!(core.get_download_status(&song.id).unwrap().is_some());
+
+        // Remove download deletes disk file + DB record
+        core.remove_download(&song.id).unwrap();
+        assert!(!file_path.exists());
+        assert!(core.cache.resolve_offline_file(&song.id).is_none());
+        assert!(core.list_download_records().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn autoplay_setting_persists_and_respects_repeat_one_guard() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+
+        // Default is true
+        assert!(core.get_autoplay_similar_songs());
+        assert!(should_trigger_autoplay(0, true, RepeatMode::Off));
+        assert!(should_trigger_autoplay(2, true, RepeatMode::Off));
+        assert!(!should_trigger_autoplay(3, true, RepeatMode::Off));
+        assert!(!should_trigger_autoplay(0, true, RepeatMode::One));
+        assert!(!should_trigger_autoplay(0, true, RepeatMode::All));
+        assert!(!should_trigger_autoplay(0, false, RepeatMode::Off));
+
+        // Toggle off & confirm SQLite persistence across reload
+        let snap = core.set_autoplay_similar_songs(false).await;
+        assert!(!snap.autoplay_similar_songs);
+        let reloaded = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        assert!(!reloaded.get_autoplay_similar_songs());
+
+        // RepeatMode round-trip
+        let rep = core.set_repeat_mode(RepeatMode::One).await;
+        assert_eq!(rep.repeat_mode, RepeatMode::One);
+        let shuf = core.toggle_shuffle().await;
+        assert!(shuf.shuffle_enabled);
+    }
+
+    #[tokio::test]
+    async fn two_tier_queue_play_next_add_and_clear_preserve_current_and_context() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        let mk = |id: &str| Song {
+            id: id.into(),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            thumbnail: None,
+            duration: 180,
+        };
+
+        let a = mk("A");
+        let b = mk("B");
+        let m1 = mk("M1");
+        let m2 = mk("M2");
+        core.play_queue(vec![a.clone(), b.clone()], 0).await.unwrap();
+
+        // Add to end, then Play Next inserts at front
+        let s1 = core.add_to_queue(m1.clone()).await;
+        assert_eq!(s1.manual_queue.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["M1"]);
+        let s2 = core.play_next(m2.clone()).await;
+        assert_eq!(
+            s2.manual_queue.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["M2", "M1"]
+        );
+
+        // Reorder manual queue
+        let s3 = core.move_manual_queue(1, 0).await;
+        assert_eq!(
+            s3.manual_queue.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["M1", "M2"]
+        );
+
+        // Clear manual queue preserves current track `A` and context queue `[A, B]`
+        let cleared = core.clear_manual_queue().await;
+        assert!(cleared.manual_queue.is_empty());
+        assert_eq!(cleared.track.as_ref().map(|t| t.id.as_str()), Some("A"));
+        assert_eq!(cleared.queue.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parses_cookie_header_and_netscape_cookies_txt_and_reports_guest_diagnostics() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        let guest = core.get_auth_diagnostics().await;
+        assert!(!guest.is_signed_in);
+        assert!(!guest.session_valid);
+        assert_eq!(guest.history_count, 0);
+
+        // Raw Cookie header (with optional "Cookie:" prefix)
+        let raw = "Cookie: SID=s1; __Secure-3PAPISID=p3; SAPISID=sap123";
+        let parsed = parse_ytmusic_cookie_input(raw).expect("valid cookie header");
+        assert!(parsed.contains("SAPISID=sap123"));
+
+        // Netscape cookies.txt format (including #HttpOnly_)
+        let netscape = "\
+# Netscape HTTP Cookie File
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tsid_val
+.youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-3PAPISID\tp3_val
+.example.com\tTRUE\t/\tFALSE\t1893456000\tOTHER\tignored
+";
+        let parsed_ns = parse_ytmusic_cookie_input(netscape).expect("valid netscape");
+        assert!(parsed_ns.contains("SID=sid_val"));
+        assert!(parsed_ns.contains("__Secure-3PAPISID=p3_val"));
+        assert!(!parsed_ns.contains("OTHER=ignored"));
+
+        // Missing SAPISID must return clear error
+        assert!(parse_ytmusic_cookie_input("SID=only_sid").is_err());
     }
 }

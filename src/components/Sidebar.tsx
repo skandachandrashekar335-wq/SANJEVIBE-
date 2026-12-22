@@ -15,8 +15,13 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { useRef } from "react";
-import type { LocalAuthState, PlaylistRecord } from "../lib/sanjevibe-api";
+import { memo, useRef } from "react";
+import type { FirebaseTasteUser } from "../lib/firebase";
+import type {
+  AuthDiagnostics,
+  LocalAuthState,
+  PlaylistRecord,
+} from "../lib/sanjevibe-api";
 
 export type NavTab =
   | "home"
@@ -44,11 +49,13 @@ interface SidebarProps {
   onExportBackup: () => void;
   onImportBackup: (json: string) => void;
   authState: LocalAuthState;
+  authDiagnostics: AuthDiagnostics | null;
+  firebaseUser: FirebaseTasteUser | null;
   onOpenAuthModal: () => void;
   hasActivePreset: boolean;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeTab,
   onSelectTab,
   playlists,
@@ -58,7 +65,9 @@ export function Sidebar({
   onOpenExternalDisplay,
   onExportBackup,
   onImportBackup,
-  authState,
+  authState: _authState,
+  authDiagnostics,
+  firebaseUser,
   onOpenAuthModal,
   hasActivePreset,
 }: SidebarProps) {
@@ -173,7 +182,7 @@ export function Sidebar({
             <p className="px-2.5 py-1 text-xs text-[#626B79]">No playlists yet</p>
           ) : (
             <div className="space-y-0.5">
-              {playlists.slice(0, 10).map((pl) => {
+              {playlists.map((pl) => {
                 const active = selectedPlaylistId === pl.id;
                 return (
                   <button
@@ -241,20 +250,52 @@ export function Sidebar({
         </div>
 
         <div className="flex items-center gap-1 pt-0.5">
-          <button
-            type="button"
-            onClick={onOpenAuthModal}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-[5px] px-2 py-1.5 text-[12px] text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
-          >
-            <KeyRound
-              className={`h-3.5 w-3.5 shrink-0 ${
-                authState.cookie ? "text-[#22C55E]" : "text-[#626B79]"
-              }`}
-            />
-            <span className="truncate">
-              {authState.cookie ? authState.accountName ?? "Signed In" : "Local Guest"}
-            </span>
-          </button>
+          {(() => {
+            const ytValid = Boolean(
+              authDiagnostics?.isSignedIn && authDiagnostics.sessionValid
+            );
+            const label = ytValid
+              ? "YT Music Connected"
+              : firebaseUser
+              ? `${firebaseUser.displayName || firebaseUser.email || "Gmail"}`
+              : "Guest Mode · Sign In";
+            const initial = (
+              authDiagnostics?.accountLabel ||
+              firebaseUser?.displayName ||
+              firebaseUser?.email ||
+              "Y"
+            )
+              .trim()
+              .charAt(0)
+              .toUpperCase();
+            return (
+              <button
+                type="button"
+                onClick={onOpenAuthModal}
+                title={
+                  ytValid
+                    ? `YT Music Connected (${authDiagnostics?.historyCount ?? 0} history · ${authDiagnostics?.likedSongsCount ?? 0} likes)`
+                    : "Guest Mode — Not Synced. Click to connect YouTube Music."
+                }
+                className="flex min-w-0 flex-1 items-center gap-2 rounded-[5px] px-2 py-1.5 text-[12px] text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
+              >
+                {ytValid ? (
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#22C55E]/20 text-[9.5px] font-bold text-[#22C55E] ring-1 ring-[#22C55E]/40">
+                    {initial}
+                  </span>
+                ) : (
+                  <KeyRound
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      firebaseUser ? "text-[#F59E0B]" : "text-[#626B79]"
+                    }`}
+                  />
+                )}
+                <span className={`truncate ${ytValid ? "text-[#F1F2F5]" : ""}`}>
+                  {label}
+                </span>
+              </button>
+            );
+          })()}
           <button
             type="button"
             onClick={() => onSelectTab("settings")}
@@ -272,4 +313,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

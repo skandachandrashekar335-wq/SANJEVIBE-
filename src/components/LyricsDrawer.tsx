@@ -1,25 +1,29 @@
-import { Languages, Search, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, Download, Languages, Loader2, Search, X } from "lucide-react";
+import { memo, useEffect, useState } from "react";
+import { useDownloadEntry } from "../lib/downloads-store";
+import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
   sanjeVibeApi,
-  songArtwork,
   type LyricLine,
   type Song,
 } from "../lib/sanjevibe-api";
+import { ArtworkImage } from "./ArtworkImage";
 
 interface LyricsDrawerProps {
   song: Song | null;
-  positionSec: number;
   onSeek: (sec: number) => void;
+  onToggleDownload: (song: Song) => void;
   onClose: () => void;
 }
 
-export function LyricsDrawer({
+export const LyricsDrawer = memo(function LyricsDrawer({
   song,
-  positionSec,
   onSeek,
+  onToggleDownload,
   onClose,
 }: LyricsDrawerProps) {
+  const { positionSec } = usePlaybackTelemetry();
+  const dl = useDownloadEntry(song?.id);
   const [lines, setLines] = useState<LyricLine[]>([]);
   const [loading, setLoading] = useState(false);
   const [romanized, setRomanized] = useState(true);
@@ -32,15 +36,25 @@ export function LyricsDrawer({
       setLines([]);
       return;
     }
+    let cancelled = false;
     setManualTitle(song.title);
     setManualArtist(song.artist);
     setManualMode(false);
     setLoading(true);
     sanjeVibeApi
       .fetchLyrics(song)
-      .then(setLines)
-      .catch(() => setLines([]))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (!cancelled) setLines(res);
+      })
+      .catch(() => {
+        if (!cancelled) setLines([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [song?.id]);
 
   const hasRomanized = lines.some((l) => l.romanized !== null);
@@ -108,17 +122,50 @@ export function LyricsDrawer({
       {/* Compact editorial track header */}
       {song && (
         <div className="flex items-center gap-3 border-b border-[#272D38] bg-[#12151C] px-4 py-3">
-          <img
-            src={songArtwork(song, 120)}
+          <ArtworkImage
+            src={song.thumbnail}
+            videoId={song.id}
+            size={160}
             alt={song.title}
             className="h-11 w-11 shrink-0 rounded-[4px] border border-[#272D38] object-cover"
           />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="font-editorial truncate text-lg leading-tight text-[#F1F2F5]">
               {song.title}
             </div>
             <div className="truncate text-xs text-[#9299A6]">{song.artist}</div>
           </div>
+          <button
+            type="button"
+            onClick={() => onToggleDownload(song)}
+            title={
+              dl?.status === "completed"
+                ? "Offline Ready (click to remove)"
+                : dl?.status === "downloading" || dl?.status === "queued"
+                ? "Downloading..."
+                : "Download offline"
+            }
+            aria-label={
+              dl?.status === "completed"
+                ? "Remove offline download"
+                : "Download offline"
+            }
+            className={`shrink-0 rounded-[5px] p-1.5 transition-colors hover:bg-[#191E28] ${
+              dl?.status === "completed"
+                ? "text-[#22C55E]"
+                : dl?.status === "downloading" || dl?.status === "queued"
+                ? "text-[#269FD6]"
+                : "text-[#9299A6] hover:text-[#F1F2F5]"
+            }`}
+          >
+            {dl?.status === "completed" ? (
+              <Check className="h-4 w-4" />
+            ) : dl?.status === "downloading" || dl?.status === "queued" ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Download className="h-4 w-4" />
+            )}
+          </button>
         </div>
       )}
 
@@ -260,4 +307,4 @@ export function LyricsDrawer({
       </div>
     </aside>
   );
-}
+});

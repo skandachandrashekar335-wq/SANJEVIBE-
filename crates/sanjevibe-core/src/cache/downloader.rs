@@ -390,12 +390,16 @@ pub fn parse_hls_audio_playlist_url(master_m3u8: &str) -> Option<String> {
     best_233.or(first_audio)
 }
 
-/// Extracts ordered HTTP segment URLs from an HLS audio media playlist.
+/// Extracts ordered segment URLs from an HLS audio media playlist (HTTPS-only outside unit tests).
 pub fn parse_hls_segment_urls(media_m3u8: &str) -> Vec<String> {
     media_m3u8
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .filter(|l| {
+            l.starts_with("https://")
+                || (cfg!(test) && l.starts_with("http://127.0.0.1"))
+                || (cfg!(test) && l.starts_with("http://localhost"))
+        })
         .map(|s| s.to_string())
         .collect()
 }

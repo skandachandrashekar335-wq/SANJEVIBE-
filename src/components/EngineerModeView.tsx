@@ -13,12 +13,17 @@ import {
   Waves,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
+import {
+  createDefaultDjControls,
+  createDefaultEngineerParams,
+} from "../lib/defaults";
 import {
   buildEqBandsFromArrays,
   computeEqCurve,
   formatFreq,
 } from "../lib/eq-curve";
+import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
   type DjDeckControls,
   type EngineerParams,
@@ -59,7 +64,7 @@ const STUDIO_TABS: { id: StudioTab; label: string; icon: typeof Sliders }[] = [
   { id: "master", label: "Master Control", icon: Gauge },
 ];
 
-export function EngineerModeView({
+export const EngineerModeView = memo(function EngineerModeView({
   params,
   djControls,
   studioPresets,
@@ -116,28 +121,8 @@ export function EngineerModeView({
   };
 
   const resetEngineerFlat = () => {
-    onChangeParams({
-      eqBands: Array(10).fill(0) as number[],
-      eqQ: Array(10).fill(1) as number[],
-      preampDb: 0,
-      gainDb: 0,
-      stereoWidth: 1,
-      balance: 0,
-      bassShelfDb: 0,
-      vocalPresenceDb: 0,
-      vocalHpfHz: 0,
-      spatialAirDb: 0,
-      tapeDrive: 0,
-      compThresholdDb: -18,
-      compRatio: 1,
-      compAttackMs: 10,
-      compReleaseMs: 120,
-      limiterCeilingDb: -0.2,
-      crossfadeSec: 8,
-      bassSwapHz: 200,
-      automixEnabled: true,
-      mode: "engineer",
-    });
+    onChangeParams({ ...createDefaultEngineerParams(), mode: "engineer" });
+    onChangeDj(createDefaultDjControls());
   };
 
   const buildPresetPayload = (
@@ -215,10 +200,11 @@ export function EngineerModeView({
           <button
             type="button"
             onClick={resetEngineerFlat}
+            title="Reset all Sound Engineer & DJ controls to defaults"
             className="flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] px-3 py-1.5 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Flat
+            Reset All Studio
           </button>
           <button
             type="button"
@@ -284,15 +270,32 @@ export function EngineerModeView({
       {/* Tab 1: Equalizer Studio (10-band gain + Q + analytic response curve) */}
       {tab === "eq" && (
         <section className="space-y-5 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-[#F1F2F5]">
               Parametric Frequency Response (EQ + Shelves + HPF)
             </h2>
-            <span className="text-xs tabular-nums text-[#626B79]">
-              Preamp {params.preampDb >= 0 ? "+" : ""}
-              {params.preampDb.toFixed(1)} dB · Limiter{" "}
-              {params.limiterCeilingDb.toFixed(1)} dBFS
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs tabular-nums text-[#626B79]">
+                Preamp {params.preampDb >= 0 ? "+" : ""}
+                {params.preampDb.toFixed(1)} dB · Limiter{" "}
+                {params.limiterCeilingDb.toFixed(1)} dBFS
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeParams({
+                    ...params,
+                    mode: "engineer",
+                    eqBands: Array(10).fill(0) as number[],
+                    eqQ: Array(10).fill(1) as number[],
+                  })
+                }
+                className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2.5 py-1 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset EQ
+              </button>
+            </div>
           </div>
 
           <div className="overflow-hidden rounded-[6px] border border-[#272D38] bg-[#07080B] p-2">
@@ -387,6 +390,16 @@ export function EngineerModeView({
                       aria-label={`${formatFreq(freq)} Hz Q`}
                       className="sv-slider w-full"
                     />
+                    {(Math.abs(params.eqBands[i]) > 0.05 ||
+                      Math.abs(params.eqQ[i] - 1) > 0.02) && (
+                      <button
+                        type="button"
+                        onClick={() => setBand(i, 0, 1)}
+                        className="w-full pt-0.5 text-center text-[10px] text-[#626B79] hover:text-[#269FD6]"
+                      >
+                        Reset
+                      </button>
+                    )}
                   </div>
                 </div>
               )
@@ -399,12 +412,33 @@ export function EngineerModeView({
       {tab === "console" && (
         <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="space-y-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Input &amp; Tone Shaping
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F1F2F5]">
+                Input &amp; Tone Shaping
+              </h2>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeParams({
+                    ...params,
+                    mode: "engineer",
+                    preampDb: 0,
+                    vocalHpfHz: 0,
+                    bassShelfDb: 0,
+                    vocalPresenceDb: 0,
+                    spatialAirDb: 0,
+                  })
+                }
+                className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2 py-1 text-[11px] text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            </div>
             <ParamSlider
               label="Preamp Trim"
               value={params.preampDb}
+              defaultValue={0}
               min={-12}
               max={12}
               step={0.25}
@@ -416,6 +450,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Rumble High-Pass Filter"
               value={params.vocalHpfHz}
+              defaultValue={0}
               min={0}
               max={200}
               step={2}
@@ -431,6 +466,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Sub / Bass Shelf (95 Hz)"
               value={params.bassShelfDb}
+              defaultValue={0}
               min={-12}
               max={12}
               step={0.25}
@@ -442,6 +478,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Vocal Presence (2.2 kHz)"
               value={params.vocalPresenceDb}
+              defaultValue={0}
               min={-12}
               max={12}
               step={0.25}
@@ -457,6 +494,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Air Shelf (10 kHz+)"
               value={params.spatialAirDb}
+              defaultValue={0}
               min={-12}
               max={12}
               step={0.25}
@@ -472,12 +510,32 @@ export function EngineerModeView({
           </div>
 
           <div className="space-y-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Stereo Field &amp; Output Bus
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F1F2F5]">
+                Stereo Field &amp; Output Bus
+              </h2>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeParams({
+                    ...params,
+                    mode: "engineer",
+                    stereoWidth: 1,
+                    balance: 0,
+                    gainDb: 0,
+                    limiterCeilingDb: -0.2,
+                  })
+                }
+                className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2 py-1 text-[11px] text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            </div>
             <ParamSlider
               label="Stereo Width (M/S)"
               value={params.stereoWidth}
+              defaultValue={1}
               min={0}
               max={2}
               step={0.02}
@@ -489,6 +547,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Stereo Balance"
               value={params.balance}
+              defaultValue={0}
               min={-1}
               max={1}
               step={0.02}
@@ -506,6 +565,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Master Output Gain"
               value={params.gainDb}
+              defaultValue={0}
               min={-12}
               max={12}
               step={0.25}
@@ -517,6 +577,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Soft-Clip Limiter Ceiling"
               value={params.limiterCeilingDb}
+              defaultValue={-0.2}
               min={-12}
               max={-0.1}
               step={0.1}
@@ -547,7 +608,15 @@ export function EngineerModeView({
                 independent deck gains, and ±8% WSOLA tempo nudge.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onChangeDj(createDefaultDjControls())}
+                className="flex items-center gap-1 rounded-full border border-[#272D38] bg-[#191E28] px-3 py-1 text-xs font-medium text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset DJ Deck
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -601,6 +670,7 @@ export function EngineerModeView({
               <ParamSlider
                 label="Deck A Gain"
                 value={djControls.deckAGain}
+                defaultValue={1}
                 min={0}
                 max={1.5}
                 step={0.02}
@@ -628,6 +698,7 @@ export function EngineerModeView({
               <ParamSlider
                 label="Deck B Gain"
                 value={djControls.deckBGain}
+                defaultValue={1}
                 min={0}
                 max={1.5}
                 step={0.02}
@@ -645,6 +716,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Crossfader (A ↔ B)"
               value={djControls.crossfade}
+              defaultValue={0}
               min={0}
               max={1}
               step={0.01}
@@ -662,6 +734,7 @@ export function EngineerModeView({
             <ParamSlider
               label="LR4 Bass-Swap Hz"
               value={djControls.bassSwapHz}
+              defaultValue={200}
               min={100}
               max={350}
               step={5}
@@ -679,6 +752,7 @@ export function EngineerModeView({
               <ParamSlider
                 label="Pitch / Tempo Nudge"
                 value={djControls.tempoNudge}
+                defaultValue={0}
                 min={-0.08}
                 max={0.08}
                 step={0.0025}
@@ -707,12 +781,32 @@ export function EngineerModeView({
       {tab === "fx" && (
         <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="space-y-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Stereo-Linked Dynamics Compressor
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F1F2F5]">
+                Stereo-Linked Dynamics Compressor
+              </h2>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeParams({
+                    ...params,
+                    mode: "engineer",
+                    compThresholdDb: -18,
+                    compRatio: 1,
+                    compAttackMs: 10,
+                    compReleaseMs: 120,
+                  })
+                }
+                className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2 py-1 text-[11px] text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            </div>
             <ParamSlider
               label="Threshold"
               value={params.compThresholdDb}
+              defaultValue={-18}
               min={-48}
               max={0}
               step={0.5}
@@ -728,6 +822,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Ratio"
               value={params.compRatio}
+              defaultValue={1}
               min={1}
               max={12}
               step={0.1}
@@ -743,6 +838,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Attack"
               value={params.compAttackMs}
+              defaultValue={10}
               min={1}
               max={150}
               step={1}
@@ -758,6 +854,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Release"
               value={params.compReleaseMs}
+              defaultValue={120}
               min={10}
               max={600}
               step={5}
@@ -773,12 +870,30 @@ export function EngineerModeView({
           </div>
 
           <div className="space-y-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Analog Saturation &amp; Safety Limiter
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F1F2F5]">
+                Analog Saturation &amp; Safety Limiter
+              </h2>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeParams({
+                    ...params,
+                    mode: "engineer",
+                    tapeDrive: 0,
+                    limiterCeilingDb: -0.2,
+                  })
+                }
+                className="flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2 py-1 text-[11px] text-[#9299A6] hover:text-[#F1F2F5]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            </div>
             <ParamSlider
               label="Soft Tape Saturation"
               value={params.tapeDrive}
+              defaultValue={0}
               min={0}
               max={1.2}
               step={0.02}
@@ -794,6 +909,7 @@ export function EngineerModeView({
             <ParamSlider
               label="Ceiling Limiter"
               value={params.limiterCeilingDb}
+              defaultValue={-0.2}
               min={-12}
               max={-0.1}
               step={0.1}
@@ -817,60 +933,12 @@ export function EngineerModeView({
         </section>
       )}
 
-      {/* Tab 5: Sound Analysis (live RMS + beat pulse telemetry) */}
+      {/* Tab 5: Sound Analysis (isolated live RMS + beat pulse telemetry) */}
       {tab === "analysis" && (
-        <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Live Output RMS
-            </h2>
-            <div className="text-3xl font-semibold tabular-nums text-[#269FD6]">
-              {Math.round(playback.rmsAmplitude * 100)}%
-            </div>
-            <div className="h-3 overflow-hidden rounded-full bg-[#191E28]">
-              <div
-                className="h-full bg-[#269FD6] transition-[width] duration-75"
-                style={{
-                  width: `${Math.min(100, Math.round(playback.rmsAmplitude * 100))}%`,
-                }}
-              />
-            </div>
-            <p className="text-xs text-[#626B79]">
-              Measured lock-free inside the real-time cpal audio callback.
-            </p>
-          </div>
-
-          <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Beat Pulse &amp; Tempo
-            </h2>
-            <div className="text-3xl font-semibold tabular-nums text-[#FF3D87]">
-              {playback.bpm ? `${playback.bpm.toFixed(1)} BPM` : "—"}
-            </div>
-            <div className="h-3 overflow-hidden rounded-full bg-[#191E28]">
-              <div
-                className="h-full bg-[#FF3D87] transition-[width] duration-75"
-                style={{
-                  width: `${Math.min(100, Math.round(playback.beatPulse * 100))}%`,
-                }}
-              />
-            </div>
-            <p className="text-xs tabular-nums text-[#626B79]">
-              Beat confidence: {Math.round(playback.beatConfidence * 100)}%
-            </p>
-          </div>
-
-          <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
-            <h2 className="text-sm font-semibold text-[#F1F2F5]">
-              Pending Analyzers
-            </h2>
-            <p className="text-xs leading-relaxed text-[#9299A6]">
-              Real-time FFT 4096 spectrum, stereo vectorscope, and stereo
-              waveform displays are not yet streamed from the Rust audio thread
-              (deferred to keep the callback strictly lean and zero-allocation).
-            </p>
-          </div>
-        </section>
+        <LiveAnalysisMeters
+          bpm={playback.bpm}
+          beatConfidence={playback.beatConfidence}
+        />
       )}
 
       {/* Tab 6: Master Control & Studio Presets CRUD */}
@@ -1008,11 +1076,76 @@ export function EngineerModeView({
       )}
     </div>
   );
-}
+});
+
+const LiveAnalysisMeters = memo(function LiveAnalysisMeters({
+  bpm,
+  beatConfidence,
+}: {
+  bpm: number | null;
+  beatConfidence: number;
+}) {
+  const { rmsAmplitude, beatPulse } = usePlaybackTelemetry();
+  return (
+    <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
+        <h2 className="text-sm font-semibold text-[#F1F2F5]">
+          Live Output RMS
+        </h2>
+        <div className="text-3xl font-semibold tabular-nums text-[#269FD6]">
+          {Math.round(rmsAmplitude * 100)}%
+        </div>
+        <div className="h-3 overflow-hidden rounded-full bg-[#191E28]">
+          <div
+            className="h-full bg-[#269FD6] transition-[width] duration-75"
+            style={{
+              width: `${Math.min(100, Math.round(rmsAmplitude * 100))}%`,
+            }}
+          />
+        </div>
+        <p className="text-xs text-[#626B79]">
+          Measured lock-free inside the real-time cpal audio callback.
+        </p>
+      </div>
+
+      <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
+        <h2 className="text-sm font-semibold text-[#F1F2F5]">
+          Beat Pulse &amp; Tempo
+        </h2>
+        <div className="text-3xl font-semibold tabular-nums text-[#FF3D87]">
+          {bpm ? `${bpm.toFixed(1)} BPM` : "—"}
+        </div>
+        <div className="h-3 overflow-hidden rounded-full bg-[#191E28]">
+          <div
+            className="h-full bg-[#FF3D87] transition-[width] duration-75"
+            style={{
+              width: `${Math.min(100, Math.round(beatPulse * 100))}%`,
+            }}
+          />
+        </div>
+        <p className="text-xs tabular-nums text-[#626B79]">
+          Beat confidence: {Math.round(beatConfidence * 100)}%
+        </p>
+      </div>
+
+      <div className="space-y-3 rounded-[10px] border border-[#272D38] bg-[#12151C] p-5">
+        <h2 className="text-sm font-semibold text-[#F1F2F5]">
+          Pending Analyzers
+        </h2>
+        <p className="text-xs leading-relaxed text-[#9299A6]">
+          Real-time FFT 4096 spectrum, stereo vectorscope, and stereo waveform
+          displays are not yet streamed from the Rust audio thread (deferred to
+          keep the callback strictly lean and zero-allocation).
+        </p>
+      </div>
+    </section>
+  );
+});
 
 function ParamSlider({
   label,
   value,
+  defaultValue,
   min,
   max,
   step,
@@ -1022,6 +1155,7 @@ function ParamSlider({
 }: {
   label: string;
   value: number;
+  defaultValue: number;
   min: number;
   max: number;
   step: number;
@@ -1029,17 +1163,31 @@ function ParamSlider({
   rose?: boolean;
   onChange: (v: number) => void;
 }) {
+  const isModified = Math.abs(value - defaultValue) > 0.002;
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between text-xs">
         <span className="text-[#9299A6]">{label}</span>
-        <span
-          className={`tabular-nums ${
-            rose ? "text-[#FF3D87]" : "text-[#F1F2F5]"
-          }`}
-        >
-          {display}
-        </span>
+        <div className="flex items-center gap-2">
+          <span
+            className={`tabular-nums ${
+              rose ? "text-[#FF3D87]" : "text-[#F1F2F5]"
+            }`}
+          >
+            {display}
+          </span>
+          {isModified && (
+            <button
+              type="button"
+              onClick={() => onChange(defaultValue)}
+              title={`Reset ${label}`}
+              aria-label={`Reset ${label}`}
+              className="text-[#626B79] transition-colors hover:text-[#269FD6]"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
       <input
         type="range"

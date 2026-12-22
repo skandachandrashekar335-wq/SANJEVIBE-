@@ -1,20 +1,33 @@
 import {
+  Check,
   Disc3,
+  Download,
   Heart,
+  Infinity as InfinityIcon,
   ListEnd,
+  Loader2,
   Mic2,
   Pause,
   Play,
+  Repeat,
+  Repeat1,
+  RotateCcw,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { memo } from "react";
+import { useDownloadEntry } from "../lib/downloads-store";
+import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
   formatTime,
-  songArtwork,
   type PlaybackStateEvent,
+  type RepeatMode,
+  type Song,
 } from "../lib/sanjevibe-api";
+import { ArtworkImage } from "./ArtworkImage";
 
 interface PlayerBarProps {
   playback: PlaybackStateEvent;
@@ -27,12 +40,16 @@ interface PlayerBarProps {
   onSeek: (sec: number) => void;
   onVolumeChange: (vol: number) => void;
   onToggleLike: () => void;
+  onToggleDownload: (song: Song) => void;
+  onToggleShuffle: () => void;
+  onCycleRepeat: (next: RepeatMode) => void;
+  onToggleAutoplay: () => void;
   onToggleLyrics: () => void;
   onToggleQueue: () => void;
   onOpenExternalDisplay: () => void;
 }
 
-export function PlayerBar({
+export const PlayerBar = memo(function PlayerBar({
   playback,
   isLiked,
   lyricsOpen,
@@ -43,12 +60,27 @@ export function PlayerBar({
   onSeek,
   onVolumeChange,
   onToggleLike,
+  onToggleDownload,
+  onToggleShuffle,
+  onCycleRepeat,
+  onToggleAutoplay,
   onToggleLyrics,
   onToggleQueue,
   onOpenExternalDisplay,
 }: PlayerBarProps) {
-  const { track, isPlaying, isLoading, isMixing, positionSec, durationSec, volume } =
-    playback;
+  const telemetry = usePlaybackTelemetry();
+  const dl = useDownloadEntry(playback.track?.id);
+  const repeatMode = playback.repeatMode ?? "off";
+  const shuffleOn = Boolean(playback.shuffleEnabled);
+  const autoplayOn = playback.autoplaySimilarSongs ?? true;
+  const nextRepeat: RepeatMode =
+    repeatMode === "off" ? "all" : repeatMode === "all" ? "one" : "off";
+  const { track, isLoading, volume } = playback;
+  const isPlaying = telemetry.isPlaying || playback.isPlaying;
+  const isMixing = telemetry.isMixing || playback.isMixing;
+  const durationSec =
+    telemetry.durationSec > 0 ? telemetry.durationSec : playback.durationSec;
+  const positionSec = telemetry.positionSec;
   const maxDur = durationSec > 0 ? durationSec : 1;
   const pct = Math.min(100, Math.max(0, (positionSec / maxDur) * 100));
 
@@ -66,8 +98,10 @@ export function PlayerBar({
       <div className="flex min-w-0 flex-1 items-center gap-3">
         <div className="h-12 w-12 shrink-0 overflow-hidden rounded-[4px] border border-[#272D38] bg-[#12151C]">
           {track ? (
-            <img
-              src={songArtwork(track, 120)}
+            <ArtworkImage
+              src={track.thumbnail}
+              videoId={track.id}
+              size={240}
               alt={track.title}
               className="h-full w-full object-cover"
             />
@@ -90,6 +124,11 @@ export function PlayerBar({
                 Mix
               </span>
             )}
+            {playback.autoplayFinding && (
+              <span className="shrink-0 rounded bg-[#269FD6]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#269FD6]">
+                Finding similar track…
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2 truncate text-[12px] text-[#9299A6]">
             <span className="truncate">
@@ -104,24 +143,70 @@ export function PlayerBar({
         </div>
 
         {track && (
-          <button
-            type="button"
-            onClick={onToggleLike}
-            aria-label={isLiked ? "Unlike track" : "Like track"}
-            className="ml-1 shrink-0 rounded-[5px] p-1.5 text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
-          >
-            <Heart
-              className={`h-4 w-4 ${
-                isLiked ? "fill-[#FF3D87] text-[#FF3D87]" : ""
+          <div className="ml-1 flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={onToggleLike}
+              aria-label={isLiked ? "Unlike track" : "Like track"}
+              className="rounded-[5px] p-1.5 text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#F1F2F5]"
+            >
+              <Heart
+                className={`h-4 w-4 ${
+                  isLiked ? "fill-[#FF3D87] text-[#FF3D87]" : ""
+                }`}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleDownload(track)}
+              title={
+                dl?.status === "completed"
+                  ? "Saved offline (click to remove)"
+                  : dl?.status === "downloading" || dl?.status === "queued"
+                  ? "Downloading for offline playback..."
+                  : "Download for offline playback"
+              }
+              aria-label={
+                dl?.status === "completed"
+                  ? "Remove offline download"
+                  : "Download track offline"
+              }
+              className={`rounded-[5px] p-1.5 transition-colors hover:bg-[#191E28] ${
+                dl?.status === "completed"
+                  ? "text-[#22C55E]"
+                  : dl?.status === "downloading" || dl?.status === "queued"
+                  ? "text-[#269FD6]"
+                  : "text-[#9299A6] hover:text-[#F1F2F5]"
               }`}
-            />
-          </button>
+            >
+              {dl?.status === "completed" ? (
+                <Check className="h-4 w-4" />
+              ) : dl?.status === "downloading" || dl?.status === "queued" ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+            </button>
+          </div>
         )}
       </div>
 
       {/* Transport & Scrubber */}
-      <div className="flex w-full max-w-[460px] flex-col items-center gap-1.5">
-        <div className="flex items-center gap-4">
+      <div className="flex w-full max-w-[480px] flex-col items-center gap-1.5">
+        <div className="flex items-center gap-3.5">
+          <button
+            type="button"
+            onClick={onToggleShuffle}
+            title={shuffleOn ? "Shuffle: On" : "Shuffle: Off"}
+            aria-label="Toggle shuffle"
+            className={`rounded-full p-1.5 transition-colors ${
+              shuffleOn
+                ? "text-[#269FD6]"
+                : "text-[#626B79] hover:text-[#F1F2F5]"
+            }`}
+          >
+            <Shuffle className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             onClick={onPrevious}
@@ -152,6 +237,23 @@ export function PlayerBar({
           >
             <SkipForward className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            onClick={() => onCycleRepeat(nextRepeat)}
+            title={`Repeat: ${repeatMode}`}
+            aria-label={`Cycle repeat mode (${repeatMode})`}
+            className={`rounded-full p-1.5 transition-colors ${
+              repeatMode !== "off"
+                ? "text-[#269FD6]"
+                : "text-[#626B79] hover:text-[#F1F2F5]"
+            }`}
+          >
+            {repeatMode === "one" ? (
+              <Repeat1 className="h-3.5 w-3.5" />
+            ) : (
+              <Repeat className="h-3.5 w-3.5" />
+            )}
+          </button>
         </div>
 
         <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[#626B79]">
@@ -171,7 +273,27 @@ export function PlayerBar({
       </div>
 
       {/* Output & utility controls */}
-      <div className="hidden flex-1 items-center justify-end gap-2 sm:flex">
+      <div className="hidden flex-1 items-center justify-end gap-1.5 sm:flex">
+        <button
+          type="button"
+          onClick={onToggleAutoplay}
+          title={
+            autoplayOn
+              ? "AutoPlay Similar Songs: On"
+              : "AutoPlay Similar Songs: Off"
+          }
+          aria-pressed={autoplayOn}
+          aria-label="Toggle AutoPlay similar songs"
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            autoplayOn
+              ? "border-[#269FD6]/50 bg-[#269FD6]/15 text-[#269FD6]"
+              : "border-[#272D38] bg-[#12151C] text-[#626B79] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+          }`}
+        >
+          <InfinityIcon className="h-3.5 w-3.5" />
+          <span>AutoPlay</span>
+        </button>
+
         <button
           type="button"
           onClick={onToggleLyrics}
@@ -233,8 +355,19 @@ export function PlayerBar({
             aria-label="Master volume"
             className="sv-slider w-20"
           />
+          {Math.abs(volume - 1) > 0.01 && (
+            <button
+              type="button"
+              onClick={() => onVolumeChange(1)}
+              title="Reset master volume to 100%"
+              aria-label="Reset master volume"
+              className="rounded p-1 text-[#626B79] transition-colors hover:bg-[#191E28] hover:text-[#269FD6]"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
     </footer>
   );
-}
+});

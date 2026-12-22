@@ -13,17 +13,68 @@ pub struct Song {
 }
 
 impl Song {
-    /// Returns a sized YouTube artwork URL or fallback high-res thumbnail URL.
+    /// Returns a sized YouTube artwork URL or upgraded high-res fallback thumbnail URL.
     pub fn artwork_url(&self, px: u32) -> String {
+        let size = px.max(64);
         if let Some(ref thumb) = self.thumbnail {
             if thumb.contains("lh3.googleusercontent.com") || thumb.contains("yt3.ggpht.com") {
                 if let Some((prefix, _)) = thumb.rsplit_once('=') {
-                    return format!("{prefix}=w{px}-h{px}-l90-rj");
+                    return format!("{prefix}=w{size}-h{size}-l90-rj");
                 }
+                return format!("{thumb}=w{size}-h{size}-l90-rj");
+            }
+            if thumb.contains("i.ytimg.com/vi/") {
+                let variant = if size >= 800 {
+                    "maxresdefault.jpg"
+                } else if size >= 480 {
+                    "sddefault.jpg"
+                } else {
+                    "hqdefault.jpg"
+                };
+                return format!("https://i.ytimg.com/vi/{}/{variant}", self.id);
             }
             return thumb.clone();
         }
-        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id)
+        let variant = if size >= 800 {
+            "maxresdefault.jpg"
+        } else if size >= 480 {
+            "sddefault.jpg"
+        } else {
+            "hqdefault.jpg"
+        };
+        format!("https://i.ytimg.com/vi/{}/{variant}", self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artwork_url_upgrades_google_and_ytimg_hosts() {
+        let s1 = Song {
+            id: "abc".into(),
+            title: "Test".into(),
+            artist: "Artist".into(),
+            thumbnail: Some("https://lh3.googleusercontent.com/xyz=w120-h120-l90-rj".into()),
+            duration: 180,
+        };
+        assert_eq!(
+            s1.artwork_url(1200),
+            "https://lh3.googleusercontent.com/xyz=w1200-h1200-l90-rj"
+        );
+
+        let s2 = Song {
+            id: "jR3rWCBeO6M".into(),
+            title: "Radhimaa".into(),
+            artist: "Sai".into(),
+            thumbnail: Some("https://i.ytimg.com/vi/jR3rWCBeO6M/hqdefault.jpg".into()),
+            duration: 348,
+        };
+        assert_eq!(
+            s2.artwork_url(1200),
+            "https://i.ytimg.com/vi/jR3rWCBeO6M/maxresdefault.jpg"
+        );
     }
 }
 
@@ -566,6 +617,15 @@ pub struct ImportSummary {
     pub tracks_to_download: Vec<Song>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
 /// Real-time playback state event streamed from Rust core to main UI & External Vinyl Display.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -586,12 +646,28 @@ pub struct PlaybackStateEvent {
     pub audio_mode: AudioMode,
     pub automix_enabled: bool,
     #[serde(default)]
+    pub repeat_mode: RepeatMode,
+    #[serde(default)]
+    pub shuffle_enabled: bool,
+    #[serde(default = "default_true")]
+    pub autoplay_similar_songs: bool,
+    #[serde(default)]
     pub active_preset_id: Option<String>,
     #[serde(default)]
     pub has_previous_normal_profile: bool,
     pub queue: Vec<Song>,
     pub queue_index: usize,
+    /// Spotify-style priority manual queue (`Next in queue`) played before context `queue`.
+    #[serde(default)]
+    pub manual_queue: Vec<Song>,
+    /// `true` while AutoPlay is actively fetching a replacement track after queue exhaustion.
+    #[serde(default)]
+    pub autoplay_finding: bool,
     pub error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PlaybackStateEvent {
@@ -611,16 +687,21 @@ impl Default for PlaybackStateEvent {
             volume: 1.0,
             audio_mode: AudioMode::Standard,
             automix_enabled: true,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            autoplay_similar_songs: true,
             active_preset_id: None,
             has_previous_normal_profile: false,
             queue: Vec::new(),
             queue_index: 0,
+            manual_queue: Vec::new(),
+            autoplay_finding: false,
             error: None,
         }
     }
 }
 
-/// Local Google InnerTube account authentication state (stored only locally, never transmitted elsewhere).
+/// Local Google InnerTube account authentication state (stored only in OS keychain / local storage, never transmitted elsewhere).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAuthState {
@@ -628,4 +709,128 @@ pub struct LocalAuthState {
     pub visitor_data: Option<String>,
     pub data_sync_id: Option<String>,
     pub account_name: Option<String>,
+    #[serde(default)]
+    pub auth_user: Option<String>,
+    /// Optional Brand Account channel ID sent via `X-Goog-PageId`.
+    #[serde(default)]
+    pub page_id: Option<String>,
+}
+
+/// Safe auth diagnostics payload (cookie key names & sync counts only — zero secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthDiagnostics {
+    pub is_signed_in: bool,
+    pub session_valid: bool,
+    pub cookie_key_names: Vec<String>,
+    pub has_sapisid: bool,
+    pub account_label: Option<String>,
+    pub auth_user: Option<String>,
+    pub page_id: Option<String>,
+    pub history_count: usize,
+    pub liked_songs_count: usize,
+    pub liked_playlists_count: usize,
+    pub last_sync_at: Option<String>,
+    pub last_error: Option<String>,
+    pub keychain_status: String,
+}
+
+/// Personalized Explore feed payload separating compact category pills from ranked sections.
+/// `global_sections` is suppressed from default Explore whenever taste/auth exists and tucked behind
+/// a collapsed "Browse Global / Regional" toggle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExploreSyncPayload {
+    pub categories: Vec<PageRef>,
+    pub sections: Vec<BrowseSection>,
+    #[serde(default)]
+    pub global_sections: Vec<BrowseSection>,
+    #[serde(default)]
+    pub has_personalization: bool,
+}
+
+/// Full taste-synced Home response combining the hero card, ranked shelves, and auth diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeSyncPayload {
+    pub featured: FeaturedSelection,
+    pub sections: Vec<BrowseSection>,
+    pub diagnostics: AuthDiagnostics,
+}
+
+/// Offline download metadata stored in SQLite `downloads` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRecord {
+    pub song: Song,
+    pub local_path: String,
+    pub byte_size: u64,
+    pub codec: String,
+    pub bitrate_kbps: Option<u32>,
+    pub downloaded_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Completed,
+    Failed,
+}
+
+/// Throttled download progress event emitted to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressEvent {
+    pub video_id: String,
+    pub status: DownloadStatus,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub error: Option<String>,
+}
+
+/// Persisted lightweight taste summary derived from listening history and authenticated InnerTube.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistWeight {
+    pub name: String,
+    pub score: f64,
+    pub play_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TasteProfile {
+    pub top_artists: Vec<ArtistWeight>,
+    pub recent_tracks: Vec<Song>,
+    pub excluded_track_ids: Vec<String>,
+    pub excluded_artist_names: Vec<String>,
+    pub last_synced_at: Option<String>,
+    pub session_valid: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FeaturedSource {
+    HomePersonalized,
+    TasteMix,
+    #[default]
+    RegionalFallback,
+}
+
+/// Resolved Home "Featured Selection" hero card backed by real tracks for `Open` & `AutoMix`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturedSelection {
+    pub badge: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: Option<String>,
+    pub source: FeaturedSource,
+    pub page_ref: Option<PageRef>,
+    pub seed_song: Option<Song>,
+    pub tracks: Vec<Song>,
+    pub session_valid: bool,
+    pub last_synced_at: Option<String>,
 }

@@ -1,14 +1,27 @@
 # Rust / Cargo
 target/
 src-tauri/target/
-Cargo.lock
 
 # Node / Frontend
 node_modules/
 dist/
 
-# Tauri / Mobile builds
+# Tauri / Mobile builds & release binaries
 src-tauri/gen/
+*.dmg
+*.app
+*.exe
+*.msi
+*.apk
+*.aab
+*.ipa
+
+# Signing keys & provisioning profiles (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+*.p12
+*.mobileprovision
 
 # Raw Stitch design exports (large HTML/base64 assets not needed at runtime)
 stitch-import/
@@ -16,17 +29,15 @@ stitch-export/
 
 # Environment, local databases, caches, cookies & auth files
 .env
-.env.local
-.env.*.local
+.env.*
 *.db
-*.db-shm
-*.db-wal
+*.db*
 *.sqlite
-*.sqlite-shm
-*.sqlite-wal
+*.sqlite*
 *.part
 /cache/
 /downloads/
+cookies*.txt
 *cookies*
 *cookie*.json
 *auth*.json

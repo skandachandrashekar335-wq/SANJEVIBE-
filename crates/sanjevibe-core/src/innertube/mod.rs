@@ -3,9 +3,9 @@ pub mod client;
 pub mod parser;
 
 use crate::error::{CoreError, Result};
-use crate::innertube::auth::{extract_sapisid, normalize_auth_state};
+use crate::innertube::auth::{extract_sapisid, is_innertube_response_signed_in, normalize_auth_state};
 use crate::innertube::client::{
-    compute_sapisidhash, ANDROID_VR, API_URL_YOUTUBE_MUSIC, IOS, ORIGIN_YOUTUBE,
+    compute_sapisidhash_header, ANDROID_VR, API_URL_YOUTUBE_MUSIC, IOS, ORIGIN_YOUTUBE,
     TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
 };
 use crate::innertube::parser::{
@@ -48,6 +48,7 @@ pub struct InnerTubeClient {
     gl: RwLock<String>,
     hl: RwLock<String>,
     auth: RwLock<LocalAuthState>,
+    last_visitor_data: RwLock<Option<String>>,
     own_visitors: RwLock<HashMap<String, String>>,
     stream_cache: RwLock<HashMap<String, CachedStream>>,
 }
@@ -66,6 +67,7 @@ impl InnerTubeClient {
             gl: RwLock::new("US".to_string()),
             hl: RwLock::new("en".to_string()),
             auth: RwLock::new(LocalAuthState::default()),
+            last_visitor_data: RwLock::new(None),
             own_visitors: RwLock::new(HashMap::new()),
             stream_cache: RwLock::new(HashMap::new()),
         })
@@ -156,6 +158,115 @@ impl InnerTubeClient {
         Ok(page.sections)
     }
 
+    /// Authenticated listening history (`FEmusic_history`). Returns empty when signed out.
+    pub async fn history(&self) -> Result<Vec<Song>> {
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": "FEmusic_history",
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+            .await?;
+        if !is_innertube_response_signed_in(&json) {
+            return Ok(Vec::new());
+        }
+        Ok(parse_songs(&json))
+    }
+
+    /// Authenticated liked playlists (`FEmusic_liked_playlists`). Returns empty when signed out.
+    pub async fn liked_playlists(&self) -> Result<Vec<BrowseSection>> {
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": "FEmusic_liked_playlists",
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+            .await?;
+        if !is_innertube_response_signed_in(&json) {
+            return Ok(Vec::new());
+        }
+        Ok(parse_browse_page(&json).sections)
+    }
+
+    /// Authenticated Liked Songs (`VLML` / `LM`). Returns empty when signed out.
+    pub async fn liked_songs(&self) -> Result<Vec<Song>> {
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": "VLLM",
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+            .await?;
+        if !is_innertube_response_signed_in(&json) {
+            return Ok(Vec::new());
+        }
+        Ok(parse_songs(&json))
+    }
+
+    /// Session canary check: YouTube returns HTTP 200 with a logged-out `messageRenderer` on
+    /// invalid/expired cookies, so verify signed-in account metadata is actually present.
+    pub async fn is_session_valid(&self) -> bool {
+        let auth = self.auth.read().await.clone();
+        let Some(ref cookie) = auth.cookie else {
+            return false;
+        };
+        if extract_sapisid(cookie).is_none() {
+            return false;
+        }
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+        });
+        if let Ok(json) = self
+            .post_innertube(
+                &WEB_REMIX,
+                &format!("{API_URL_YOUTUBE_MUSIC}/account/account_menu"),
+                body,
+                true,
+            )
+            .await
+        {
+            return is_innertube_response_signed_in(&json);
+        }
+        // Fallback canary via FEmusic_home responseContext
+        let home_body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": "FEmusic_home",
+        });
+        match self
+            .post_innertube(
+                &WEB_REMIX,
+                &format!("{API_URL_YOUTUBE_MUSIC}/browse"),
+                home_body,
+                true,
+            )
+            .await
+        {
+            Ok(json) => is_innertube_response_signed_in(&json),
+            Err(_) => false,
+        }
+    }
+
+    /// Fetches personalized YouTube Music Radio (`RDAMVM<video_id>`) directly for Featured Selection.
+    pub async fn radio_mix(&self, video_id: &str) -> Result<Vec<Song>> {
+        let radio_id = format!("RDAMVM{video_id}");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "videoId": video_id,
+            "playlistId": radio_id,
+        });
+        let json = self
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .await?;
+        Ok(parse_songs(&json)
+            .into_iter()
+            .filter(|s| s.duration == 0 || s.duration <= 12 * 60)
+            .map(|mut s| {
+                s.title = clean_display_title(&s.title, &s.artist);
+                s
+            })
+            .collect())
+    }
+
     /// YouTube Music Explore feed (`FEmusic_explore`): new releases, charts, moods & genres.
     pub async fn explore(&self) -> Result<Vec<BrowseSection>> {
         let page = self.browse("FEmusic_explore", None).await?;
@@ -206,22 +317,18 @@ impl InnerTubeClient {
         Ok(parse_songs(&json))
     }
 
-    /// Up Next Mix for a song (`RD{videoId}` on YouTube with fallback to `RDAMVM{videoId}` on YT Music).
-    /// Drops the seed video itself and long >12-minute compilations/live mixes.
+    /// Up Next Mix / AutoPlay Radio for a song. Routes through authenticated `WEB_REMIX`
+    /// (`music.youtube.com/youtubei/v1/next`) first so it shares the exact same auth headers as
+    /// Home/Explore/Search/Library, falling back to `WEB` only if empty or unreachable.
     pub async fn up_next_mix(&self, video_id: &str) -> Result<Vec<Song>> {
-        let rd_playlist = format!("RD{video_id}");
+        let radio_id = format!("RDAMVM{video_id}");
         let body = serde_json::json!({
-            "context": self.build_context(&WEB, false, None, None).await,
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
             "videoId": video_id,
-            "playlistId": rd_playlist,
+            "playlistId": radio_id,
         });
         if let Ok(json) = self
-            .post_innertube(
-                &WEB,
-                &format!("{ORIGIN_YOUTUBE}/youtubei/v1/next"),
-                body,
-                false,
-            )
+            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
             .await
         {
             let songs: Vec<Song> = parse_songs(&json)
@@ -237,20 +344,49 @@ impl InnerTubeClient {
             }
         }
 
-        // Fallback to YouTube Music Radio (`RDAMVM<id>`)
-        let radio_id = format!("RDAMVM{video_id}");
+        // Fallback to YouTube `RD{videoId}` if YT Music Radio returned empty
+        let rd_playlist = format!("RD{video_id}");
         let body = serde_json::json!({
-            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "context": self.build_context(&WEB, false, None, None).await,
             "videoId": video_id,
-            "playlistId": radio_id,
+            "playlistId": rd_playlist,
         });
         let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .post_innertube(
+                &WEB,
+                &format!("{ORIGIN_YOUTUBE}/youtubei/v1/next"),
+                body,
+                false,
+            )
             .await?;
         Ok(parse_songs(&json)
             .into_iter()
-            .filter(|s| s.id != video_id)
+            .filter(|s| s.id != video_id && (s.duration == 0 || s.duration <= 12 * 60))
+            .map(|mut s| {
+                s.title = clean_display_title(&s.title, &s.artist);
+                s
+            })
             .collect())
+    }
+
+    /// Fallback similar-track discovery via song search when `/next` radio returns empty/times out.
+    pub async fn search_similar_tracks(&self, artist: &str, title: &str) -> Result<Vec<Song>> {
+        let query = if !artist.trim().is_empty() {
+            format!("{} similar songs", artist.trim())
+        } else {
+            format!("{} mix", title.trim())
+        };
+        let page = self.search(&query, SearchFilter::Songs, None).await?;
+        let mut songs = Vec::new();
+        if let Some(BrowseItem::Song { song }) = page.top {
+            songs.push(song);
+        }
+        for item in page.items {
+            if let BrowseItem::Song { song } = item {
+                songs.push(song);
+            }
+        }
+        Ok(songs)
     }
 
     pub async fn browse_ref(&self, kind: RefKind, id: &str, params: Option<&str>) -> Result<BrowsePage> {
@@ -482,13 +618,26 @@ impl InnerTubeClient {
         let gl = self.gl.read().await.clone();
         let hl = self.hl.read().await.clone();
         let auth = self.auth.read().await.clone();
-        let visitor = visitor_override.or(auth.visitor_data.as_deref());
-        let data_sync = if with_login {
-            auth.data_sync_id.as_deref()
+        let fallback_visitor = self.last_visitor_data.read().await.clone();
+        let visitor = visitor_override
+            .or(auth.visitor_data.as_deref())
+            .or(fallback_visitor.as_deref());
+        // Prefer explicit 21-digit Brand Account `page_id` when configured, otherwise `data_sync_id`
+        let on_behalf_of = if with_login {
+            auth.page_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    auth.data_sync_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
         } else {
             None
         };
-        profile.context_json(&gl, &hl, visitor, data_sync, embed_video_id)
+        profile.context_json(&gl, &hl, visitor, on_behalf_of, embed_video_id)
     }
 
     async fn post_innertube(
@@ -539,7 +688,11 @@ impl InnerTubeClient {
                 headers.insert(REFERER, ref_hdr);
             }
         }
-        if let Some(v) = visitor_override.or(auth.visitor_data.as_deref()) {
+        let fallback_visitor = self.last_visitor_data.read().await.clone();
+        if let Some(v) = visitor_override
+            .or(auth.visitor_data.as_deref())
+            .or(fallback_visitor.as_deref())
+        {
             if let Ok(hv) = HeaderValue::from_str(v) {
                 headers.insert("X-Goog-Visitor-Id", hv);
             }
@@ -549,10 +702,25 @@ impl InnerTubeClient {
                 if let Ok(ch) = HeaderValue::from_str(cookie) {
                     headers.insert(COOKIE, ch);
                 }
-                if let Some(sapisid) = extract_sapisid(cookie) {
-                    let hash = compute_sapisidhash(&sapisid, profile.api_origin);
+                if let Some(hash) = compute_sapisidhash_header(
+                    cookie,
+                    profile.api_origin,
+                    auth.data_sync_id.as_deref(),
+                ) {
                     if let Ok(ah) = HeaderValue::from_str(&hash) {
                         headers.insert(AUTHORIZATION, ah);
+                    }
+                }
+                let auth_user = auth.auth_user.as_deref().unwrap_or("0");
+                if let Ok(au) = HeaderValue::from_str(auth_user) {
+                    headers.insert("X-Goog-AuthUser", au);
+                }
+                if let Some(ref page_id) = auth.page_id {
+                    let trimmed = page_id.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(pv) = HeaderValue::from_str(trimmed) {
+                            headers.insert("X-Goog-PageId", pv);
+                        }
                     }
                 }
             }
@@ -575,7 +743,16 @@ impl InnerTubeClient {
                 message: text,
             });
         }
-        Ok(resp.json::<Value>().await?)
+        let json = resp.json::<Value>().await?;
+        if let Some(v) = json
+            .pointer("/responseContext/visitorData")
+            .and_then(|x| x.as_str())
+        {
+            if !v.is_empty() {
+                *self.last_visitor_data.write().await = Some(v.to_string());
+            }
+        }
+        Ok(json)
     }
 
     async fn probe_stream_url(
@@ -644,4 +821,110 @@ fn parse_expire_ttl(raw_url: &str) -> Duration {
         }
     }
     Duration::from_secs(25 * 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::innertube::client::{compute_sapisidhash_at, ORIGIN_YOUTUBE_MUSIC};
+    use serde_json::json;
+
+    #[test]
+    fn sapisidhash_header_matches_spec_format() {
+        let header = compute_sapisidhash_at("my_sapisid_123", ORIGIN_YOUTUBE_MUSIC, 1700000000);
+        assert!(header.starts_with("SAPISIDHASH 1700000000_"));
+        let hex = header.split('_').nth(1).unwrap();
+        assert_eq!(hex.len(), 40);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // Deterministic value check
+        let again = compute_sapisidhash_at("my_sapisid_123", ORIGIN_YOUTUBE_MUSIC, 1700000000);
+        assert_eq!(header, again);
+
+        // Multi-variant SAPISID1PHASH / SAPISID3PHASH with optional DATASYNC_ID
+        let multi = crate::innertube::client::compute_sapisidhash_header_at(
+            "SAPISID=aaa; __Secure-1PAPISID=bbb; __Secure-3PAPISID=ccc",
+            ORIGIN_YOUTUBE_MUSIC,
+            Some("sync-999"),
+            1700000000,
+        )
+        .expect("multi hash");
+        assert!(multi.contains("SAPISIDHASH 1700000000_"));
+        assert!(multi.contains("SAPISID1PHASH 1700000000_"));
+        assert!(multi.contains("SAPISID3PHASH 1700000000_"));
+    }
+
+    #[test]
+    fn brand_account_on_behalf_of_user_serializes_when_set() {
+        let ctx_with_brand = WEB_REMIX.context_json(
+            "US",
+            "en",
+            Some("vis123"),
+            Some("112233445566778899001"),
+            None,
+        );
+        assert_eq!(
+            ctx_with_brand.pointer("/user/onBehalfOfUser").and_then(|v| v.as_str()),
+            Some("112233445566778899001")
+        );
+
+        let ctx_without = WEB_REMIX.context_json("US", "en", None, None, None);
+        assert!(ctx_without.pointer("/user/onBehalfOfUser").is_none());
+    }
+
+    #[test]
+    fn session_canary_distinguishes_logged_out_http_200_vs_signed_in() {
+        let logged_out_200 = json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "0" }]
+                }]
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "messageRenderer": {
+                                            "text": { "runs": [{ "text": "Sign in to see your listening history" }] }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(!is_innertube_response_signed_in(&logged_out_200));
+
+        let signed_in_menu = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "simpleText": "Skanda" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        assert!(is_innertube_response_signed_in(&signed_in_menu));
+
+        let signed_in_ctx = json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "1" }]
+                }]
+            }
+        });
+        assert!(is_innertube_response_signed_in(&signed_in_ctx));
+    }
 }

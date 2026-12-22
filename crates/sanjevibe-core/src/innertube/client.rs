@@ -243,9 +243,74 @@ pub fn compute_sapisidhash(sapisid: &str, origin: &str) -> String {
 }
 
 pub fn compute_sapisidhash_at(sapisid: &str, origin: &str, timestamp_secs: u64) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(format!("{timestamp_secs} {sapisid} {origin}").as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = sapisid_sha1(sapisid, origin, timestamp_secs, None);
     format!("SAPISIDHASH {timestamp_secs}_{hex}")
+}
+
+/// Builds the full multi-variant YouTube Music `Authorization` header:
+/// `SAPISIDHASH`, `SAPISID1PHASH`, and `SAPISID3PHASH` (incorporating `DATASYNC_ID` when present).
+pub fn compute_sapisidhash_header(
+    cookie_header: &str,
+    origin: &str,
+    data_sync_id: Option<&str>,
+) -> Option<String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    compute_sapisidhash_header_at(cookie_header, origin, data_sync_id, ts)
+}
+
+pub fn compute_sapisidhash_header_at(
+    cookie_header: &str,
+    origin: &str,
+    data_sync_id: Option<&str>,
+    timestamp_secs: u64,
+) -> Option<String> {
+    let map = parse_cookies(cookie_header);
+    let sid = map
+        .get("SAPISID")
+        .or_else(|| map.get("__Secure-3PAPISID"))
+        .or_else(|| map.get("__Secure-1PAPISID"))
+        .filter(|s| !s.is_empty())?;
+    let sid1p = map
+        .get("__Secure-1PAPISID")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sid);
+    let sid3p = map
+        .get("__Secure-3PAPISID")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sid);
+
+    let sync_id = data_sync_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut parts = Vec::with_capacity(3);
+    parts.push(format!(
+        "SAPISIDHASH {timestamp_secs}_{}",
+        sapisid_sha1(sid, origin, timestamp_secs, sync_id)
+    ));
+    parts.push(format!(
+        "SAPISID1PHASH {timestamp_secs}_{}",
+        sapisid_sha1(sid1p, origin, timestamp_secs, sync_id)
+    ));
+    parts.push(format!(
+        "SAPISID3PHASH {timestamp_secs}_{}",
+        sapisid_sha1(sid3p, origin, timestamp_secs, sync_id)
+    ));
+    Some(parts.join(" "))
+}
+
+fn sapisid_sha1(
+    sapisid: &str,
+    origin: &str,
+    timestamp_secs: u64,
+    data_sync_id: Option<&str>,
+) -> String {
+    let mut hasher = Sha1::new();
+    let payload = match data_sync_id {
+        Some(sync) if !sync.is_empty() => format!("{sync} {timestamp_secs} {sapisid} {origin}"),
+        _ => format!("{timestamp_secs} {sapisid} {origin}"),
+    };
+    hasher.update(payload.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }

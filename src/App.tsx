@@ -1,5 +1,17 @@
-import { CheckCircle2, ChevronDown, LogOut, Search, Shield, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
+
+import {
+  CheckCircle2,
+  ChevronDown,
+  LogOut,
+  RefreshCw,
+  Search,
+  Shield,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EngineerModeView } from "./components/EngineerModeView";
 import { LyricsDrawer } from "./components/LyricsDrawer";
 import { MixerPanel } from "./components/MixerPanel";
@@ -12,70 +24,86 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { VinylDisplay } from "./components/VinylDisplay";
 import {
-  ISO_EQ_FREQUENCIES,
+  createDefaultDjControls,
+  createDefaultEngineerParams,
+  createDefaultMixerConfig,
+  DEFAULT_VOLUME,
+  INITIAL_DJ,
+  INITIAL_ENGINEER,
+  INITIAL_MIXER,
+} from "./lib/defaults";
+import {
+  completeFirebaseRedirect,
+  deleteCloudTaste,
+  pullTasteFromCloud,
+  pushTasteToCloud,
+  signInWithGoogleFirebase,
+  signOutFirebase,
+  subscribeFirebaseAuth,
+  type FirebaseTasteUser,
+} from "./lib/firebase";
+import {
+  getLatestTelemetry,
+  publishPlaybackTelemetry,
+} from "./lib/playback-store";
+import {
+  publishDownloadProgress,
+  removeDownloadFromStore,
+  setDownloadRecords,
+  upsertDownloadRecord,
+  useDownloadStore,
+} from "./lib/downloads-store";
+import {
   isTauriRuntime,
   sanjeVibeApi,
+  upgradeArtworkUrl,
+  type AuthDiagnostics,
+  type BrowseSection,
   type DjDeckControls,
   type EngineerParams,
+  type FeaturedSelection,
   type LocalAuthState,
   type MixerConfig,
   type PlaybackStateEvent,
   type PlaylistRecord,
+  type RepeatMode,
   type Song,
   type StudioPreset,
+  type TasteProfile,
   type TrackRecord,
 } from "./lib/sanjevibe-api";
 
-const INITIAL_MIXER: MixerConfig = {
-  presetName: "Flat Reference",
-  preampDb: 0,
-  gainDb: 0,
-  stereoWidth: 1,
-  balance: 0,
-  bands: ISO_EQ_FREQUENCIES.map((freqHz, idx) => ({
-    freqHz,
-    q: 1,
-    gainDb: 0,
-    filterType:
-      idx === 0 ? "lowShelf" : idx === 9 ? "highShelf" : "peaking",
-    enabled: true,
-  })),
-  audioMode: "standard",
-  automixEnabled: true,
-};
-
-const INITIAL_ENGINEER: EngineerParams = {
-  eqBands: Array(10).fill(0) as number[],
-  eqQ: Array(10).fill(1) as number[],
-  preampDb: 0,
-  gainDb: 0,
-  stereoWidth: 1,
-  balance: 0,
-  bassShelfDb: 0,
-  vocalPresenceDb: 0,
-  vocalHpfHz: 0,
-  spatialAirDb: 0,
-  tapeDrive: 0,
-  compThresholdDb: -18,
-  compRatio: 1,
-  compAttackMs: 10,
-  compReleaseMs: 120,
-  limiterCeilingDb: -0.2,
-  crossfadeSec: 8,
-  bassSwapHz: 200,
-  automixEnabled: true,
-  mode: "standard",
-};
-
-const INITIAL_DJ: DjDeckControls = {
-  manualActive: false,
-  deckAGain: 1,
-  deckBGain: 1,
-  crossfade: 0,
-  bassSwapHz: 200,
-  bassSwapEnabled: true,
-  tempoNudge: 0,
-};
+function isCoarsePlaybackChanged(
+  prev: PlaybackStateEvent,
+  next: PlaybackStateEvent
+): boolean {
+  return (
+    prev.track?.id !== next.track?.id ||
+    prev.artworkUrl !== next.artworkUrl ||
+    prev.isPlaying !== next.isPlaying ||
+    prev.isLoading !== next.isLoading ||
+    prev.isMixing !== next.isMixing ||
+    Math.round(prev.durationSec * 10) !== Math.round(next.durationSec * 10) ||
+    (prev.bpm === null) !== (next.bpm === null) ||
+    Math.round((prev.bpm ?? 0) * 10) !== Math.round((next.bpm ?? 0) * 10) ||
+    Math.round(prev.beatConfidence * 100) !== Math.round(next.beatConfidence * 100) ||
+    Math.round(prev.volume * 100) !== Math.round(next.volume * 100) ||
+    prev.audioMode !== next.audioMode ||
+    prev.automixEnabled !== next.automixEnabled ||
+    prev.repeatMode !== next.repeatMode ||
+    prev.shuffleEnabled !== next.shuffleEnabled ||
+    prev.autoplaySimilarSongs !== next.autoplaySimilarSongs ||
+    prev.activePresetId !== next.activePresetId ||
+    prev.hasPreviousNormalProfile !== next.hasPreviousNormalProfile ||
+    prev.queue.length !== next.queue.length ||
+    prev.queueIndex !== next.queueIndex ||
+    prev.queue[prev.queueIndex]?.id !== next.queue[next.queueIndex]?.id ||
+    prev.manualQueue.length !== next.manualQueue.length ||
+    prev.manualQueue[0]?.id !== next.manualQueue[0]?.id ||
+    prev.autoplayFinding !== next.autoplayFinding ||
+    prev.error !== next.error
+  );
+}
 
 const INITIAL_PLAYBACK: PlaybackStateEvent = {
   track: null,
@@ -92,10 +120,15 @@ const INITIAL_PLAYBACK: PlaybackStateEvent = {
   volume: 1,
   audioMode: "standard",
   automixEnabled: true,
+  repeatMode: "off",
+  shuffleEnabled: false,
+  autoplaySimilarSongs: true,
   activePresetId: null,
   hasPreviousNormalProfile: false,
   queue: [],
   queueIndex: 0,
+  manualQueue: [],
+  autoplayFinding: false,
   error: null,
 };
 
@@ -133,11 +166,36 @@ export default function App() {
     accountName: null,
   });
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseTasteUser | null>(
+    null
+  );
+  const [firebaseSigningIn, setFirebaseSigningIn] = useState(false);
+  const [tasteSyncing, setTasteSyncing] = useState(false);
+  const [lastTasteSyncAt, setLastTasteSyncAt] = useState<string | null>(null);
   const [authSigningIn, setAuthSigningIn] = useState(false);
+  const [ytImporting, setYtImporting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [showAdvancedAuth, setShowAdvancedAuth] = useState(false);
   const [cookieDraft, setCookieDraft] = useState("");
+  const authCancelRef = useRef(0);
+  const [featuredSelection, setFeaturedSelection] =
+    useState<FeaturedSelection | null>(null);
+  const [tasteProfile, setTasteProfile] = useState<TasteProfile | null>(null);
+  const [homeSectionsSynced, setHomeSectionsSynced] = useState<
+    BrowseSection[] | null
+  >(null);
+  const [homeSyncing, setHomeSyncing] = useState(false);
+  const [authDiagnostics, setAuthDiagnostics] =
+    useState<AuthDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const downloadStore = useDownloadStore();
+
+  // Auto-dismiss floating toast after 3 seconds
+  useEffect(() => {
+    if (!statusMessage) return;
+    const timer = window.setTimeout(() => setStatusMessage(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [statusMessage]);
 
   const openEngineerMode = useCallback(() => {
     setSelectedPlaylistId(null);
@@ -148,13 +206,65 @@ export default function App() {
     });
   }, [prevTab]);
 
-  // Global keyboard shortcut: Cmd/Ctrl + Shift + E toggles Sound Engineer Studio
+  // Global keyboard shortcuts:
+  // - Cmd/Ctrl + Shift + E toggles Sound Engineer Studio
+  // - Space toggles Play/Pause (when no input/textarea/select is focused)
+  // - Left/Right seeks ±5s; Cmd/Ctrl + Left/Right skips Previous/Next track
   useEffect(() => {
     if (isVinylMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "e") {
         e.preventDefault();
         openEngineerMode();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (!isTauriRuntime()) return;
+      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        void sanjeVibeApi.togglePlayPause().then((snap) => {
+          publishPlaybackTelemetry(snap);
+          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+        });
+      } else if (e.key === "ArrowLeft" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        void sanjeVibeApi.previousTrack().then((snap) => {
+          publishPlaybackTelemetry(snap);
+          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+        });
+      } else if (e.key === "ArrowRight" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        void sanjeVibeApi.nextTrack().then((snap) => {
+          publishPlaybackTelemetry(snap);
+          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+        });
+      } else if (e.key === "ArrowLeft" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const cur = getLatestTelemetry().positionSec;
+        void sanjeVibeApi.seekTo(Math.max(0, cur - 5)).then((snap) => {
+          publishPlaybackTelemetry(snap);
+          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+        });
+      } else if (e.key === "ArrowRight" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const t = getLatestTelemetry();
+        const targetSec =
+          t.durationSec > 0
+            ? Math.min(t.durationSec, t.positionSec + 5)
+            : t.positionSec + 5;
+        void sanjeVibeApi.seekTo(targetSec).then((snap) => {
+          publishPlaybackTelemetry(snap);
+          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -179,21 +289,35 @@ export default function App() {
     }
   }, []);
 
+  const refreshOfflineDownloads = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const recs = await sanjeVibeApi.listOfflineDownloads();
+      setDownloadRecords(recs);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   const refreshLibrary = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [tracks, dls, pls, pList, auth] = await Promise.all([
+      const [tracks, dls, offlineRecs, pls, pList, auth, diag] = await Promise.all([
         sanjeVibeApi.listTracks(),
         sanjeVibeApi.listDownloads(),
+        sanjeVibeApi.listOfflineDownloads(),
         sanjeVibeApi.listPlaylists(),
         sanjeVibeApi.listMixerPresets(),
         sanjeVibeApi.getAuthState(),
+        sanjeVibeApi.getAuthDiagnostics(),
       ]);
       setLibraryTracks(tracks);
       setDownloads(dls);
+      setDownloadRecords(offlineRecs);
       setPlaylists(pls);
       if (pList.length > 0) setPresets(pList);
       setAuthState(auth);
+      setAuthDiagnostics(diag);
       setCookieDraft(auth.cookie ?? "");
       await refreshAudioState();
     } catch {
@@ -201,12 +325,106 @@ export default function App() {
     }
   }, [refreshAudioState]);
 
+  const refreshTasteSelection = useCallback(async (forceSync = false) => {
+    if (!isTauriRuntime()) return;
+    if (forceSync) setHomeSyncing(true);
+    try {
+      if (forceSync) {
+        const [payload, prof] = await Promise.all([
+          sanjeVibeApi.syncHomeTaste(),
+          sanjeVibeApi.getTasteProfile().catch(() => null),
+        ]);
+        setFeaturedSelection(payload.featured);
+        setHomeSectionsSynced(payload.sections);
+        setAuthDiagnostics(payload.diagnostics);
+        if (prof) setTasteProfile(prof);
+      } else {
+        const [sel, diag, prof] = await Promise.all([
+          sanjeVibeApi.getFeaturedSelection(),
+          sanjeVibeApi.getAuthDiagnostics(),
+          sanjeVibeApi.getTasteProfile().catch(() => null),
+        ]);
+        setFeaturedSelection(sel);
+        setAuthDiagnostics(diag);
+        if (prof) setTasteProfile(prof);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      if (forceSync) setHomeSyncing(false);
+    }
+  }, []);
+
+  const syncMusicTasteWithCloud = useCallback(
+    async (user: FirebaseTasteUser) => {
+      if (!isTauriRuntime()) {
+        setStatusMessage(
+          `Signed in as ${user.email ?? "Google Account"}. Open the desktop app to merge your local SQLite music taste.`
+        );
+        return;
+      }
+      setTasteSyncing(true);
+      setAuthError(null);
+      try {
+        // 1. Pull remote taste (if any) and merge non-destructively into local SQLite
+        const remote = await pullTasteFromCloud(user.uid);
+        let importedMsg = "";
+        if (remote) {
+          const summary = await sanjeVibeApi.importBackupJson(remote.backupJson);
+          importedMsg = `Merged ${summary.songsImported} tracks & ${summary.playlistsImported} playlists. `;
+        }
+        // 2. Push combined local taste snapshot back to Firestore (music taste only)
+        const localJson = await sanjeVibeApi.exportBackupJson();
+        const saved = await pushTasteToCloud(user.uid, localJson);
+        setLastTasteSyncAt(saved.updatedAt);
+        setStatusMessage(
+          `${importedMsg}Synced ${saved.likedCount} liked songs, ${saved.trackCount} tracks, and ${saved.playlistCount} playlists for ${user.email ?? "your Gmail"}.`
+        );
+        await refreshLibrary();
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setAuthError(msg);
+      } finally {
+        setTasteSyncing(false);
+      }
+    },
+    [refreshLibrary]
+  );
+
+  useEffect(() => {
+    if (isVinylMode) return;
+    let active = true;
+    const unsub = subscribeFirebaseAuth((user) => {
+      if (active) setFirebaseUser(user);
+    });
+    void completeFirebaseRedirect().then((redirectUser) => {
+      if (active && redirectUser) {
+        setFirebaseUser(redirectUser);
+        setAuthModalOpen(false);
+        void syncMusicTasteWithCloud(redirectUser);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [isVinylMode, syncMusicTasteWithCloud]);
+
+  const applyPlaybackSnapshot = useCallback((next: PlaybackStateEvent) => {
+    publishPlaybackTelemetry(next);
+    setPlayback((prev) => (isCoarsePlaybackChanged(prev, next) ? next : prev));
+  }, []);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let unlistenAuth: (() => void) | undefined;
+    let unlistenDownload: (() => void) | undefined;
     if (isTauriRuntime()) {
-      void sanjeVibeApi.getPlaybackState().then(setPlayback).catch(() => {});
-      void sanjeVibeApi.onPlaybackState(setPlayback).then((fn) => {
+      void sanjeVibeApi
+        .getPlaybackState()
+        .then(applyPlaybackSnapshot)
+        .catch(() => {});
+      void sanjeVibeApi.onPlaybackState(applyPlaybackSnapshot).then((fn) => {
         unlisten = fn;
       });
       void sanjeVibeApi
@@ -215,123 +433,496 @@ export default function App() {
           setAuthSigningIn(false);
           setAuthError(null);
           setAuthModalOpen(false);
-          setStatusMessage("Connected Google account locally for personalized Home feed.");
+          setStatusMessage("Connected YouTube Music session locally — syncing your Home feed...");
           void refreshLibrary();
+          void refreshTasteSelection(true);
         })
         .then((fn) => {
           unlistenAuth = fn;
         });
+      void sanjeVibeApi
+        .onDownloadProgress((ev) => {
+          publishDownloadProgress(ev);
+          if (ev.status === "completed") {
+            void refreshOfflineDownloads();
+          }
+        })
+        .then((fn) => {
+          unlistenDownload = fn;
+        });
       if (!isVinylMode) {
         void refreshLibrary();
+        // Fast local hero preview first, then live InnerTube full-Home taste sync in background
+        void refreshTasteSelection(false).then(() => refreshTasteSelection(true));
       }
     }
     return () => {
       if (unlisten) unlisten();
       if (unlistenAuth) unlistenAuth();
+      if (unlistenDownload) unlistenDownload();
     };
-  }, [isVinylMode, refreshLibrary]);
+  }, [
+    isVinylMode,
+    refreshLibrary,
+    refreshOfflineDownloads,
+    applyPlaybackSnapshot,
+    refreshTasteSelection,
+  ]);
 
   const likedIds = useMemo(
     () => new Set(libraryTracks.filter((t) => t.liked).map((t) => t.song.id)),
     [libraryTracks]
   );
 
-  if (isVinylMode) {
-    return <VinylDisplay playback={playback} />;
-  }
-
   const selectedPlaylist =
     playlists.find((p) => p.id === selectedPlaylistId) ?? null;
-  const playlistSongs: Song[] = selectedPlaylist
-    ? selectedPlaylist.trackIds
-        .map((id) => libraryTracks.find((t) => t.song.id === id)?.song)
-        .filter((s): s is Song => Boolean(s))
-    : [];
+  const playlistSongs: Song[] = useMemo(
+    () =>
+      selectedPlaylist
+        ? selectedPlaylist.trackIds
+            .map((id) => libraryTracks.find((t) => t.song.id === id)?.song)
+            .filter((s): s is Song => Boolean(s))
+        : [],
+    [selectedPlaylist, libraryTracks]
+  );
 
-  const handleMixerChange = (cfg: MixerConfig) => {
-    setMixerConfig(cfg);
-    setEngineerParams((prev) => ({
-      ...prev,
-      eqBands: cfg.bands.map((b) => b.gainDb),
-      eqQ: cfg.bands.map((b) => b.q),
-      preampDb: cfg.preampDb,
-      gainDb: cfg.gainDb,
-      stereoWidth: cfg.stereoWidth,
-      balance: cfg.balance,
-      mode: cfg.audioMode,
-      automixEnabled: cfg.automixEnabled,
-    }));
-    if (isTauriRuntime()) {
-      void sanjeVibeApi.setMixerConfig(cfg).then(setPlayback);
-    }
-  };
+  const handleSelectTab = useCallback((tab: NavTab) => {
+    setSelectedPlaylistId(null);
+    setActiveTab(tab);
+  }, []);
 
-  const handleEngineerParamsChange = (next: EngineerParams) => {
-    setEngineerParams(next);
-    setMixerConfig((prev) => ({
-      ...prev,
-      preampDb: next.preampDb,
-      gainDb: next.gainDb,
-      stereoWidth: next.stereoWidth,
-      balance: next.balance,
-      audioMode: next.mode,
-      automixEnabled: next.automixEnabled,
-      bands: prev.bands.map((b, i) => ({
-        ...b,
-        gainDb: next.eqBands[i] ?? b.gainDb,
-        q: next.eqQ[i] ?? b.q,
-      })),
-    }));
-    if (isTauriRuntime()) {
-      void sanjeVibeApi.setEngineerParams(next).then(setPlayback);
-    }
-  };
+  const handleSelectPlaylist = useCallback((id: number) => {
+    setSelectedPlaylistId(id);
+  }, []);
 
-  const handleDjChange = (next: DjDeckControls) => {
-    setDjControls(next);
-    if (isTauriRuntime()) {
+  const handleCreatePlaylist = useCallback(
+    (name: string) => {
+      void sanjeVibeApi.createPlaylist(name, []).then(() => refreshLibrary());
+    },
+    [refreshLibrary]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    (id: number) => {
+      void sanjeVibeApi.deletePlaylist(id).then(() => {
+        setSelectedPlaylistId((cur) => (cur === id ? null : cur));
+        return refreshLibrary();
+      });
+    },
+    [refreshLibrary]
+  );
+
+  const handleOpenExternalDisplay = useCallback(() => {
+    void sanjeVibeApi.openExternalDisplay().catch((e: unknown) => {
+      setStatusMessage(e instanceof Error ? e.message : String(e));
+    });
+  }, []);
+
+  const handleOpenAuthModal = useCallback(() => {
+    setAuthModalOpen(true);
+  }, []);
+
+  const handlePlaySongs = useCallback(
+    (songs: Song[], index: number) => {
+      const target = songs[index];
+      if (!target) return;
+      // Instant optimistic UI feedback while Rust aborts prior tasks & prepares audio asynchronously
+      setPlayback((prev) => ({
+        ...prev,
+        track: target,
+        artworkUrl: upgradeArtworkUrl(target.thumbnail, target.id, 1200),
+        isLoading: true,
+        isPlaying: false,
+        isMixing: false,
+        durationSec: target.duration,
+        queue: songs,
+        queueIndex: index,
+        error: null,
+      }));
+      const call =
+        songs.length === 1 && index === 0
+          ? sanjeVibeApi.playSong(target)
+          : sanjeVibeApi.playQueue(songs, index);
+      void call.then(applyPlaybackSnapshot).catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setPlayback((prev) => ({ ...prev, isLoading: false, error: msg }));
+      });
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleToggleLike = useCallback(
+    (song: Song) => {
+      void sanjeVibeApi.toggleLike(song).then(() => refreshLibrary());
+    },
+    [refreshLibrary]
+  );
+
+  const handleRemoveDownload = useCallback(
+    (videoId: string) => {
       void sanjeVibeApi
-        .setDjDeckControls(
-          next.deckAGain,
-          next.deckBGain,
-          next.crossfade,
-          next.bassSwapHz,
-          next.tempoNudge,
-          next.bassSwapEnabled,
-          next.manualActive
-        )
-        .then(setPlayback);
-    }
-  };
+        .removeDownload(videoId)
+        .then(() => {
+          removeDownloadFromStore(videoId);
+          setStatusMessage("Removed offline download.");
+          return refreshLibrary();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [refreshLibrary]
+  );
 
-  const handleApplyStudioPreset = (id: string) => {
-    if (!isTauriRuntime()) return;
-    void sanjeVibeApi
-      .applyStudioPreset(id)
-      .then(async (snap) => {
-        setPlayback(snap);
-        await refreshAudioState();
-      })
-      .catch((e: unknown) =>
-        setStatusMessage(e instanceof Error ? e.message : String(e))
+  const handleDownloadOffline = useCallback(
+    (song: Song) => {
+      if (downloadStore.downloadedIds.has(song.id)) {
+        handleRemoveDownload(song.id);
+        return;
+      }
+      setStatusMessage(`Downloading "${song.title}" for offline playback...`);
+      void sanjeVibeApi
+        .downloadTrack(song)
+        .then((rec) => {
+          upsertDownloadRecord(rec);
+          setStatusMessage(`Saved "${song.title}" offline.`);
+          return refreshLibrary();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [downloadStore.downloadedIds, handleRemoveDownload, refreshLibrary]
+  );
+
+  const handleDownloadCollection = useCallback(
+    (songs: Song[]) => {
+      const pending = songs.filter((s) => !downloadStore.downloadedIds.has(s.id));
+      if (pending.length === 0) {
+        setStatusMessage("All tracks in this collection are already available offline.");
+        return;
+      }
+      setStatusMessage(`Downloading ${pending.length} tracks for offline playback...`);
+      void sanjeVibeApi
+        .downloadCollection(pending)
+        .then((completed) => {
+          for (const rec of completed) upsertDownloadRecord(rec);
+          setStatusMessage(
+            `Saved ${completed.length} of ${pending.length} tracks offline.`
+          );
+          return refreshLibrary();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [downloadStore.downloadedIds, refreshLibrary]
+  );
+
+  const handleDislike = useCallback(
+    (song: Song) => {
+      void sanjeVibeApi.setDisliked(song, true).then(() => {
+        setStatusMessage(`Excluded "${song.title}" from recommendations.`);
+        void refreshTasteSelection(true);
+        return refreshLibrary();
+      });
+    },
+    [refreshLibrary, refreshTasteSelection]
+  );
+
+  const handleAutoMixQueue = useCallback(
+    (songs: Song[]) => {
+      if (songs.length === 0) {
+        setSelectedPlaylistId(null);
+        setActiveTab("automix");
+        return;
+      }
+      const nextCfg: MixerConfig = { ...mixerConfig, automixEnabled: true };
+      setMixerConfig(nextCfg);
+      if (isTauriRuntime()) {
+        void sanjeVibeApi.setMixerConfig(nextCfg).catch(() => {});
+      }
+      handlePlaySongs(songs, 0);
+      setStatusMessage(
+        `Queued ${songs.length} taste-synced tracks into AutoMix.`
       );
-  };
+    },
+    [mixerConfig, handlePlaySongs]
+  );
 
-  const handleRevertToNormal = () => {
+  const handleAddToPlaylistPrompt = useCallback(
+    (song: Song) => {
+      if (playlists.length === 0) {
+        const name = window.prompt("Create playlist for song:", "Favorites");
+        if (name && name.trim()) {
+          void sanjeVibeApi
+            .createPlaylist(name.trim(), [song])
+            .then(() => refreshLibrary());
+        }
+        return;
+      }
+      const listText = playlists.map((p) => `${p.id}: ${p.name}`).join("\n");
+      const chosen = window.prompt(
+        `Enter playlist ID to add "${song.title}":\n${listText}`,
+        String(playlists[0].id)
+      );
+      const id = chosen ? Number(chosen) : NaN;
+      if (!Number.isNaN(id)) {
+        void sanjeVibeApi
+          .addToPlaylist(id, song)
+          .then(() => refreshLibrary());
+      }
+    },
+    [playlists, refreshLibrary]
+  );
+
+  const handleNavigateSearch = useCallback(() => {
+    setSelectedPlaylistId(null);
+    setActiveTab("search");
+  }, []);
+
+  const handleNavigateAutoMix = useCallback(() => {
+    setSelectedPlaylistId(null);
+    setActiveTab("automix");
+  }, []);
+
+  const handleSeek = useCallback(
+    (sec: number) => void sanjeVibeApi.seekTo(sec).then(applyPlaybackSnapshot),
+    [applyPlaybackSnapshot]
+  );
+
+  const handleTogglePlay = useCallback(
+    () => void sanjeVibeApi.togglePlayPause().then(applyPlaybackSnapshot),
+    [applyPlaybackSnapshot]
+  );
+
+  const handleNext = useCallback(
+    () => void sanjeVibeApi.nextTrack().then(applyPlaybackSnapshot),
+    [applyPlaybackSnapshot]
+  );
+
+  const handlePrevious = useCallback(
+    () => void sanjeVibeApi.previousTrack().then(applyPlaybackSnapshot),
+    [applyPlaybackSnapshot]
+  );
+
+  const handleVolumeChange = useCallback(
+    (vol: number) =>
+      void sanjeVibeApi.setVolume(vol).then(applyPlaybackSnapshot),
+    [applyPlaybackSnapshot]
+  );
+
+  const handleToggleCurrentLike = useCallback(() => {
+    if (!playback.track) return;
+    void sanjeVibeApi.toggleLike(playback.track).then(() => refreshLibrary());
+  }, [playback.track, refreshLibrary]);
+
+  const handleToggleShuffle = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    void sanjeVibeApi.toggleShuffle().then(applyPlaybackSnapshot);
+  }, [applyPlaybackSnapshot]);
+
+  const handleCycleRepeat = useCallback(
+    (next: RepeatMode) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.setRepeatMode(next).then(applyPlaybackSnapshot);
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleToggleAutoplaySimilarSongs = useCallback(
+    (enabled: boolean) => {
+      if (!isTauriRuntime()) {
+        setPlayback((prev) => ({ ...prev, autoplaySimilarSongs: enabled }));
+        return;
+      }
+      void sanjeVibeApi
+        .setAutoplaySimilarSongs(enabled)
+        .then(applyPlaybackSnapshot);
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleSaveBrandPageId = useCallback(
+    (pageId: string | null) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi
+        .setBrandAccountPageId(pageId)
+        .then((diag) => {
+          setAuthDiagnostics(diag);
+          setStatusMessage(
+            pageId
+              ? "Saved Brand Account channel ID — syncing Home & Explore..."
+              : "Cleared Brand Account channel ID."
+          );
+          return refreshTasteSelection(true);
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [refreshTasteSelection]
+  );
+
+  const handlePlayNext = useCallback(
+    (song: Song) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.playNext(song).then((snap) => {
+        applyPlaybackSnapshot(snap);
+        setStatusMessage(`Playing "${song.title}" next.`);
+      });
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleAddToQueue = useCallback(
+    (song: Song) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.addToQueue(song).then((snap) => {
+        applyPlaybackSnapshot(snap);
+        setStatusMessage(`Added "${song.title}" to queue.`);
+      });
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleClearManualQueue = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    void sanjeVibeApi.clearManualQueue().then((snap) => {
+      applyPlaybackSnapshot(snap);
+      setStatusMessage("Cleared manual queue.");
+    });
+  }, [applyPlaybackSnapshot]);
+
+  const handleRemoveManualQueueAt = useCallback(
+    (index: number) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.removeManualQueueAt(index).then(applyPlaybackSnapshot);
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleMoveManualQueue = useCallback(
+    (from: number, to: number) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.moveManualQueue(from, to).then(applyPlaybackSnapshot);
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleRemoveUpNextAt = useCallback(
+    (contextIndex: number) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.removeUpNextAt(contextIndex).then(applyPlaybackSnapshot);
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleToggleLyrics = useCallback(() => setLyricsOpen((v) => !v), []);
+
+  const handleToggleQueue = useCallback(() => {
+    setSelectedPlaylistId(null);
+    setActiveTab((cur) => (cur === "queue" ? "search" : "queue"));
+  }, []);
+
+  const handleCloseLyrics = useCallback(() => setLyricsOpen(false), []);
+
+  const handleMixerChange = useCallback(
+    (cfg: MixerConfig) => {
+      setMixerConfig(cfg);
+      setEngineerParams((prev) => ({
+        ...prev,
+        eqBands: cfg.bands.map((b) => b.gainDb),
+        eqQ: cfg.bands.map((b) => b.q),
+        preampDb: cfg.preampDb,
+        gainDb: cfg.gainDb,
+        stereoWidth: cfg.stereoWidth,
+        balance: cfg.balance,
+        mode: cfg.audioMode,
+        automixEnabled: cfg.automixEnabled,
+      }));
+      if (isTauriRuntime()) {
+        void sanjeVibeApi.setMixerConfig(cfg).then(applyPlaybackSnapshot);
+      }
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleEngineerParamsChange = useCallback(
+    (next: EngineerParams) => {
+      setEngineerParams(next);
+      setMixerConfig((prev) => ({
+        ...prev,
+        preampDb: next.preampDb,
+        gainDb: next.gainDb,
+        stereoWidth: next.stereoWidth,
+        balance: next.balance,
+        audioMode: next.mode,
+        automixEnabled: next.automixEnabled,
+        bands: prev.bands.map((b, i) => ({
+          ...b,
+          gainDb: next.eqBands[i] ?? b.gainDb,
+          q: next.eqQ[i] ?? b.q,
+        })),
+      }));
+      if (isTauriRuntime()) {
+        void sanjeVibeApi.setEngineerParams(next).then(applyPlaybackSnapshot);
+      }
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleDjChange = useCallback(
+    (next: DjDeckControls) => {
+      setDjControls(next);
+      if (isTauriRuntime()) {
+        void sanjeVibeApi
+          .setDjDeckControls(
+            next.deckAGain,
+            next.deckBGain,
+            next.crossfade,
+            next.bassSwapHz,
+            next.tempoNudge,
+            next.bassSwapEnabled,
+            next.manualActive
+          )
+          .then(applyPlaybackSnapshot);
+      }
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleApplyStudioPreset = useCallback(
+    (id: string) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi
+        .applyStudioPreset(id)
+        .then(async (snap) => {
+          applyPlaybackSnapshot(snap);
+          await refreshAudioState();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [applyPlaybackSnapshot, refreshAudioState]
+  );
+
+  const handleRevertToNormal = useCallback(() => {
     if (!isTauriRuntime()) return;
     void sanjeVibeApi
       .revertToNormalProfile()
       .then(async (snap) => {
-        setPlayback(snap);
+        applyPlaybackSnapshot(snap);
         await refreshAudioState();
         setStatusMessage("Restored your normal listening profile.");
       })
       .catch((e: unknown) =>
         setStatusMessage(e instanceof Error ? e.message : String(e))
       );
-  };
+  }, [applyPlaybackSnapshot, refreshAudioState]);
 
-  const handleExportBackup = () => {
+  const handleExportBackup = useCallback(() => {
     if (!isTauriRuntime()) return;
     void sanjeVibeApi.exportBackupJson().then((json) => {
       const blob = new Blob([json], { type: "application/json" });
@@ -343,17 +934,65 @@ export default function App() {
       URL.revokeObjectURL(url);
       setStatusMessage("Exported library backup JSON.");
     });
-  };
+  }, []);
 
-  const handleImportBackup = (json: string) => {
-    if (!isTauriRuntime()) return;
-    void sanjeVibeApi.importBackupJson(json).then((summary) => {
+  const handleImportBackup = useCallback(
+    (json: string) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi.importBackupJson(json).then((summary) => {
+        setStatusMessage(
+          `Imported ${summary.songsImported} songs, ${summary.playlistsImported} playlists, ${summary.presetsImported} presets.`
+        );
+        void refreshLibrary();
+      });
+    },
+    [refreshLibrary]
+  );
+
+  const handleResetAllSettings = useCallback(() => {
+    const defMixer = createDefaultMixerConfig();
+    const defEng = createDefaultEngineerParams();
+    const defDj = createDefaultDjControls();
+    setMixerConfig(defMixer);
+    setEngineerParams(defEng);
+    setDjControls(defDj);
+    if (!isTauriRuntime()) {
+      setPlayback((prev) => ({
+        ...prev,
+        volume: DEFAULT_VOLUME,
+        audioMode: "standard",
+        automixEnabled: true,
+        activePresetId: null,
+        hasPreviousNormalProfile: false,
+      }));
       setStatusMessage(
-        `Imported ${summary.songsImported} songs, ${summary.playlistsImported} playlists, ${summary.presetsImported} presets.`
+        "Reset all app settings to defaults. Music taste & account data preserved."
       );
-      void refreshLibrary();
-    });
-  };
+      return;
+    }
+    void sanjeVibeApi
+      .resetAllSettings()
+      .then(async (snap) => {
+        applyPlaybackSnapshot(snap);
+        await refreshAudioState();
+        setStatusMessage(
+          "Reset all app settings to defaults. Music taste & account data preserved."
+        );
+      })
+      .catch((e: unknown) =>
+        setStatusMessage(e instanceof Error ? e.message : String(e))
+      );
+  }, [applyPlaybackSnapshot, refreshAudioState]);
+
+  if (isVinylMode) {
+    return (
+      <VinylDisplay
+        track={playback.track}
+        artworkUrl={playback.artworkUrl}
+        bpm={playback.bpm}
+      />
+    );
+  }
 
   const browseMode: BrowseMode = selectedPlaylist
     ? "playlist"
@@ -407,27 +1046,18 @@ export default function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <Sidebar
           activeTab={activeTab}
-          onSelectTab={(tab) => {
-            setSelectedPlaylistId(null);
-            setActiveTab(tab);
-          }}
+          onSelectTab={handleSelectTab}
           playlists={playlists}
           selectedPlaylistId={selectedPlaylistId}
-          onSelectPlaylist={(id) => setSelectedPlaylistId(id)}
-          onCreatePlaylist={(name) => {
-            void sanjeVibeApi
-              .createPlaylist(name, [])
-              .then(() => refreshLibrary());
-          }}
-          onOpenExternalDisplay={() => {
-            void sanjeVibeApi.openExternalDisplay().catch((e: unknown) => {
-              setStatusMessage(e instanceof Error ? e.message : String(e));
-            });
-          }}
+          onSelectPlaylist={handleSelectPlaylist}
+          onCreatePlaylist={handleCreatePlaylist}
+          onOpenExternalDisplay={handleOpenExternalDisplay}
           onExportBackup={handleExportBackup}
           onImportBackup={handleImportBackup}
           authState={authState}
-          onOpenAuthModal={() => setAuthModalOpen(true)}
+          authDiagnostics={authDiagnostics}
+          firebaseUser={firebaseUser}
+          onOpenAuthModal={handleOpenAuthModal}
           hasActivePreset={playback.activePresetId !== null}
         />
 
@@ -438,8 +1068,8 @@ export default function App() {
               <h1 className="font-display truncate text-xl font-semibold tracking-tight text-[#F1F2F5]">
                 {headerTitle}
               </h1>
-              <span className="hidden shrink-0 text-xs tabular-nums text-[#626B79] lg:inline">
-                Rust DSP · 48 kHz / f64
+              <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[#626B79] lg:inline">
+                InnerTube Direct · 48 kHz / f64
               </span>
             </div>
 
@@ -473,19 +1103,6 @@ export default function App() {
               Browser preview active. Run{" "}
               <code className="text-[#269FD6]">npm run tauri dev</code> to attach
               the native Rust Core audio, SQLite, and InnerTube engine.
-            </div>
-          )}
-
-          {statusMessage && (
-            <div className="mx-auto mb-5 flex max-w-[1200px] items-center justify-between rounded-[8px] border border-[#272D38] bg-[#191E28] px-4 py-2 text-xs text-[#F1F2F5]">
-              <span>{statusMessage}</span>
-              <button
-                type="button"
-                onClick={() => setStatusMessage(null)}
-                className="text-[#9299A6] hover:text-[#F1F2F5]"
-              >
-                Dismiss
-              </button>
             </div>
           )}
 
@@ -567,17 +1184,20 @@ export default function App() {
           ) : activeTab === "settings" && selectedPlaylistId === null ? (
             <SettingsView
               authState={authState}
+              authDiagnostics={authDiagnostics}
+              firebaseUser={firebaseUser}
+              lastTasteSyncAt={lastTasteSyncAt}
+              autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
               trackCount={libraryTracks.length}
-              downloadCount={downloads.length}
+              downloadCount={downloadStore.records.length || downloads.length}
               playlistCount={playlists.length}
-              onOpenAuthModal={() => setAuthModalOpen(true)}
+              onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
+              onSaveBrandPageId={handleSaveBrandPageId}
+              onOpenAuthModal={handleOpenAuthModal}
               onExportBackup={handleExportBackup}
               onOpenEngineerMode={openEngineerMode}
-              onOpenExternalDisplay={() => {
-                void sanjeVibeApi.openExternalDisplay().catch((e: unknown) => {
-                  setStatusMessage(e instanceof Error ? e.message : String(e));
-                });
-              }}
+              onOpenExternalDisplay={handleOpenExternalDisplay}
+              onResetAllSettings={handleResetAllSettings}
             />
           ) : (
             <SearchBrowseView
@@ -590,85 +1210,40 @@ export default function App() {
               playlists={playlists}
               queueSongs={playback.queue}
               queueIndex={playback.queueIndex}
+              manualQueue={playback.manualQueue}
+              autoplayFinding={playback.autoplayFinding}
+              currentTrackId={playback.track?.id ?? null}
+              autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
+              onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onClearManualQueue={handleClearManualQueue}
+              onRemoveManualQueueAt={handleRemoveManualQueueAt}
+              onMoveManualQueue={handleMoveManualQueue}
+              onRemoveUpNextAt={handleRemoveUpNextAt}
+              tasteProfile={tasteProfile}
               playlistSongs={playlistSongs}
               playlistTitle={selectedPlaylist?.name ?? "Playlist"}
-              onPlaySongs={(songs, index) => {
-                if (songs.length === 1 && index === 0) {
-                  void sanjeVibeApi.playSong(songs[0]).then(setPlayback);
-                } else {
-                  void sanjeVibeApi.playQueue(songs, index).then(setPlayback);
-                }
-              }}
-              onToggleLike={(song) => {
-                void sanjeVibeApi.toggleLike(song).then(() => refreshLibrary());
-              }}
-              onDownloadOffline={(song) => {
-                setStatusMessage(
-                  `Downloading "${song.title}" for offline playback...`
-                );
-                void sanjeVibeApi
-                  .downloadOffline(song)
-                  .then(() => {
-                    setStatusMessage(`Saved "${song.title}" offline.`);
-                    return refreshLibrary();
-                  })
-                  .catch((e: unknown) =>
-                    setStatusMessage(e instanceof Error ? e.message : String(e))
-                  );
-              }}
-              onDislike={(song) => {
-                void sanjeVibeApi.setDisliked(song, true).then(() => {
-                  setStatusMessage(`Hid "${song.title}" from recommendations.`);
-                  return refreshLibrary();
-                });
-              }}
-              onAddToPlaylistPrompt={(song) => {
-                if (playlists.length === 0) {
-                  const name = window.prompt(
-                    "Create playlist for song:",
-                    "Favorites"
-                  );
-                  if (name && name.trim()) {
-                    void sanjeVibeApi
-                      .createPlaylist(name.trim(), [song])
-                      .then(() => refreshLibrary());
-                  }
-                  return;
-                }
-                const listText = playlists
-                  .map((p) => `${p.id}: ${p.name}`)
-                  .join("\n");
-                const chosen = window.prompt(
-                  `Enter playlist ID to add "${song.title}":\n${listText}`,
-                  String(playlists[0].id)
-                );
-                const id = chosen ? Number(chosen) : NaN;
-                if (!Number.isNaN(id)) {
-                  void sanjeVibeApi
-                    .addToPlaylist(id, song)
-                    .then(() => refreshLibrary());
-                }
-              }}
-              onSelectPlaylist={(id) => setSelectedPlaylistId(id)}
-              onCreatePlaylist={(name) => {
-                void sanjeVibeApi
-                  .createPlaylist(name, [])
-                  .then(() => refreshLibrary());
-              }}
-              onDeletePlaylist={(id) => {
-                void sanjeVibeApi.deletePlaylist(id).then(() => {
-                  if (selectedPlaylistId === id) setSelectedPlaylistId(null);
-                  return refreshLibrary();
-                });
-              }}
-              onNavigateSearch={() => {
-                setSelectedPlaylistId(null);
-                setActiveTab("search");
-              }}
-              onNavigateAutoMix={() => {
-                setSelectedPlaylistId(null);
-                setActiveTab("automix");
-              }}
+              onPlaySongs={handlePlaySongs}
+              onToggleLike={handleToggleLike}
+              onDownloadOffline={handleDownloadOffline}
+              onDownloadCollection={handleDownloadCollection}
+              onRemoveDownload={handleRemoveDownload}
+              onDislike={handleDislike}
+              onAddToPlaylistPrompt={handleAddToPlaylistPrompt}
+              onSelectPlaylist={handleSelectPlaylist}
+              onCreatePlaylist={handleCreatePlaylist}
+              onDeletePlaylist={handleDeletePlaylist}
+              onNavigateSearch={handleNavigateSearch}
+              onNavigateAutoMix={handleNavigateAutoMix}
+              featuredSelection={featuredSelection}
+              homeSectionsSynced={homeSectionsSynced}
+              authDiagnostics={authDiagnostics}
+              homeSyncing={homeSyncing}
+              hasYtCookie={Boolean(authState.cookie)}
+              onSyncTasteNow={() => void refreshTasteSelection(true)}
+              onReconnectYtMusic={handleOpenAuthModal}
+              onAutoMixQueue={handleAutoMixQueue}
             />
           )}
           </main>
@@ -677,9 +1252,9 @@ export default function App() {
         {lyricsOpen && (
           <LyricsDrawer
             song={playback.track}
-            positionSec={playback.positionSec}
-            onSeek={(sec) => void sanjeVibeApi.seekTo(sec).then(setPlayback)}
-            onClose={() => setLyricsOpen(false)}
+            onSeek={handleSeek}
+            onToggleDownload={handleDownloadOffline}
+            onClose={handleCloseLyrics}
           />
         )}
       </div>
@@ -689,32 +1264,42 @@ export default function App() {
         isLiked={playback.track ? likedIds.has(playback.track.id) : false}
         lyricsOpen={lyricsOpen}
         queueOpen={activeTab === "queue" && selectedPlaylistId === null}
-        onTogglePlay={() =>
-          void sanjeVibeApi.togglePlayPause().then(setPlayback)
+        onTogglePlay={handleTogglePlay}
+        onNext={handleNext}
+        onPrevious={handlePrevious}
+        onSeek={handleSeek}
+        onVolumeChange={handleVolumeChange}
+        onToggleLike={handleToggleCurrentLike}
+        onToggleDownload={handleDownloadOffline}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+        onToggleAutoplay={() =>
+          handleToggleAutoplaySimilarSongs(!(playback.autoplaySimilarSongs ?? true))
         }
-        onNext={() => void sanjeVibeApi.nextTrack().then(setPlayback)}
-        onPrevious={() => void sanjeVibeApi.previousTrack().then(setPlayback)}
-        onSeek={(sec) => void sanjeVibeApi.seekTo(sec).then(setPlayback)}
-        onVolumeChange={(vol) =>
-          void sanjeVibeApi.setVolume(vol).then(setPlayback)
-        }
-        onToggleLike={() => {
-          if (!playback.track) return;
-          void sanjeVibeApi
-            .toggleLike(playback.track)
-            .then(() => refreshLibrary());
-        }}
-        onToggleLyrics={() => setLyricsOpen((v) => !v)}
-        onToggleQueue={() => {
-          setSelectedPlaylistId(null);
-          setActiveTab((cur) => (cur === "queue" ? "search" : "queue"));
-        }}
-        onOpenExternalDisplay={() => {
-          void sanjeVibeApi.openExternalDisplay().catch((e: unknown) => {
-            setStatusMessage(e instanceof Error ? e.message : String(e));
-          });
-        }}
+        onToggleLyrics={handleToggleLyrics}
+        onToggleQueue={handleToggleQueue}
+        onOpenExternalDisplay={handleOpenExternalDisplay}
       />
+
+      {/* Auto-dismissing floating toast (bottom-right above PlayerBar, zero layout shift) */}
+      {statusMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-6 bottom-24 z-40 flex max-w-sm items-center gap-3 rounded-[8px] border border-[#272D38] bg-[#191E28]/95 px-4 py-2.5 text-xs text-[#F1F2F5] shadow-2xl backdrop-blur-sm transition-opacity"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#269FD6]" />
+          <span className="min-w-0 flex-1">{statusMessage}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            aria-label="Dismiss notification"
+            className="shrink-0 text-[#9299A6] hover:text-[#F1F2F5]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {authModalOpen && (
         <div
@@ -723,7 +1308,7 @@ export default function App() {
           aria-modal="true"
           aria-labelledby="auth-dialog-title"
         >
-          <div className="w-full max-w-md rounded-[12px] border border-[#272D38] bg-[#12151C] p-6 shadow-2xl">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[12px] border border-[#272D38] bg-[#12151C] p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-3 border-b border-[#272D38] pb-4">
               <div className="flex items-center gap-3">
                 <img
@@ -736,19 +1321,23 @@ export default function App() {
                     id="auth-dialog-title"
                     className="font-display text-base font-semibold text-[#F1F2F5]"
                   >
-                    Google Sign-In (Optional)
+                    YouTube Music Account Sync
                   </h2>
                   <p className="text-xs text-[#9299A6]">
-                    Personalize your YouTube Music Home feed
+                    {authDiagnostics?.isSignedIn && authDiagnostics.sessionValid
+                      ? "YT Music Connected — pulling your real account data"
+                      : "Guest Mode — Not Synced"}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
+                  authCancelRef.current += 1;
                   setAuthModalOpen(false);
                   setAuthError(null);
                   setAuthSigningIn(false);
+                  setFirebaseSigningIn(false);
                 }}
                 aria-label="Close sign-in dialog"
                 className="rounded p-1 text-[#9299A6] hover:bg-[#191E28] hover:text-[#F1F2F5]"
@@ -757,176 +1346,345 @@ export default function App() {
               </button>
             </div>
 
-            {authState.cookie ? (
-              <div className="mt-5 space-y-4">
-                <div className="flex items-center gap-3 rounded-[8px] border border-[#22C55E]/30 bg-[#22C55E]/10 p-3.5">
-                  <CheckCircle2 className="h-5 w-5 shrink-0 text-[#22C55E]" />
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-[#F1F2F5]">
-                      Connected as {authState.accountName ?? "Google Account"}
-                    </div>
-                    <div className="text-xs text-[#9299A6]">
-                      Session saved only in local SQLite on this device.
-                    </div>
-                  </div>
+            {/* Honest privacy disclosure */}
+            <div className="mt-4 flex items-start gap-2.5 rounded-[8px] border border-[#22C55E]/25 bg-[#22C55E]/5 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[#D1D5DB]">
+              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#22C55E]" />
+              <div>
+                <div className="font-semibold text-[#F1F2F5]">
+                  Stored Strictly in OS Keychain — Zero Tracking
                 </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void sanjeVibeApi.clearAuthState().then(() => {
-                        setCookieDraft("");
-                        setAuthModalOpen(false);
-                        setStatusMessage("Signed out of local Google session.");
-                        return refreshLibrary();
-                      });
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#191E28] px-3.5 py-2 text-xs font-medium text-[#F1F2F5] hover:border-[#EF4444]/50 hover:text-[#FCA5A5]"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    Sign Out
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="mt-5 space-y-4">
-                <p className="text-xs leading-relaxed text-[#9299A6]">
-                  SanjeVibe works fully without signing in. Sign in directly
-                  through Google&apos;s official login window to sync your
-                  personalized Home recommendations — no manual cookies to copy.
+                <p className="mt-0.5 text-[#9299A6]">
+                  Cookies stay strictly inside your macOS Keychain (never logged,
+                  never stored in plaintext SQLite). Only your YouTube Music
+                  history, likes, and playlists are fetched directly from
+                  InnerTube.
                 </p>
+              </div>
+            </div>
 
-                <button
-                  type="button"
-                  disabled={!isTauriRuntime()}
-                  onClick={() => {
-                    setAuthError(null);
-                    setAuthSigningIn(true);
-                    void sanjeVibeApi.openGoogleSignIn().catch((e: unknown) => {
-                      setAuthSigningIn(false);
-                      setAuthError(e instanceof Error ? e.message : String(e));
-                    });
-                  }}
-                  className="flex w-full items-center justify-center gap-2.5 rounded-[6px] bg-[#F1F2F5] px-4 py-2.5 text-sm font-semibold text-[#07080B] transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                    />
-                  </svg>
-                  {authSigningIn
-                    ? "Waiting for Google sign-in..."
-                    : "Continue with Google"}
-                </button>
-
-                {authSigningIn && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthError(null);
-                      void sanjeVibeApi
-                        .completeGoogleSignIn()
-                        .then((next) => {
-                          setAuthState(next);
-                          setAuthSigningIn(false);
-                          setAuthModalOpen(false);
+            {/* PRIMARY: YouTube Music Session Import + Live Validation */}
+            <div className="mt-4 space-y-3">
+              {authDiagnostics?.isSignedIn && authDiagnostics.sessionValid ? (
+                <div className="space-y-3 rounded-[8px] border border-[#22C55E]/35 bg-[#22C55E]/10 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 text-[#22C55E]" />
+                      <span className="text-sm font-semibold text-[#F1F2F5]">
+                        YT Music Connected
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void sanjeVibeApi.clearAuthState().then(() => {
+                          setCookieDraft("");
+                          setStatusMessage("Disconnected YouTube Music session.");
                           return refreshLibrary();
-                        })
-                        .catch((e: unknown) =>
-                          setAuthError(
-                            e instanceof Error ? e.message : String(e)
-                          )
-                        );
-                    }}
-                    className="w-full rounded-[5px] border border-[#269FD6]/50 bg-[#202633] py-2 text-xs font-medium text-[#269FD6] hover:bg-[#269FD6]/10"
-                  >
-                    I&apos;ve signed in — Sync Session Now
-                  </button>
-                )}
-
-                {authError && (
-                  <div className="rounded-[6px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-xs text-[#FCA5A5]">
-                    {authError}
+                        });
+                      }}
+                      className="text-xs font-medium text-[#FCA5A5] hover:underline"
+                    >
+                      Disconnect
+                    </button>
                   </div>
-                )}
-
-                <div className="flex items-start gap-2 rounded-[6px] border border-[#272D38] bg-[#0C0E13] px-3 py-2.5 text-[11px] leading-relaxed text-[#9299A6]">
-                  <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#22C55E]" />
-                  <span>
-                    Tokens are read directly from Google&apos;s login window and
-                    stored exclusively in your local SQLite database.
-                  </span>
-                </div>
-
-                <div className="border-t border-[#272D38] pt-3">
+                  <p className="text-xs tabular-nums text-[#D1D5DB]">
+                    {authDiagnostics.historyCount} history ·{" "}
+                    {authDiagnostics.likedSongsCount} liked songs ·{" "}
+                    {authDiagnostics.likedPlaylistsCount} playlist items pulled
+                  </p>
                   <button
                     type="button"
-                    onClick={() => setShowAdvancedAuth((v) => !v)}
-                    className="flex w-full items-center justify-between text-xs text-[#626B79] hover:text-[#9299A6]"
+                    onClick={() => void refreshTasteSelection(true)}
+                    className="inline-flex items-center gap-1.5 rounded-[5px] bg-[#269FD6] px-3 py-1.5 text-xs font-semibold text-[#07080B] hover:opacity-90"
                   >
-                    <span>Advanced (Manual session / Firebase note)</span>
-                    <ChevronDown
-                      className={`h-3.5 w-3.5 transition-transform ${
-                        showAdvancedAuth ? "rotate-180" : ""
-                      }`}
-                    />
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Re-Sync Home &amp; Explore Now
                   </button>
-                  {showAdvancedAuth && (
-                    <div className="mt-3 space-y-2.5">
-                      <p className="text-[11px] leading-relaxed text-[#626B79]">
-                        Note: Firebase Google OAuth only returns an app identity
-                        token and cannot access YouTube Music&apos;s private
-                        feed cookies. Use the button above for automatic login,
-                        or paste a session header below:
-                      </p>
-                      <textarea
-                        rows={3}
-                        value={cookieDraft}
-                        onChange={(e) => setCookieDraft(e.target.value)}
-                        placeholder="SAPISID=...; __Secure-3PAPISID=...;"
-                        className="w-full rounded-[6px] border border-[#272D38] bg-[#07080B] p-2 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
-                      />
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void sanjeVibeApi
-                              .setAuthState({
-                                cookie: cookieDraft.trim() || null,
-                                visitorData: null,
-                                dataSyncId: null,
-                                accountName: cookieDraft.trim()
-                                  ? "Google Account"
-                                  : null,
-                              })
-                              .then(() => {
-                                setAuthModalOpen(false);
-                                return refreshLibrary();
-                              });
-                          }}
-                          className="rounded-[5px] border border-[#272D38] bg-[#191E28] px-3 py-1.5 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50"
-                        >
-                          Save Manually
-                        </button>
-                      </div>
+                </div>
+              ) : (
+                <div className="space-y-3 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-3.5">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[#F1F2F5]">
+                      Import YouTube Music Session (Recommended)
+                    </h3>
+                    <p className="mt-1 text-[11px] leading-relaxed text-[#9299A6]">
+                      Google often blocks OAuth inside embedded app windows. Open{" "}
+                      <code className="text-[#269FD6]">music.youtube.com</code>{" "}
+                      in Chrome/Safari → DevTools → Network → copy a{" "}
+                      <code className="text-[#269FD6]">Cookie</code> header (or
+                      Netscape <code className="text-[#269FD6]">cookies.txt</code>
+                      ) and paste below:
+                    </p>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={cookieDraft}
+                    onChange={(e) => setCookieDraft(e.target.value)}
+                    placeholder="Paste Cookie header (SID=...; SAPISID=...; __Secure-3PAPISID=...) OR Netscape cookies.txt"
+                    className="w-full rounded-[6px] border border-[#272D38] bg-[#07080B] p-2.5 text-[11px] text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={ytImporting || !isTauriRuntime() || !cookieDraft.trim()}
+                      onClick={() => {
+                        setAuthError(null);
+                        setYtImporting(true);
+                        void sanjeVibeApi
+                          .importYtmusicSession(cookieDraft)
+                          .then(async (payload) => {
+                            setFeaturedSelection(payload.featured);
+                            setHomeSectionsSynced(payload.sections);
+                            setAuthDiagnostics(payload.diagnostics);
+                            if (payload.diagnostics.sessionValid) {
+                              setCookieDraft("");
+                              setAuthModalOpen(false);
+                              setStatusMessage(
+                                `YT Music Connected — ${payload.diagnostics.historyCount} history, ${payload.diagnostics.likedSongsCount} likes synced.`
+                              );
+                            } else {
+                              setAuthError(
+                                payload.diagnostics.lastError ??
+                                  "Imported session returned a logged-out response. Export fresh cookies from music.youtube.com."
+                              );
+                            }
+                            await refreshLibrary();
+                          })
+                          .catch((e: unknown) => {
+                            setAuthError(e instanceof Error ? e.message : String(e));
+                          })
+                          .finally(() => {
+                            setYtImporting(false);
+                          });
+                      }}
+                      className="flex-1 rounded-[6px] bg-[#269FD6] px-4 py-2 text-xs font-semibold text-[#07080B] transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      {ytImporting
+                        ? "Validating in OS Keychain…"
+                        : "Import YouTube Music Session"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!isTauriRuntime()}
+                      onClick={() => {
+                        setAuthError(null);
+                        setAuthSigningIn(true);
+                        const token = ++authCancelRef.current;
+                        const timer = window.setTimeout(() => {
+                          if (authCancelRef.current === token) {
+                            setAuthSigningIn(false);
+                            setAuthError(
+                              "Login window timed out after 60s. Google may block embedded WebView OAuth — use Import YouTube Music Session above."
+                            );
+                          }
+                        }, 60_000);
+                        void sanjeVibeApi
+                          .openGoogleSignIn()
+                          .catch((e: unknown) => {
+                            window.clearTimeout(timer);
+                            if (authCancelRef.current === token) {
+                              setAuthSigningIn(false);
+                              setAuthError(e instanceof Error ? e.message : String(e));
+                            }
+                          });
+                      }}
+                      className="rounded-[6px] border border-[#272D38] bg-[#191E28] px-3 py-2 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
+                    >
+                      {authSigningIn ? "Waiting…" : "Browser Window"}
+                    </button>
+                  </div>
+                  {authSigningIn && (
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthError(null);
+                          void sanjeVibeApi
+                            .completeGoogleSignIn()
+                            .then((next) => {
+                              setAuthState(next);
+                              setAuthSigningIn(false);
+                              return refreshLibrary();
+                            })
+                            .catch((e: unknown) =>
+                              setAuthError(e instanceof Error ? e.message : String(e))
+                            );
+                        }}
+                        className="flex-1 rounded-[5px] border border-[#269FD6]/50 bg-[#202633] py-1.5 text-xs font-medium text-[#269FD6]"
+                      >
+                        I&apos;ve signed in — Sync Now
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          authCancelRef.current += 1;
+                          setAuthSigningIn(false);
+                        }}
+                        className="rounded-[5px] border border-[#272D38] px-3 py-1.5 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   )}
                 </div>
+              )}
+
+              {authError && (
+                <div className="rounded-[6px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-xs text-[#FCA5A5]">
+                  {authError}
+                </div>
+              )}
+
+              {/* SECONDARY: Optional Firebase Gmail Cloud Backup (with 60s timeout + Cancel) */}
+              <div className="border-t border-[#272D38] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedAuth((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs text-[#626B79] hover:text-[#9299A6]"
+                >
+                  <span>
+                    Optional: Gmail Cloud Taste Backup (
+                    {firebaseUser ? firebaseUser.email ?? "Connected" : "Off"})
+                  </span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${
+                      showAdvancedAuth ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+                {showAdvancedAuth && (
+                  <div className="mt-3 space-y-2.5">
+                    {firebaseUser ? (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-3 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-medium text-[#F1F2F5]">
+                              {firebaseUser.displayName ?? "Google Account"}
+                            </div>
+                            <div className="truncate text-[11px] text-[#9299A6]">
+                              {firebaseUser.email}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void signOutFirebase().then(() => {
+                                setLastTasteSyncAt(null);
+                                setStatusMessage("Signed out of Gmail cloud backup.");
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2.5 py-1 text-[11px] text-[#F1F2F5] hover:border-[#EF4444]/50"
+                          >
+                            <LogOut className="h-3 w-3" />
+                            Sign Out
+                          </button>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={tasteSyncing || !isTauriRuntime()}
+                            onClick={() => void syncMusicTasteWithCloud(firebaseUser)}
+                            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#191E28] px-3 py-1.5 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${tasteSyncing ? "animate-spin" : ""}`}
+                            />
+                            {tasteSyncing ? "Syncing…" : "Sync Cloud Backup"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthError(null);
+                              void deleteCloudTaste(firebaseUser.uid)
+                                .then(() => {
+                                  setLastTasteSyncAt(null);
+                                  setStatusMessage(
+                                    "Deleted your synced music taste copy from the cloud."
+                                  );
+                                })
+                                .catch((e: unknown) =>
+                                  setAuthError(
+                                    e instanceof Error ? e.message : String(e)
+                                  )
+                                );
+                            }}
+                            className="inline-flex items-center gap-1 rounded-[5px] border border-[#272D38] px-2.5 py-1.5 text-xs text-[#9299A6] hover:text-[#FCA5A5]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={firebaseSigningIn}
+                          onClick={() => {
+                            setAuthError(null);
+                            setFirebaseSigningIn(true);
+                            const token = ++authCancelRef.current;
+                            const timeout = new Promise<never>((_, reject) => {
+                              window.setTimeout(
+                                () =>
+                                  reject(
+                                    new Error(
+                                      "Google sign-in timed out after 60s. Use Import YouTube Music Session above instead."
+                                    )
+                                  ),
+                                60_000
+                              );
+                            });
+                            void Promise.race([signInWithGoogleFirebase(), timeout])
+                              .then(async (user) => {
+                                if (authCancelRef.current !== token) return;
+                                if (!user) {
+                                  setAuthError(
+                                    "Embedded WebView redirected instead of returning a session. Use Import YouTube Music Session above."
+                                  );
+                                  return;
+                                }
+                                setFirebaseUser(user);
+                                await syncMusicTasteWithCloud(user);
+                              })
+                              .catch((e: unknown) => {
+                                if (authCancelRef.current === token) {
+                                  setAuthError(
+                                    e instanceof Error ? e.message : String(e)
+                                  );
+                                }
+                              })
+                              .finally(() => {
+                                if (authCancelRef.current === token) {
+                                  setFirebaseSigningIn(false);
+                                }
+                              });
+                          }}
+                          className="flex flex-1 items-center justify-center gap-2 rounded-[6px] border border-[#272D38] bg-[#191E28] px-4 py-2 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
+                        >
+                          {firebaseSigningIn
+                            ? "Signing in with Google… (60s max)"
+                            : "Continue with Google (Cloud Backup)"}
+                        </button>
+                        {firebaseSigningIn && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              authCancelRef.current += 1;
+                              setFirebaseSigningIn(false);
+                              setAuthError("Sign-in cancelled.");
+                            }}
+                            className="rounded-[6px] border border-[#272D38] px-3 py-2 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}

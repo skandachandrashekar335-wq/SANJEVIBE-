@@ -1,8 +1,8 @@
 use crate::error::{CoreError, Result};
 use crate::models::{
-    AudioMode, BackupPlaylistRecord, BackupTrackRecord, EqBandConfig, EqBandFilterType,
-    ImportSummary, LibraryBackupFile, LocalAuthState, MixerConfig, PlaylistRecord,
-    SavedNormalProfile, Song, StudioPreset, TrackRecord,
+    AudioMode, BackupPlaylistRecord, BackupTrackRecord, DownloadRecord, EqBandConfig,
+    EqBandFilterType, ImportSummary, LibraryBackupFile, LocalAuthState, MixerConfig,
+    PlaylistRecord, SavedNormalProfile, Song, StudioPreset, TasteProfile, TrackRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -93,6 +93,36 @@ impl LibraryDb {
             CREATE TABLE IF NOT EXISTS normal_profile (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 profile_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS taste_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                profile_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS excluded_artists (
+                artist_lower TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                thumbnail TEXT,
+                duration INTEGER NOT NULL DEFAULT 0,
+                local_path TEXT NOT NULL,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                codec TEXT NOT NULL DEFAULT 'AAC/M4A',
+                bitrate_kbps INTEGER,
+                downloaded_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             ",
         )?;
@@ -560,6 +590,189 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn get_bool_setting(&self, key: &str, default: bool) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(default)
+    }
+
+    pub fn set_bool_setting(&self, key: &str, value: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "
+            INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![key, if value { "true" } else { "false" }],
+        )?;
+        Ok(())
+    }
+
+    // --- Taste Profile & Recommendation Exclusions ---
+
+    pub fn save_taste_profile(&self, profile: &TasteProfile) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(profile)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "
+            INSERT INTO taste_profile (id, profile_json, updated_at) VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                profile_json = excluded.profile_json,
+                updated_at = excluded.updated_at
+            ",
+            params![json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_taste_profile(&self) -> Result<Option<TasteProfile>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row("SELECT profile_json FROM taste_profile WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn exclude_artist(&self, artist_name: &str) -> Result<()> {
+        let trimmed = artist_name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "
+            INSERT INTO excluded_artists (artist_lower, display_name, created_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(artist_lower) DO UPDATE SET display_name = excluded.display_name
+            ",
+            params![trimmed.to_lowercase(), trimmed, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unexclude_artist(&self, artist_name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM excluded_artists WHERE artist_lower = ?1",
+            params![artist_name.trim().to_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_excluded_artists(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT display_name FROM excluded_artists ORDER BY display_name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- Offline Downloads Metadata Table ---
+
+    pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<()> {
+        self.upsert_song(&rec.song)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "
+            INSERT INTO downloads (video_id, title, artist, thumbnail, duration, local_path, byte_size, codec, bitrate_kbps, downloaded_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                thumbnail = COALESCE(excluded.thumbnail, downloads.thumbnail),
+                duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE downloads.duration END,
+                local_path = excluded.local_path,
+                byte_size = excluded.byte_size,
+                codec = excluded.codec,
+                bitrate_kbps = excluded.bitrate_kbps,
+                downloaded_at = excluded.downloaded_at
+            ",
+            params![
+                rec.song.id,
+                rec.song.title,
+                rec.song.artist,
+                rec.song.thumbnail,
+                rec.song.duration,
+                rec.local_path,
+                rec.byte_size as i64,
+                rec.codec,
+                rec.bitrate_kbps.map(|b| b as i64),
+                rec.downloaded_at,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE tracks SET local_file = ?1 WHERE video_id = ?2",
+            params![rec.local_path, rec.song.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_download_record(&self, video_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let existing_path: Option<String> = conn
+            .query_row(
+                "SELECT local_path FROM downloads WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let track_path: Option<String> = conn
+            .query_row(
+                "SELECT local_file FROM tracks WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        conn.execute("DELETE FROM downloads WHERE video_id = ?1", params![video_id])?;
+        conn.execute(
+            "UPDATE tracks SET local_file = NULL WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(existing_path.or(track_path))
+    }
+
+    pub fn get_download_record(&self, video_id: &str) -> Result<Option<DownloadRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT video_id, title, artist, thumbnail, duration, local_path, byte_size, codec, bitrate_kbps, downloaded_at FROM downloads WHERE video_id = ?1",
+            params![video_id],
+            map_download_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_download_records(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, thumbnail, duration, local_path, byte_size, codec, bitrate_kbps, downloaded_at FROM downloads ORDER BY downloaded_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_download_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Exports library, playlists, listening stats, and mixer presets to a portable JSON backup.
     pub fn export_backup(&self) -> Result<LibraryBackupFile> {
         let tracks = self
@@ -747,6 +960,25 @@ fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         listened_seconds: r.get(11)?,
         downloaded: local_file.is_some(),
         local_path: local_file,
+    })
+}
+
+fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let byte_size: i64 = r.get(6)?;
+    let bitrate_kbps: Option<i64> = r.get(8)?;
+    Ok(DownloadRecord {
+        song: Song {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            artist: r.get(2)?,
+            thumbnail: r.get(3)?,
+            duration: r.get::<_, u32>(4)?,
+        },
+        local_path: r.get(5)?,
+        byte_size: byte_size.max(0) as u64,
+        codec: r.get(7)?,
+        bitrate_kbps: bitrate_kbps.map(|b| b.max(0) as u32),
+        downloaded_at: r.get(9)?,
     })
 }
 

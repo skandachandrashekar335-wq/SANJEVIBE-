@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "external-display",
+  "description": "Minimal capability strictly for the secondary Vinyl Disc Display window.",
+  "windows": ["external-display"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-close"
+  ]
+}
