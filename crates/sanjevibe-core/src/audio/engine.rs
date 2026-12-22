@@ -128,31 +128,37 @@ impl AudioEngine {
             let _ = std::thread::Builder::new()
                 .name("sanjevibe-cpal-host".into())
                 .spawn(move || {
-                    // Probe and open hardware audio strictly off the UI thread (prevents Android Oboe/AAudio ANR).
-                    if let Some(device) = cpal::default_host().default_output_device() {
-                        if let Ok(default_cfg) = device.default_output_config() {
-                            let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
-                            preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
-                            let ch = (preferred_cfg.channels as usize).max(1);
-                            let proc_cell = std::cell::RefCell::new(proc_owned);
-                            if let Ok(stream) = device.build_output_stream(
-                                &preferred_cfg,
-                                move |data: &mut [f32], _| {
-                                    // Safety: cpal guarantees serialized callback execution on the audio thread
-                                    if let Ok(mut guard) = proc_cell.try_borrow_mut() {
-                                        guard.process_block(data, ch);
-                                    }
-                                },
-                                |err| {
-                                    tracing::warn!("cpal output stream error: {err}");
-                                },
-                                None,
-                            ) {
-                                let _ = stream.play();
-                                let _ = stop_rx.recv();
+                    // Wait briefly on mobile so Activity/ndk-context finishes mounting before Oboe probes audio.
+                    #[cfg(target_os = "android")]
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+
+                    // Probe and open hardware audio strictly off the UI thread with panic isolation.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(device) = cpal::default_host().default_output_device() {
+                            if let Ok(default_cfg) = device.default_output_config() {
+                                let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
+                                preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
+                                let ch = (preferred_cfg.channels as usize).max(1);
+                                let proc_cell = std::cell::RefCell::new(proc_owned);
+                                if let Ok(stream) = device.build_output_stream(
+                                    &preferred_cfg,
+                                    move |data: &mut [f32], _| {
+                                        // Safety: cpal guarantees serialized callback execution on the audio thread
+                                        if let Ok(mut guard) = proc_cell.try_borrow_mut() {
+                                            guard.process_block(data, ch);
+                                        }
+                                    },
+                                    |err| {
+                                        tracing::warn!("cpal output stream error: {err}");
+                                    },
+                                    None,
+                                ) {
+                                    let _ = stream.play();
+                                    let _ = stop_rx.recv();
+                                }
                             }
                         }
-                    }
+                    }));
                 });
             Some(stop_tx)
         } else {

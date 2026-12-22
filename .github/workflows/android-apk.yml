@@ -64,7 +64,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          python3 scripts/configure-android-release.py --version-code 3 --version-name "$VERSION"
+          python3 scripts/configure-android-release.py --version-code 4 --version-name "$VERSION"
       - name: Build, align & verify signed Android APK
         shell: bash
         env:

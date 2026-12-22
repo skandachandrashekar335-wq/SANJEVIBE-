@@ -84,18 +84,22 @@ def patch_gradle(gradle_path: pathlib.Path, version_code: int, version_name: str
         assert "android {" in text, "Expected android { block in build.gradle.kts"
         text = text.replace("android {", "android {" + SIGNING_BLOCK, 1)
 
-    # Wire signingConfig into release buildType (fail-closed, never debug)
+    # Wire signingConfig into release buildType (fail-closed, never debug) and disable R8 stripping of Tauri JNI classes
     if 'getByName("release")' in text:
+        if "isMinifyEnabled" in text:
+            text = re.sub(r"isMinifyEnabled\s*=\s*true", "isMinifyEnabled = false", text)
+        if "isShrinkResources" in text:
+            text = re.sub(r"isShrinkResources\s*=\s*true", "isShrinkResources = false", text)
         if "signingConfig =" not in text:
             text = text.replace(
                 'getByName("release") {',
-                'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
+                'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")\n            isMinifyEnabled = false',
                 1,
             )
     elif "buildTypes {" in text:
         text = text.replace(
             "buildTypes {",
-            'buildTypes {\n        getByName("release") {\n            signingConfig = signingConfigs.getByName("release")\n        }',
+            'buildTypes {\n        getByName("release") {\n            signingConfig = signingConfigs.getByName("release")\n            isMinifyEnabled = false\n        }',
             1,
         )
 
@@ -158,6 +162,7 @@ android {
         assert "enableV1Signing = true" in out
         assert "enableV2Signing = true" in out
         assert 'signingConfig = signingConfigs.getByName("release")' in out
+        assert "isMinifyEnabled = false" in out
         perms = audit_manifest(m)
         assert perms == ["android.permission.INTERNET", "android.permission.WAKE_LOCK"]
     print("configure-android-release.py self-test passed")

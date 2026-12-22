@@ -935,6 +935,22 @@ async fn exclude_artist(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        tracing::error!("SanjeVibe panic at {loc}: {msg}");
+        eprintln!("SanjeVibe panic at {loc}: {msg}");
+    }));
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter("sanjevibe=info,sanjevibe_core=info")
         .try_init();
