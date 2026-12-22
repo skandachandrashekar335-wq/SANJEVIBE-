@@ -20,7 +20,7 @@
           "date": "2026-12-22",
           "localizedDescription": "v1.3.0: Fixed Android top black bar insets, app-private 0600 auth persistence, Google Takeout watch-history.json importer, strict Language+Era Taste & AutoPlay Engine (no more Tamil -> 90s Hindi), and Smart Mix & Taste controls. Experimental unsigned iOS build.",
           "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.3.0/SanjeVibe-v1.3.0-ios-unsigned.ipa",
-          "size": 8176793
+          "size": 8219452
         }
       ]
     }
