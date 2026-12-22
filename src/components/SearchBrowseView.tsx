@@ -247,9 +247,9 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   onNavigateAutoMix,
   featuredSelection,
   homeSectionsSynced,
-  authDiagnostics,
+  authDiagnostics: _authDiagnostics,
   homeSyncing,
-  hasYtCookie,
+  hasYtCookie: _hasYtCookie,
   onSyncTasteNow,
   onReconnectYtMusic,
   onAutoMixQueue,
@@ -1365,30 +1365,15 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     <div className="mx-auto max-w-[1200px] space-y-9">
       {mode === "home" && (
         <>
-          {/* Home-level Taste Sync bar & auth-expired indicator */}
+          {/* Home-level Taste Sync bar */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs text-[#626B79]">
-                {featuredSelection?.source === "homePersonalized"
-                  ? "Personalized from your YouTube Music & listening taste"
-                  : featuredSelection?.source === "tasteMix"
-                  ? "Built from your local listening history & taste profile"
-                  : "Discover music · Sign in or play songs to personalize Home"}
-              </span>
-              {authDiagnostics?.isSignedIn &&
-                (!authDiagnostics.sessionValid || Boolean(authDiagnostics.lastError)) && (
-                  <button
-                    type="button"
-                    onClick={onReconnectYtMusic}
-                    className="inline-flex items-center gap-1 rounded-full border border-[#FF3D87]/40 bg-[#FF3D87]/10 px-2.5 py-0.5 text-[11px] font-medium text-[#FF3D87] hover:bg-[#FF3D87]/20"
-                  >
-                    <AlertTriangle className="h-3 w-3" />
-                    {authDiagnostics.lastError
-                      ? "Auth issue · Reconnect"
-                      : "Session expired · Reconnect"}
-                  </button>
-                )}
-            </div>
+            <span className="text-xs text-[#626B79]">
+              {featuredSelection?.source === "homePersonalized"
+                ? "Personalized from your YouTube Music & listening taste"
+                : featuredSelection?.source === "tasteMix"
+                ? "Built from your local listening history & taste profile"
+                : "Discover music · Sign in or play songs to personalize Home"}
+            </span>
             <button
               type="button"
               disabled={homeSyncing}
@@ -1468,10 +1453,6 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                 : heroItem!.type === "song"
                 ? heroItem!.song.id
                 : null;
-              const showReconnect =
-                hasYtCookie &&
-                featuredSelection !== null &&
-                !featuredSelection.sessionValid;
 
               const handleOpenFeatured = () => {
                 if (useTaste && featuredSelection!.tracks.length > 0) {
@@ -1550,20 +1531,9 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                   <article className="grid grid-cols-1 overflow-hidden rounded-[10px] border border-[#272D38] bg-[#12151C] md:grid-cols-12">
                     <div className="flex flex-col justify-between gap-6 p-7 md:col-span-6 lg:p-8">
                       <div className="space-y-2.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#269FD6]">
-                            {badge}
-                          </span>
-                          {showReconnect && (
-                            <button
-                              type="button"
-                              onClick={onReconnectYtMusic}
-                              className="rounded-full border border-[#FF3D87]/40 bg-[#FF3D87]/10 px-2.5 py-0.5 text-[10px] font-medium text-[#FF3D87] hover:bg-[#FF3D87]/20"
-                            >
-                              Reconnect YouTube Music Taste Sync
-                            </button>
-                          )}
-                        </div>
+                        <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#269FD6]">
+                          {badge}
+                        </span>
                         <h2 className="font-editorial text-4xl leading-tight text-[#F1F2F5]">
                           {title}
                         </h2>
@@ -1604,7 +1574,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                       <ArtworkImage
                         src={thumb}
                         videoId={videoId}
-                        size={1200}
+                        size={600}
                         alt={title}
                         className="h-full w-full object-cover"
                       />
@@ -2525,7 +2495,7 @@ function TopResultCard({
           <ArtworkImage
             src={thumb}
             videoId={videoId}
-            size={800}
+            size={240}
             alt={title}
             className={`h-24 w-24 shrink-0 border border-[#272D38] object-cover ${
               isArtist ? "rounded-full" : "rounded-[6px]"

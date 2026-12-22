@@ -3,7 +3,10 @@ pub mod client;
 pub mod parser;
 
 use crate::error::{CoreError, Result};
-use crate::innertube::auth::{extract_sapisid, is_innertube_response_signed_in, normalize_auth_state};
+use crate::innertube::auth::{
+    extract_sapisid, is_innertube_response_signed_in, merge_set_cookie_headers, normalize_auth_state,
+    save_auth_to_keychain, save_auth_to_private_file,
+};
 use crate::innertube::client::{
     compute_sapisidhash_header, ANDROID_VR, API_URL_YOUTUBE_MUSIC, IOS, ORIGIN_YOUTUBE,
     TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
@@ -20,9 +23,46 @@ use crate::models::{
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+
+/// Exponential backoff tracker for silent `RotateCookies` retries so stale cookies never spam
+/// `401`/`403` requests on every focus or sync event.
+#[derive(Debug, Default)]
+pub struct CookieRefreshBackoff {
+    failures: u32,
+    next_allowed_at: Option<Instant>,
+}
+
+impl CookieRefreshBackoff {
+    pub const BASE_DELAY: Duration = Duration::from_secs(60);
+    pub const MAX_DELAY: Duration = Duration::from_secs(30 * 60);
+
+    pub fn should_skip(&self, now: Instant) -> bool {
+        self.next_allowed_at.is_some_and(|t| now < t)
+    }
+
+    pub fn record_failure(&mut self, now: Instant) -> Duration {
+        let shift = self.failures.min(5);
+        let delay = Self::BASE_DELAY
+            .saturating_mul(1u32 << shift)
+            .min(Self::MAX_DELAY);
+        self.failures = self.failures.saturating_add(1);
+        self.next_allowed_at = Some(now + delay);
+        delay
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_allowed_at = None;
+    }
+
+    pub fn failure_count(&self) -> u32 {
+        self.failures
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
@@ -48,6 +88,8 @@ pub struct InnerTubeClient {
     gl: RwLock<String>,
     hl: RwLock<String>,
     auth: RwLock<LocalAuthState>,
+    app_dir: std::sync::OnceLock<PathBuf>,
+    cookie_backoff: Mutex<CookieRefreshBackoff>,
     last_visitor_data: RwLock<Option<String>>,
     own_visitors: RwLock<HashMap<String, String>>,
     stream_cache: RwLock<HashMap<String, CachedStream>>,
@@ -67,10 +109,20 @@ impl InnerTubeClient {
             gl: RwLock::new("US".to_string()),
             hl: RwLock::new("en".to_string()),
             auth: RwLock::new(LocalAuthState::default()),
+            app_dir: std::sync::OnceLock::new(),
+            cookie_backoff: Mutex::new(CookieRefreshBackoff::default()),
             last_visitor_data: RwLock::new(None),
             own_visitors: RwLock::new(HashMap::new()),
             stream_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn set_app_dir_sync(&self, dir: PathBuf) {
+        let _ = self.app_dir.set(dir);
+    }
+
+    pub async fn set_app_dir(&self, dir: PathBuf) {
+        let _ = self.app_dir.set(dir);
     }
 
     pub async fn set_locale(&self, gl: impl Into<String>, hl: impl Into<String>) {
@@ -80,6 +132,7 @@ impl InnerTubeClient {
 
     pub async fn set_auth(&self, state: LocalAuthState) {
         *self.auth.write().await = normalize_auth_state(state);
+        self.cookie_backoff.lock().await.record_success();
     }
 
     pub async fn auth_state(&self) -> LocalAuthState {
@@ -651,6 +704,91 @@ impl InnerTubeClient {
             .await
     }
 
+    async fn absorb_set_cookies(&self, headers: &HeaderMap) -> bool {
+        let raw_cookies: Vec<String> = headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(String::from))
+            .collect();
+        if raw_cookies.is_empty() {
+            return false;
+        }
+        let updated_state = {
+            let mut auth = self.auth.write().await;
+            let Some(ref existing) = auth.cookie else {
+                return false;
+            };
+            let Some(merged) = merge_set_cookie_headers(existing, &raw_cookies) else {
+                return false;
+            };
+            auth.cookie = Some(merged);
+            auth.clone()
+        };
+        self.persist_rotated_auth(&updated_state).await;
+        true
+    }
+
+    async fn persist_rotated_auth(&self, state: &LocalAuthState) {
+        // Atomic persistence without logging any cookie values.
+        if save_auth_to_keychain(state).is_ok() {
+            return;
+        }
+        if let Some(dir) = self.app_dir.get() {
+            let _ = save_auth_to_private_file(dir, state);
+        }
+    }
+
+    /// Attempts one silent `RotateCookies` call against Google's session rotation endpoint.
+    /// Returns `true` only if new auth cookies were received and persisted.
+    async fn try_silent_cookie_rotation(&self) -> bool {
+        let now = Instant::now();
+        {
+            let backoff = self.cookie_backoff.lock().await;
+            if backoff.should_skip(now) {
+                return false;
+            }
+        }
+        let Some(cookie) = self.auth.read().await.cookie.clone() else {
+            return false;
+        };
+        let Ok(cookie_hdr) = HeaderValue::from_str(&cookie) else {
+            return false;
+        };
+        let resp = self
+            .http
+            .post("https://accounts.google.com/RotateCookies")
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(COOKIE, cookie_hdr)
+            .header(
+                ORIGIN,
+                HeaderValue::from_static("https://music.youtube.com"),
+            )
+            .header(
+                USER_AGENT,
+                HeaderValue::from_static(client::USER_AGENT_WEB),
+            )
+            .body(r#"[000,"-0000000000000000000"]"#)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+
+        let rotated = match resp {
+            Ok(r) if r.status().is_success() => self.absorb_set_cookies(r.headers()).await,
+            _ => false,
+        };
+        if rotated {
+            // Do NOT reset backoff here — only reset after an authenticated InnerTube 2xx response.
+            tracing::debug!("Silently rotated YouTube Music session cookies; retrying request once");
+        } else {
+            let delay = self.cookie_backoff.lock().await.record_failure(Instant::now());
+            tracing::debug!(
+                "Silent cookie rotation did not refresh session; backing off for {}s",
+                delay.as_secs()
+            );
+        }
+        rotated
+    }
+
     async fn post_innertube_with_visitor(
         &self,
         profile: &client::ClientProfile,
@@ -659,7 +797,21 @@ impl InnerTubeClient {
         set_login: bool,
         visitor_override: Option<&str>,
     ) -> Result<Value> {
+        self.post_innertube_inner(profile, endpoint_url, body, set_login, visitor_override, false)
+            .await
+    }
+
+    async fn post_innertube_inner(
+        &self,
+        profile: &client::ClientProfile,
+        endpoint_url: &str,
+        body: Value,
+        set_login: bool,
+        visitor_override: Option<&str>,
+        is_retry: bool,
+    ) -> Result<Value> {
         let auth = self.auth.read().await.clone();
+        let has_login_cookie = set_login && profile.login_supported && auth.cookie.is_some();
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(
@@ -697,7 +849,7 @@ impl InnerTubeClient {
                 headers.insert("X-Goog-Visitor-Id", hv);
             }
         }
-        if set_login && profile.login_supported {
+        if has_login_cookie {
             if let Some(ref cookie) = auth.cookie {
                 if let Ok(ch) = HeaderValue::from_str(cookie) {
                     headers.insert(COOKIE, ch);
@@ -736,12 +888,46 @@ impl InnerTubeClient {
             .await?;
 
         let status = resp.status();
+        self.absorb_set_cookies(resp.headers()).await;
         if !status.is_success() {
+            let code = status.as_u16();
             let text = resp.text().await.unwrap_or_default();
+            // Do not rotate cookies on non-auth 403s (e.g. geo-blocked/unavailable /player tracks).
+            let lower = text.to_ascii_lowercase();
+            let is_player_non_auth = endpoint_url.contains("/player")
+                || lower.contains("geo")
+                || lower.contains("country")
+                || lower.contains("unplayable");
+            let should_try_rotation =
+                code == 401 || (code == 403 && !is_player_non_auth);
+
+            if has_login_cookie && should_try_rotation {
+                if !is_retry && self.try_silent_cookie_rotation().await {
+                    return Box::pin(self.post_innertube_inner(
+                        profile,
+                        endpoint_url,
+                        body,
+                        set_login,
+                        visitor_override,
+                        true,
+                    ))
+                    .await;
+                }
+                if is_retry {
+                    let delay = self.cookie_backoff.lock().await.record_failure(Instant::now());
+                    tracing::debug!(
+                        "Retried authenticated InnerTube request still returned HTTP {code}; backing off for {}s",
+                        delay.as_secs()
+                    );
+                }
+            }
             return Err(CoreError::Http {
-                status: status.as_u16(),
+                status: code,
                 message: text,
             });
+        }
+        if has_login_cookie {
+            self.cookie_backoff.lock().await.record_success();
         }
         let json = resp.json::<Value>().await?;
         if let Some(v) = json
@@ -926,5 +1112,45 @@ mod tests {
             }
         });
         assert!(is_innertube_response_signed_in(&signed_in_ctx));
+    }
+
+    #[test]
+    fn merge_set_cookie_headers_updates_psidts_and_ignores_expired() {
+        let existing = "SAPISID=old_sapi; __Secure-1PSIDTS=old_ts; OTHER=keep";
+        let incoming = vec![
+            "__Secure-1PSIDTS=new_ts; Path=/; Secure; HttpOnly".to_string(),
+            "__Secure-3PSIDTS=deleted; Max-Age=0; Path=/".to_string(),
+            "VISITOR_INFO1_LIVE=ignore_me; Path=/".to_string(),
+        ];
+        let merged = merge_set_cookie_headers(existing, &incoming).expect("should detect change");
+        assert!(merged.contains("__Secure-1PSIDTS=new_ts"));
+        assert!(merged.contains("SAPISID=old_sapi"));
+        assert!(merged.contains("OTHER=keep"));
+        assert!(!merged.contains("__Secure-3PSIDTS=deleted"));
+        assert!(!merged.contains("VISITOR_INFO1_LIVE"));
+
+        // Identical value produces None so we don't churn disk/keychain writes
+        let noop = vec!["__Secure-1PSIDTS=new_ts; Path=/; Secure".to_string()];
+        assert!(merge_set_cookie_headers(&merged, &noop).is_none());
+    }
+
+    #[test]
+    fn cookie_refresh_backoff_exponentially_delays_and_resets() {
+        let mut backoff = CookieRefreshBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.should_skip(t0));
+
+        let d1 = backoff.record_failure(t0);
+        assert_eq!(d1, Duration::from_secs(60));
+        assert!(backoff.should_skip(t0 + Duration::from_secs(30)));
+        assert!(!backoff.should_skip(t0 + Duration::from_secs(61)));
+
+        let d2 = backoff.record_failure(t0 + Duration::from_secs(61));
+        assert_eq!(d2, Duration::from_secs(120));
+        assert_eq!(backoff.failure_count(), 2);
+
+        backoff.record_success();
+        assert_eq!(backoff.failure_count(), 0);
+        assert!(!backoff.should_skip(t0));
     }
 }

@@ -47,6 +47,9 @@ impl LibraryDb {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -2048;
+            PRAGMA temp_store = FILE;
+            PRAGMA mmap_size = 0;
 
             CREATE TABLE IF NOT EXISTS tracks (
                 video_id TEXT PRIMARY KEY,

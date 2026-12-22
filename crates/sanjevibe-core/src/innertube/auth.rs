@@ -115,6 +115,73 @@ pub fn cookie_key_names(cookie_header: &str) -> Vec<String> {
     names
 }
 
+/// Auth-relevant cookie keys that may be rotated via `Set-Cookie` (e.g. `__Secure-1PSIDTS`).
+const ROTATABLE_AUTH_COOKIES: &[&str] = &[
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "SAPISID",
+    "APISID",
+    "SID",
+    "HSID",
+    "SSID",
+    "LOGIN_INFO",
+    "SIDCC",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+];
+
+/// Merges `Set-Cookie` response headers into an existing `Cookie` header, updating only
+/// auth-relevant keys with non-empty, non-expired values. Returns `Some(merged)` only if
+/// at least one cookie value actually changed. Never logs cookie values.
+pub fn merge_set_cookie_headers(existing_cookie: &str, set_cookie_headers: &[String]) -> Option<String> {
+    if set_cookie_headers.is_empty() {
+        return None;
+    }
+    let mut map: std::collections::BTreeMap<String, String> = parse_cookies(existing_cookie)
+        .into_iter()
+        .collect();
+    let mut changed = false;
+
+    for raw in set_cookie_headers {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("max-age=0") || lower.contains("max-age=-") {
+            continue;
+        }
+        let Some(first_part) = raw.split(';').next() else {
+            continue;
+        };
+        let Some((name, val)) = first_part.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("deleted") {
+            continue;
+        }
+        if !ROTATABLE_AUTH_COOKIES.contains(&name) {
+            continue;
+        }
+        if map.get(name).map(String::as_str) != Some(val) {
+            map.insert(name.to_string(), val.to_string());
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    Some(
+        map.into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// Persists `LocalAuthState` in an app-private `0600` file for platforms without a desktop
 /// `keyring` daemon (e.g., Android app sandbox). Never logs secret values.
 pub fn save_auth_to_private_file(

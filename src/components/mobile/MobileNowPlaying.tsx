@@ -148,7 +148,7 @@ export function MobileNowPlaying({
               src={playback.artworkUrl ?? track?.thumbnail}
               videoId={track?.id}
               alt={track?.title ?? "Album art"}
-              size={1200}
+              size={544}
               className="h-full w-full object-cover"
             />
           </div>
@@ -557,7 +557,7 @@ export function MobileVinylSheet({
               src={playback.artworkUrl ?? track?.thumbnail}
               videoId={track?.id}
               alt={track?.title ?? "Vinyl label"}
-              size={1200}
+              size={360}
               className="h-full w-full object-cover"
             />
           </div>

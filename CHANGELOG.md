@@ -2,6 +2,16 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.4.1] - 2026-12-23
+
+### Fixed
+- **Silent Session Renewal & Clean Home UI:** Removed both red Home-screen expiry pills (`Session expired · Reconnect` and `Reconnect YouTube Music Taste Sync`) from `SearchBrowseView.tsx`, softened Settings diagnostics to quiet muted controls, added `withSilentIdTokenRefresh` (`src/lib/auth-refresh.ts`) for single silent Firebase ID token refresh on `401` (ignoring `permission-denied` and transient errors), and added atomic `Set-Cookie` absorption + `RotateCookies` with exponential backoff (`60s → 30m`) resetting only on authenticated HTTP 2xx responses (skipping geo-block/unavailable `/player` `403`s). Also initialized `InnerTubeClient.app_dir` synchronously via `OnceLock` in `SanjeVibeCore::new()` to eliminate any startup write race.
+
+### Performance & Memory
+- **WebKit Artwork & GPU Blur Cuts:** Lowered `ArtworkImage` default `size` from `600` to `240` (while keeping `size={544}` on Mobile Now Playing, `size={360}` on 2-column Mixes cards / vinyl disc label, `size={600}` on desktop hero, `size={120}` on `PlayerBar`, and `size={1200}` on external `VinylDisplay`), gated `maxresdefault.jpg` / `sddefault.jpg` fallbacks by requested size, and removed `backdrop-blur-md` from persistent `MobileShell` sticky chrome.
+- **Rust Heap, SQLite & Release Profile:** Capped buffered mono analysis samples to 6 minutes (`MAX_ANALYSIS_MONO_SECS`) and dropped Symphonia decoder/format buffers before FFT analysis, added SQLite memory cap pragmas (`cache_size = -2048`, `temp_store = FILE`, `mmap_size = 0`), and added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
+- Bumped Android `versionCode` to `10` and version manifests to `1.4.1`.
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

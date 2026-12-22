@@ -178,6 +178,7 @@ impl SanjeVibeCore {
     ) -> Result<Self> {
         let dir = data_dir.as_ref().to_path_buf();
         let innertube = Arc::new(InnerTubeClient::new()?);
+        innertube.set_app_dir_sync(dir.clone());
         let cache = Arc::new(CacheManager::new(&dir, cache_limit_bytes)?);
         let lyrics = Arc::new(LyricsClient::new()?);
         let audio = if open_audio_device {
@@ -263,11 +264,13 @@ impl SanjeVibeCore {
                 }
             }
         };
+        self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
         self.innertube.set_auth(auth.clone()).await;
         Ok(auth)
     }
 
     pub async fn set_auth(&self, state: LocalAuthState) -> Result<()> {
+        self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
         self.innertube.set_auth(state.clone()).await;
         match save_auth_to_keychain(&state) {
             Ok(()) => {

@@ -20,6 +20,7 @@ import {
   setDoc,
   type Firestore,
 } from "firebase/firestore";
+import { withSilentIdTokenRefresh } from "./auth-refresh";
 
 /**
  * SanjeVibe Firebase configuration (`sanjevibe` project).
@@ -298,13 +299,22 @@ export async function pushTasteToCloud(
   backupJson: string,
   tastePreferencesJson?: string
 ): Promise<TasteSyncMetadata> {
-  const { db } = getFirebaseInstances();
+  const { auth, db } = getFirebaseInstances();
   const payload = sanitizeTastePayload(backupJson);
   if (tastePreferencesJson) {
     payload.tastePreferencesJson = tastePreferencesJson;
   }
-  await setDoc(doc(db, "users", uid, "taste", "profile"), payload, {
-    merge: false,
+  await withSilentIdTokenRefresh({
+    getIdToken: async (force) =>
+      auth.currentUser ? auth.currentUser.getIdToken(force) : null,
+    operation: async () => {
+      await setDoc(doc(db, "users", uid, "taste", "profile"), payload, {
+        merge: false,
+      });
+    },
+    onRevoked: async () => {
+      await signOut(auth).catch(() => {});
+    },
   });
   return payload;
 }
@@ -312,25 +322,46 @@ export async function pushTasteToCloud(
 export async function pullTasteFromCloud(
   uid: string
 ): Promise<TasteSyncMetadata | null> {
-  const { db } = getFirebaseInstances();
-  const snap = await getDoc(doc(db, "users", uid, "taste", "profile"));
-  if (!snap.exists()) return null;
-  const data = snap.data() as Partial<TasteSyncMetadata>;
-  if (typeof data.backupJson !== "string" || !data.backupJson.trim()) {
-    return null;
-  }
-  return {
-    version: data.version ?? 1,
-    updatedAt: data.updatedAt ?? new Date().toISOString(),
-    trackCount: data.trackCount ?? 0,
-    likedCount: data.likedCount ?? 0,
-    playlistCount: data.playlistCount ?? 0,
-    presetCount: data.presetCount ?? 0,
-    backupJson: data.backupJson,
-  };
+  const { auth, db } = getFirebaseInstances();
+  return withSilentIdTokenRefresh({
+    getIdToken: async (force) =>
+      auth.currentUser ? auth.currentUser.getIdToken(force) : null,
+    operation: async () => {
+      const snap = await getDoc(doc(db, "users", uid, "taste", "profile"));
+      if (!snap.exists()) return null;
+      const data = snap.data() as Partial<TasteSyncMetadata>;
+      if (typeof data.backupJson !== "string" || !data.backupJson.trim()) {
+        return null;
+      }
+      return {
+        version: data.version ?? 1,
+        updatedAt: data.updatedAt ?? new Date().toISOString(),
+        trackCount: data.trackCount ?? 0,
+        likedCount: data.likedCount ?? 0,
+        playlistCount: data.playlistCount ?? 0,
+        presetCount: data.presetCount ?? 0,
+        backupJson: data.backupJson,
+        ...(typeof data.tastePreferencesJson === "string"
+          ? { tastePreferencesJson: data.tastePreferencesJson }
+          : {}),
+      };
+    },
+    onRevoked: async () => {
+      await signOut(auth).catch(() => {});
+    },
+  });
 }
 
 export async function deleteCloudTaste(uid: string): Promise<void> {
-  const { db } = getFirebaseInstances();
-  await deleteDoc(doc(db, "users", uid, "taste", "profile"));
+  const { auth, db } = getFirebaseInstances();
+  await withSilentIdTokenRefresh({
+    getIdToken: async (force) =>
+      auth.currentUser ? auth.currentUser.getIdToken(force) : null,
+    operation: async () => {
+      await deleteDoc(doc(db, "users", uid, "taste", "profile"));
+    },
+    onRevoked: async () => {
+      await signOut(auth).catch(() => {});
+    },
+  });
 }

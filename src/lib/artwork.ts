@@ -61,8 +61,12 @@ export function getArtworkFallbackChain(
   const idFromUrl = url?.match(/i\.ytimg\.com\/vi\/([^/?#]+)\//)?.[1] ?? null;
   const resolvedId = videoId || idFromUrl;
   if (resolvedId) {
-    pushUnique(`https://i.ytimg.com/vi/${resolvedId}/maxresdefault.jpg`);
-    pushUnique(`https://i.ytimg.com/vi/${resolvedId}/sddefault.jpg`);
+    if (size >= 800) {
+      pushUnique(`https://i.ytimg.com/vi/${resolvedId}/maxresdefault.jpg`);
+    }
+    if (size >= 360) {
+      pushUnique(`https://i.ytimg.com/vi/${resolvedId}/sddefault.jpg`);
+    }
     pushUnique(`https://i.ytimg.com/vi/${resolvedId}/hqdefault.jpg`);
   }
 

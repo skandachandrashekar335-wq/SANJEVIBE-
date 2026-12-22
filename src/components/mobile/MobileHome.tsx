@@ -373,6 +373,7 @@ export function MobileHome({
                 <div className="mb-2.5 aspect-square w-full overflow-hidden rounded-[8px] bg-[#161E29]">
                   <ArtworkImage
                     src={p.thumbnail}
+                    size={360}
                     alt={p.title}
                     className="h-full w-full object-cover"
                   />

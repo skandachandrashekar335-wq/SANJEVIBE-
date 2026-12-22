@@ -101,7 +101,7 @@ export const PlayerBar = memo(function PlayerBar({
             <ArtworkImage
               src={track.thumbnail}
               videoId={track.id}
-              size={240}
+              size={120}
               alt={track.title}
               className="h-full w-full object-cover"
             />

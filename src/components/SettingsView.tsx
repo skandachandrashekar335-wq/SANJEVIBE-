@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   CheckCircle2,
   Disc3,
   Download,
@@ -163,7 +162,7 @@ export const SettingsView = memo(function SettingsView({
                   {authDiagnostics.isSignedIn && authDiagnostics.sessionValid ? (
                     <CheckCircle2 className="h-4 w-4 text-[#22C55E]" />
                   ) : authDiagnostics.isSignedIn ? (
-                    <AlertTriangle className="h-4 w-4 text-[#FF3D87]" />
+                    <Shield className="h-4 w-4 text-[#9299A6]" />
                   ) : (
                     <Shield className="h-4 w-4 text-[#626B79]" />
                   )}
@@ -175,9 +174,9 @@ export const SettingsView = memo(function SettingsView({
                   <button
                     type="button"
                     onClick={onOpenAuthModal}
-                    className="rounded-[5px] border border-[#FF3D87]/40 bg-[#FF3D87]/10 px-2.5 py-1 text-[11px] font-medium text-[#FF3D87] hover:bg-[#FF3D87]/20"
+                    className="rounded-[5px] border border-[#272D38] bg-[#191E28] px-2.5 py-1 text-[11px] font-medium text-[#9299A6] hover:border-[#269FD6]/50 hover:text-[#F1F2F5]"
                   >
-                    Reconnect Session
+                    Manage Session
                   </button>
                 )}
               </div>

@@ -17,7 +17,7 @@ interface ArtworkImageProps {
 export function ArtworkImage({
   src,
   videoId,
-  size = 600,
+  size = 240,
   alt,
   className = "",
   style,

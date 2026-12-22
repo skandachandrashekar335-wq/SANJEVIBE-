@@ -13,6 +13,7 @@ use symphonia::core::probe::Hint;
 
 const SILENCE_RMS: f32 = 0.00316; // -50 dBFS
 const MAX_ANALYSIS_DURATION_SECS: f64 = 15.0 * 60.0;
+const MAX_ANALYSIS_MONO_SECS: usize = 6 * 60; // Hard cap on buffered mono samples (~15.8 MB at 11.025 kHz)
 const MIN_CONFIDENCE: f64 = 0.2;
 const MAX_TEMPO_CHANGE: f64 = 0.08;
 const CROSSFADE_FALLBACK_SECS: f64 = 12.0;
@@ -68,10 +69,11 @@ pub fn analyze_file(path: &Path) -> Result<TrackAnalysis> {
         .map_err(|e| CoreError::Decode(e.to_string()))?;
 
     let factor = ((sr / 11_025.0).floor() as usize).max(1);
+    let max_mono_samples = ((sr / factor as f64).ceil() as usize) * MAX_ANALYSIS_MONO_SECS;
     let mut mono: Vec<f32> = Vec::with_capacity(
         total_frames
-            .map(|n| (n as usize / factor) + 1)
-            .unwrap_or(11_025 * 240),
+            .map(|n| (n as usize / factor).min(11_025 * 60) + 1)
+            .unwrap_or(11_025 * 60),
     );
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut acc = 0.0f32;
@@ -120,7 +122,9 @@ pub fn analyze_file(path: &Path) -> Result<TrackAnalysis> {
                     acc += sum / channels as f32;
                     count += 1;
                     if count == factor {
-                        mono.push(acc / factor as f32);
+                        if mono.len() < max_mono_samples {
+                            mono.push(acc / factor as f32);
+                        }
                         acc = 0.0;
                         count = 0;
                     }
@@ -146,6 +150,10 @@ pub fn analyze_file(path: &Path) -> Result<TrackAnalysis> {
         }
     }
 
+    // Release Symphonia decoder/format buffers before FFT analysis to minimize peak RAM.
+    drop(sample_buf);
+    drop(decoder);
+    drop(format);
     Ok(analyze_mono(&mono, sr / factor as f64))
 }
 

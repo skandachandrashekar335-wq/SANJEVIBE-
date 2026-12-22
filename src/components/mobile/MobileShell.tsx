@@ -179,7 +179,7 @@ export function MobileShell(props: MobileShellProps) {
       }`}
     >
       {/* Sticky Translucent Top Header — single env(safe-area-inset-top) handles Android 15 edge-to-edge without doubling on Android 14 */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/95 px-4 pb-2.5 pt-[calc(10px+env(safe-area-inset-top,0px))] backdrop-blur-md">
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/98 px-4 pb-2.5 pt-[calc(10px+env(safe-area-inset-top,0px))]">
         <button
           type="button"
           onClick={() => switchTab("home")}
@@ -194,7 +194,7 @@ export function MobileShell(props: MobileShellProps) {
         </button>
 
         <div className="flex items-center gap-1">
-          <WhatsNewPopover currentVersion="1.4.0" />
+          <WhatsNewPopover currentVersion="1.4.1" />
           <button
             type="button"
             aria-label={
@@ -443,7 +443,7 @@ export function MobileShell(props: MobileShellProps) {
 
       {/* Floating 64px Mini-Player */}
       {showMiniPlayer && props.playback.track && (
-        <div className="fixed inset-x-2.5 bottom-[calc(64px+env(safe-area-inset-bottom,0px)+6px)] z-40 h-16 overflow-hidden rounded-[14px] border border-white/[0.1] bg-[#161E29]/95 shadow-xl backdrop-blur-md">
+        <div className="fixed inset-x-2.5 bottom-[calc(64px+env(safe-area-inset-bottom,0px)+6px)] z-40 h-16 overflow-hidden rounded-[14px] border border-white/[0.1] bg-[#161E29]/98 shadow-xl">
           <div className="flex h-full items-center gap-3 px-2.5">
             <button
               type="button"
@@ -496,7 +496,7 @@ export function MobileShell(props: MobileShellProps) {
       {!keyboardOpen && (
         <nav
           aria-label="Primary navigation"
-          className="fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.06] bg-[#0B0F14]/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-md"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.06] bg-[#0B0F14]/98 pb-[env(safe-area-inset-bottom,0px)]"
         >
           <div className="grid h-16 grid-cols-4">
             {(
