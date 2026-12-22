@@ -1,0 +1,10 @@
+# cargo-audit configuration for SanjeVibe
+#
+# RUSTSEC-2026-0459 (libsqlite3-sys < 0.39.0) was fixed by upgrading rusqlite to 0.44 (libsqlite3-sys 0.41.0).
+# RUSTSEC-2026-0293 (ringbuf < 0.5.2) was fixed by upgrading ringbuf to 0.6.0.
+# RUSTSEC-2026-0543 (chrono unmaintained) is informational-only until chrono consumers migrate to time/jiff.
+
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0543",
+]

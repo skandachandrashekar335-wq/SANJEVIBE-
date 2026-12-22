@@ -766,6 +766,27 @@ async fn add_to_playlist(
 }
 
 #[tauri::command]
+async fn rename_playlist(
+    state: State<'_, AppState>,
+    id: i64,
+    new_name: String,
+) -> Result<(), String> {
+    state.core.rename_playlist(id, &new_name).map_err(map_err)
+}
+
+#[tauri::command]
+async fn remove_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    video_id: String,
+) -> Result<(), String> {
+    state
+        .core
+        .remove_from_playlist(playlist_id, &video_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn delete_playlist(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     state.core.delete_playlist(id).map_err(map_err)
 }
@@ -1024,6 +1045,8 @@ pub fn run() {
             list_playlists,
             create_playlist,
             add_to_playlist,
+            rename_playlist,
+            remove_from_playlist,
             delete_playlist,
             export_backup_json,
             import_backup_json,

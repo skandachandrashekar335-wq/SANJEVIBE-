@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Configure fail-closed Android release signing, SDK levels, and manifest permissions."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+FORBIDDEN_PERMISSIONS = {
+    "android.permission.READ_SMS",
+    "android.permission.SEND_SMS",
+    "android.permission.RECEIVE_SMS",
+    "android.permission.READ_CALL_LOG",
+    "android.permission.WRITE_CALL_LOG",
+    "android.permission.PROCESS_OUTGOING_CALLS",
+    "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "android.permission.SYSTEM_ALERT_WINDOW",
+}
+
+SIGNING_IMPORTS = (
+    "import java.util.Properties\n"
+    "import java.io.FileInputStream\n"
+)
+
+SIGNING_BLOCK = """
+    signingConfigs {
+        create("release") {
+            val propsFile = rootProject.file("keystore.properties")
+            require(propsFile.exists()) { "Missing keystore.properties for fail-closed release signing" }
+            val props = Properties().apply {
+                FileInputStream(propsFile).use { load(it) }
+            }
+            val storeFilePath = props.getProperty("storeFile")?.trim().orEmpty()
+            val keyAliasVal = props.getProperty("keyAlias")?.trim().orEmpty()
+            val storePassVal = props.getProperty("storePassword")?.trim().orEmpty()
+            val keyPassVal = props.getProperty("keyPassword")?.trim().orEmpty()
+            require(storeFilePath.isNotEmpty() && keyAliasVal.isNotEmpty() && storePassVal.isNotEmpty() && keyPassVal.isNotEmpty()) {
+                "Incomplete keystore.properties"
+            }
+            storeFile = file(storeFilePath)
+            keyAlias = keyAliasVal
+            storePassword = storePassVal
+            keyPassword = keyPassVal
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+    }
+"""
+
+
+def patch_gradle(gradle_path: pathlib.Path, version_code: int, version_name: str) -> None:
+    text = gradle_path.read_text(encoding="utf-8")
+
+    if "import java.util.Properties" not in text:
+        text = SIGNING_IMPORTS + text
+
+    # Ensure modern compileSdk & targetSdk >= 35
+    text = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 35", text)
+    text = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", text)
+    if "targetSdk =" not in text and "defaultConfig {" in text:
+        text = text.replace("defaultConfig {", "defaultConfig {\n        targetSdk = 35", 1)
+
+    # Ensure versionCode & versionName increment cleanly
+    if re.search(r"\bversionCode\s*=", text):
+        text = re.sub(r"\bversionCode\s*=\s*[^\n]+", f"versionCode = {version_code}", text)
+    elif "defaultConfig {" in text:
+        text = text.replace("defaultConfig {", f"defaultConfig {{\n        versionCode = {version_code}", 1)
+
+    if re.search(r"\bversionName\s*=", text):
+        text = re.sub(r'\bversionName\s*=\s*[^\n]+', f'versionName = "{version_name}"', text)
+    elif "defaultConfig {" in text:
+        text = text.replace("defaultConfig {", f'defaultConfig {{\n        versionName = "{version_name}"', 1)
+
+    # Inject release signingConfig inside android { ... }
+    if 'signingConfigs' not in text:
+        assert "android {" in text, "Expected android { block in build.gradle.kts"
+        text = text.replace("android {", "android {" + SIGNING_BLOCK, 1)
+
+    # Wire signingConfig into release buildType (fail-closed, never debug)
+    if 'getByName("release")' in text:
+        if "signingConfig =" not in text:
+            text = text.replace(
+                'getByName("release") {',
+                'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
+                1,
+            )
+    elif "buildTypes {" in text:
+        text = text.replace(
+            "buildTypes {",
+            'buildTypes {\n        getByName("release") {\n            signingConfig = signingConfigs.getByName("release")\n        }',
+            1,
+        )
+
+    gradle_path.write_text(text, encoding="utf-8")
+
+
+def audit_manifest(manifest_path: pathlib.Path) -> list[str]:
+    tree = ET.parse(manifest_path)
+    root = tree.getroot()
+    ns = "{http://schemas.android.com/apk/res/android}"
+    found: list[str] = []
+    for elem in root.findall("uses-permission"):
+        name = elem.attrib.get(f"{ns}name") or elem.attrib.get("android:name") or ""
+        if name:
+            found.append(name)
+            if name in FORBIDDEN_PERMISSIONS:
+                raise RuntimeError(f"Forbidden high-risk permission in AndroidManifest.xml: {name}")
+    return found
+
+
+def self_test() -> None:
+    sample_gradle = """plugins {
+    id("com.android.application")
+}
+
+android {
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.sanjevibe.app"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0.0"
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+        }
+    }
+}
+"""
+    sample_manifest = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+</manifest>
+"""
+    with tempfile.TemporaryDirectory() as td:
+        p = pathlib.Path(td)
+        g = p / "build.gradle.kts"
+        m = p / "AndroidManifest.xml"
+        g.write_text(sample_gradle, encoding="utf-8")
+        m.write_text(sample_manifest, encoding="utf-8")
+        patch_gradle(g, version_code=2, version_name="1.1.0")
+        out = g.read_text(encoding="utf-8")
+        assert "compileSdk = 35" in out
+        assert "targetSdk = 35" in out
+        assert "versionCode = 2" in out
+        assert 'versionName = "1.1.0"' in out
+        assert "enableV1Signing = true" in out
+        assert "enableV2Signing = true" in out
+        assert 'signingConfig = signingConfigs.getByName("release")' in out
+        perms = audit_manifest(m)
+        assert perms == ["android.permission.INTERNET", "android.permission.WAKE_LOCK"]
+    print("configure-android-release.py self-test passed")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--android-dir", default="src-tauri/gen/android")
+    parser.add_argument("--version-code", type=int, default=int(os.environ.get("ANDROID_VERSION_CODE", "2")))
+    parser.add_argument("--version-name", default=os.environ.get("ANDROID_VERSION_NAME", "1.1.0"))
+    args = parser.parse_args()
+
+    if args.self_test:
+        self_test()
+        return 0
+
+    android_dir = pathlib.Path(args.android_dir)
+    gradle_path = android_dir / "app" / "build.gradle.kts"
+    manifest_path = android_dir / "app" / "src" / "main" / "AndroidManifest.xml"
+
+    if not gradle_path.exists():
+        print(f"Missing {gradle_path}", file=sys.stderr)
+        return 1
+    if not manifest_path.exists():
+        print(f"Missing {manifest_path}", file=sys.stderr)
+        return 1
+
+    patch_gradle(gradle_path, args.version_code, args.version_name)
+    perms = audit_manifest(manifest_path)
+    print(f"Patched {gradle_path} (compileSdk=35, targetSdk=35, versionCode={args.version_code}, versionName={args.version_name})")
+    print(f"Audited {manifest_path} permissions: {perms}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

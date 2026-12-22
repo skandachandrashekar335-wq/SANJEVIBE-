@@ -1234,6 +1234,20 @@ impl SanjeVibeCore {
         self.cache.db.add_to_playlist(playlist_id, song)
     }
 
+    pub fn rename_playlist(&self, id: i64, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::CoreError::InvalidState(
+                "Playlist name cannot be empty".into(),
+            ));
+        }
+        self.cache.db.rename_playlist(id, trimmed)
+    }
+
+    pub fn remove_from_playlist(&self, playlist_id: i64, video_id: &str) -> Result<()> {
+        self.cache.db.remove_from_playlist(playlist_id, video_id)
+    }
+
     pub fn delete_playlist(&self, id: i64) -> Result<()> {
         self.cache.db.delete_playlist(id)
     }

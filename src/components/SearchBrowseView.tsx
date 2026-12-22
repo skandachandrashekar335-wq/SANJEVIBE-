@@ -9,6 +9,8 @@ import {
   Clock,
   Disc,
   Download,
+  FileSpreadsheet,
+  GripVertical,
   HardDrive,
   Heart,
   Infinity as InfinityIcon,
@@ -18,6 +20,7 @@ import {
   Loader2,
   Mic2,
   MoreHorizontal,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -66,6 +69,12 @@ import {
   type TasteProfile,
   type TrackRecord,
 } from "../lib/sanjevibe-api";
+import {
+  filterAndSortLibraryTracks,
+  filterAndSortPlaylists,
+  type LibraryFilter,
+  type LibrarySort,
+} from "../lib/v11-helpers";
 import { ArtworkImage } from "./ArtworkImage";
 
 // Module-level in-memory feed cache so Home <-> Explore tab switches render in 0ms.
@@ -161,6 +170,7 @@ interface SearchBrowseViewProps {
   tasteProfile: TasteProfile | null;
   playlistSongs: Song[];
   playlistTitle: string;
+  selectedPlaylistId?: number | null;
   onPlaySongs: (songs: Song[], index: number) => void;
   onToggleLike: (song: Song) => void;
   onDownloadOffline: (song: Song) => void;
@@ -170,7 +180,10 @@ interface SearchBrowseViewProps {
   onAddToPlaylistPrompt: (song: Song) => void;
   onSelectPlaylist: (id: number) => void;
   onCreatePlaylist: (name: string) => void;
+  onRenamePlaylist?: (id: number, newName: string) => void;
+  onRemoveFromPlaylist?: (playlistId: number, videoId: string) => void;
   onDeletePlaylist: (id: number) => void;
+  onOpenCsvImport?: () => void;
   onNavigateSearch: () => void;
   onNavigateAutoMix: () => void;
   featuredSelection: FeaturedSelection | null;
@@ -216,6 +229,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   tasteProfile,
   playlistSongs,
   playlistTitle,
+  selectedPlaylistId = null,
   onPlaySongs,
   onToggleLike,
   onDownloadOffline,
@@ -225,7 +239,10 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   onAddToPlaylistPrompt,
   onSelectPlaylist,
   onCreatePlaylist,
+  onRenamePlaylist,
+  onRemoveFromPlaylist,
   onDeletePlaylist,
+  onOpenCsvImport,
   onNavigateSearch,
   onNavigateAutoMix,
   featuredSelection,
@@ -261,6 +278,13 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
+  const [renamingPlaylist, setRenamingPlaylist] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
+  const [librarySort, setLibrarySort] = useState<LibrarySort>("recent");
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const searchSeqRef = useRef(0);
   const suppressSuggestionsRef = useRef(false);
   const liveSearchTimerRef = useRef<number | null>(null);
@@ -483,11 +507,64 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   if (mode === "playlist") {
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="flex items-end justify-between border-b border-[#272D38] pb-5">
-          <div>
-            <h1 className="font-editorial text-4xl text-[#F1F2F5]">
-              {playlistTitle}
-            </h1>
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#272D38] pb-5">
+          <div className="min-w-0 flex-1">
+            {renamingPlaylist && selectedPlaylistId !== null && onRenamePlaylist ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = renameDraft.trim();
+                  if (next) {
+                    onRenamePlaylist(selectedPlaylistId, next);
+                  }
+                  setRenamingPlaylist(false);
+                }}
+                className="flex max-w-md items-center gap-2"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  className="w-full rounded-[6px] border border-[#269FD6] bg-[#12151C] px-3 py-1.5 font-editorial text-2xl text-[#F1F2F5] focus-visible:outline-none"
+                />
+                <button
+                  type="submit"
+                  aria-label="Save playlist name"
+                  className="rounded-[5px] bg-[#269FD6] p-2 text-[#07080B] hover:opacity-90"
+                >
+                  <Check className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRenamingPlaylist(false)}
+                  aria-label="Cancel rename"
+                  className="rounded-[5px] border border-[#272D38] bg-[#191E28] p-2 text-[#9299A6] hover:text-[#F1F2F5]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-2.5">
+                <h1 className="font-editorial truncate text-4xl text-[#F1F2F5]">
+                  {playlistTitle}
+                </h1>
+                {selectedPlaylistId !== null && onRenamePlaylist && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(playlistTitle);
+                      setRenamingPlaylist(true);
+                    }}
+                    title="Rename playlist"
+                    aria-label="Rename playlist"
+                    className="rounded-[5px] p-1.5 text-[#626B79] hover:bg-[#191E28] hover:text-[#F1F2F5]"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            )}
             <p className="mt-1 text-sm tabular-nums text-[#9299A6]">
               {playlistSongs.length}{" "}
               {playlistSongs.length === 1 ? "track" : "tracks"}
@@ -514,15 +591,44 @@ export const SearchBrowseView = memo(function SearchBrowseView({
             </div>
           )}
         </div>
-        <SongList
-          songs={playlistSongs}
-          likedIds={likedIds}
-          onPlay={(idx) => onPlaySongs(playlistSongs, idx)}
-          onToggleLike={onToggleLike}
-          onDownloadOffline={onDownloadOffline}
-          onDislike={onDislike}
-          onAddToPlaylist={onAddToPlaylistPrompt}
-        />
+        {selectedPlaylistId !== null && onRemoveFromPlaylist && playlistSongs.length > 0 ? (
+          <div className="divide-y divide-[#272D38] rounded-[10px] border border-[#272D38] bg-[#12151C]">
+            {playlistSongs.map((s, idx) => (
+              <div key={`${s.id}-${idx}`} className="flex items-center gap-2 pr-2">
+                <div className="min-w-0 flex-1">
+                  <TrackRow
+                    song={s}
+                    liked={likedIds.has(s.id)}
+                    onPlay={() => onPlaySongs(playlistSongs, idx)}
+                    onToggleLike={() => onToggleLike(s)}
+                    onDownloadOffline={() => onDownloadOffline(s)}
+                    onDislike={() => onDislike(s)}
+                    onAddToPlaylist={() => onAddToPlaylistPrompt(s)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRemoveFromPlaylist(selectedPlaylistId, s.id)}
+                  title={`Remove ${s.title} from playlist`}
+                  aria-label={`Remove ${s.title} from playlist`}
+                  className="shrink-0 rounded p-1.5 text-[#626B79] hover:bg-[#191E28] hover:text-[#FCA5A5]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <SongList
+            songs={playlistSongs}
+            likedIds={likedIds}
+            onPlay={(idx) => onPlaySongs(playlistSongs, idx)}
+            onToggleLike={onToggleLike}
+            onDownloadOffline={onDownloadOffline}
+            onDislike={onDislike}
+            onAddToPlaylist={onAddToPlaylistPrompt}
+          />
+        )}
       </div>
     );
   }
@@ -887,8 +993,45 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                 {manualQueue.map((song, idx) => (
                   <div
                     key={`${song.id}-m-${idx}`}
-                    className="flex items-center gap-3 px-4 py-2 hover:bg-[#191E28]"
+                    draggable
+                    onDragStart={(e) => {
+                      setDragIndex(idx);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dragOverIndex !== idx) setDragOverIndex(idx);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverIndex === idx) setDragOverIndex(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const from = dragIndex;
+                      setDragIndex(null);
+                      setDragOverIndex(null);
+                      if (from !== null && from !== idx) {
+                        onMoveManualQueue(from, idx);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDragIndex(null);
+                      setDragOverIndex(null);
+                    }}
+                    className={`flex items-center gap-3 px-4 py-2 transition-colors hover:bg-[#191E28] ${
+                      dragOverIndex === idx && dragIndex !== idx
+                        ? "border-t-2 border-t-[#269FD6] bg-[#191E28]"
+                        : ""
+                    } ${dragIndex === idx ? "opacity-50" : ""}`}
                   >
+                    <span
+                      title="Drag to reorder"
+                      className="cursor-grab text-[#626B79] active:cursor-grabbing"
+                    >
+                      <GripVertical className="h-4 w-4" />
+                    </span>
                     <ArtworkImage
                       src={song.thumbnail}
                       videoId={song.id}
@@ -987,60 +1130,149 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   }
 
   if (mode === "library") {
-    const recentSongs = libraryTracks.slice(0, 12).map((t) => t.song);
     const likedSongs = libraryTracks.filter((t) => t.liked).map((t) => t.song);
+    const downloadedIds = new Set(downloads.map((d) => d.song.id));
+    const filteredTracks = filterAndSortLibraryTracks(
+      libraryTracks,
+      libraryQuery,
+      libraryFilter === "playlists" ? "all" : libraryFilter,
+      librarySort,
+      downloadedIds
+    );
+    const filteredPlaylists = filterAndSortPlaylists(
+      playlists,
+      libraryQuery,
+      librarySort
+    );
+    const filteredSongs = filteredTracks.map((t) => t.song);
+
     return (
-      <div className="mx-auto max-w-[1200px] space-y-8">
-        <div className="border-b border-[#272D38] pb-4">
+      <div className="mx-auto max-w-[1200px] space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#272D38] pb-4">
           <p className="text-sm tabular-nums text-[#9299A6]">
             {likedSongs.length} liked · {downloads.length} offline ·{" "}
             {playlists.length} playlists
           </p>
+          {onOpenCsvImport && (
+            <button
+              type="button"
+              onClick={onOpenCsvImport}
+              className="inline-flex items-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#12151C] px-3 py-1.5 text-xs font-medium text-[#269FD6] hover:border-[#269FD6]/50 hover:bg-[#191E28]"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              Import Spotify / CSV
+            </button>
+          )}
         </div>
 
-        <section className="space-y-4">
-          <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">
-            Recently Played
-          </h2>
-          {recentSongs.length === 0 ? (
-            <div className="rounded-[10px] border border-[#272D38] bg-[#12151C] p-5 text-sm text-[#626B79]">
-              Tracks you play appear here automatically.
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-              {recentSongs.slice(0, 8).map((s, idx) => (
-                <MediaCard
-                  key={`${s.id}-${idx}`}
-                  title={s.title}
-                  subtitle={s.artist}
-                  thumbnail={s.thumbnail}
-                  videoId={s.id}
-                  onClick={() => onPlaySongs(recentSongs, idx)}
-                />
-              ))}
-            </div>
-          )}
-        </section>
+        {/* Inline Search in Your Library + filter chips + sort */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "liked", label: "Liked" },
+                { id: "playlists", label: "Playlists" },
+                { id: "downloads", label: "Downloads" },
+              ] as const
+            ).map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setLibraryFilter(chip.id)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  libraryFilter === chip.id
+                    ? "bg-[#269FD6] text-[#07080B]"
+                    : "border border-[#272D38] bg-[#12151C] text-[#9299A6] hover:text-[#F1F2F5]"
+                }`}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
 
-        <section className="space-y-3">
-          <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">
-            Offline Downloads ({downloads.length})
-          </h2>
-          <SongList
-            songs={downloads.map((d) => d.song)}
-            likedIds={likedIds}
-            onPlay={(idx) =>
-              onPlaySongs(
-                downloads.map((d) => d.song),
-                idx
-              )
-            }
-            onToggleLike={onToggleLike}
-            onDownloadOffline={onDownloadOffline}
-            onDislike={onDislike}
-            onAddToPlaylist={onAddToPlaylistPrompt}
-          />
-        </section>
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#626B79]" />
+              <input
+                type="search"
+                value={libraryQuery}
+                onChange={(e) => setLibraryQuery(e.target.value)}
+                placeholder="Search in Your Library..."
+                className="w-48 rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-8 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6] sm:w-56"
+              />
+            </div>
+            <select
+              aria-label="Sort library"
+              value={librarySort}
+              onChange={(e) => setLibrarySort(e.target.value as LibrarySort)}
+              className="rounded-[5px] border border-[#272D38] bg-[#12151C] px-2.5 py-1.5 text-xs text-[#F1F2F5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
+            >
+              <option value="recent">Recent</option>
+              <option value="az">A–Z</option>
+              <option value="artist">Artist</option>
+            </select>
+          </div>
+        </div>
+
+        {(libraryFilter === "all" || libraryFilter === "playlists") &&
+          filteredPlaylists.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">
+                Playlists ({filteredPlaylists.length})
+              </h2>
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                {filteredPlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => onSelectPlaylist(pl.id)}
+                    className="flex flex-col rounded-[8px] border border-[#272D38] bg-[#12151C] p-3.5 text-left transition-colors hover:bg-[#191E28]"
+                  >
+                    <div className="flex h-10 w-10 items-center justify-center rounded-[4px] border border-[#272D38] bg-[#191E28] text-[#269FD6]">
+                      <ListMusic className="h-4 w-4" />
+                    </div>
+                    <span className="mt-2.5 truncate text-sm font-semibold text-[#F1F2F5]">
+                      {pl.name}
+                    </span>
+                    <span className="mt-0.5 text-xs tabular-nums text-[#626B79]">
+                      {pl.trackIds.length}{" "}
+                      {pl.trackIds.length === 1 ? "track" : "tracks"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+        {libraryFilter !== "playlists" && (
+          <section className="space-y-3">
+            <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">
+              {libraryFilter === "liked"
+                ? `Liked Tracks (${filteredSongs.length})`
+                : libraryFilter === "downloads"
+                ? `Offline Downloads (${filteredSongs.length})`
+                : `Tracks (${filteredSongs.length})`}
+            </h2>
+            {filteredSongs.length === 0 ? (
+              <div className="rounded-[10px] border border-[#272D38] bg-[#12151C] p-5 text-sm text-[#626B79]">
+                {libraryQuery.trim()
+                  ? `No tracks matching "${libraryQuery.trim()}".`
+                  : "Tracks you play, like, or download appear here."}
+              </div>
+            ) : (
+              <SongList
+                songs={filteredSongs}
+                likedIds={likedIds}
+                onPlay={(idx) => onPlaySongs(filteredSongs, idx)}
+                onToggleLike={onToggleLike}
+                onDownloadOffline={onDownloadOffline}
+                onDislike={onDislike}
+                onAddToPlaylist={onAddToPlaylistPrompt}
+              />
+            )}
+          </section>
+        )}
       </div>
     );
   }

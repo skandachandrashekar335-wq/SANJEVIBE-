@@ -8,6 +8,8 @@ import {
   KeyRound,
   Library,
   ListMusic,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Search,
   Settings,
@@ -15,7 +17,7 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { memo, useRef } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { FirebaseTasteUser } from "../lib/firebase";
 import type {
   AuthDiagnostics,
@@ -48,6 +50,7 @@ interface SidebarProps {
   onOpenExternalDisplay: () => void;
   onExportBackup: () => void;
   onImportBackup: (json: string) => void;
+  onOpenCsvImport?: () => void;
   authState: LocalAuthState;
   authDiagnostics: AuthDiagnostics | null;
   firebaseUser: FirebaseTasteUser | null;
@@ -65,6 +68,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenExternalDisplay,
   onExportBackup,
   onImportBackup,
+  onOpenCsvImport,
   authState: _authState,
   authDiagnostics,
   firebaseUser,
@@ -72,6 +76,55 @@ export const Sidebar = memo(function Sidebar({
   hasActivePreset,
 }: SidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sv_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [width, setWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("sv_sidebar_width"));
+      return Number.isFinite(saved) && saved >= 192 && saved <= 340 ? saved : 240;
+    } catch {
+      return 240;
+    }
+  });
+  const resizingRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("sv_sidebar_collapsed", collapsed ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("sv_sidebar_width", String(width));
+    } catch {
+      // ignore storage errors
+    }
+  }, [width]);
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const next = Math.min(340, Math.max(192, e.clientX));
+      setWidth(next);
+    };
+    const onUp = () => {
+      resizingRef.current = false;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, []);
 
   const primaryNav: { id: NavTab; label: string; icon: typeof Home }[] = [
     { id: "home", label: "Home", icon: Home },
@@ -111,8 +164,8 @@ export const Sidebar = memo(function Sidebar({
             active ? "text-[#269FD6]" : "text-[#9299A6]"
           }`}
         />
-        <span className="truncate">{item.label}</span>
-        {item.id === "mixer" && hasActivePreset && (
+        <span className={`truncate ${collapsed ? "hidden" : ""}`}>{item.label}</span>
+        {!collapsed && item.id === "mixer" && hasActivePreset && (
           <span
             title="Studio Preset Active"
             className="ml-auto h-1.5 w-1.5 rounded-full bg-[#269FD6]"
@@ -123,44 +176,71 @@ export const Sidebar = memo(function Sidebar({
   };
 
   return (
-    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[#272D38] bg-[#0C0E13]">
+    <aside
+      style={{ width: collapsed ? 64 : width }}
+      className="relative flex h-full shrink-0 flex-col border-r border-[#272D38] bg-[#0C0E13] transition-[width] duration-150"
+    >
       {/* Brand header */}
-      <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#272D38] px-4">
+      <div
+        className={`flex h-16 shrink-0 items-center border-b border-[#272D38] ${
+          collapsed ? "justify-center px-2" : "justify-between px-4"
+        }`}
+      >
+        {!collapsed && (
+          <button
+            type="button"
+            onClick={() => onSelectTab("home")}
+            className="flex items-center gap-2.5 text-left"
+          >
+            <img
+              src="/logo.png"
+              alt="SanjeVibe"
+              className="h-8 w-8 rounded-full object-cover ring-1 ring-[#272D38]"
+            />
+            <span className="font-display text-[15px] font-semibold tracking-tight text-[#F1F2F5]">
+              SanjeVibe
+            </span>
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => onSelectTab("home")}
-          className="flex items-center gap-2.5 text-left"
+          onClick={() => setCollapsed((c) => !c)}
+          aria-label={collapsed ? "Expand Your Library" : "Collapse Your Library"}
+          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#191E28] hover:text-[#F1F2F5]"
         >
-          <img
-            src="/logo.png"
-            alt="SanjeVibe"
-            className="h-8 w-8 rounded-full object-cover ring-1 ring-[#272D38]"
-          />
-          <span className="font-display text-[15px] font-semibold tracking-tight text-[#F1F2F5]">
-            SanjeVibe
-          </span>
+          {collapsed ? (
+            <PanelLeftOpen className="h-4 w-4" />
+          ) : (
+            <PanelLeftClose className="h-4 w-4" />
+          )}
         </button>
       </div>
 
       {/* Scrollable navigation groups */}
-      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 py-4">
+      <div className={`min-h-0 flex-1 space-y-5 overflow-y-auto py-4 ${collapsed ? "px-2" : "px-3"}`}>
         <nav className="space-y-0.5">{primaryNav.map(renderNavBtn)}</nav>
 
         <div>
-          <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
-            Library
-          </h3>
+          {!collapsed && (
+            <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+              Library
+            </h3>
+          )}
           <nav className="space-y-0.5">{libraryNav.map(renderNavBtn)}</nav>
         </div>
 
         <div>
-          <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
-            Audio &amp; Mix
-          </h3>
+          {!collapsed && (
+            <h3 className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+              Audio &amp; Mix
+            </h3>
+          )}
           <nav className="space-y-0.5">{audioNav.map(renderNavBtn)}</nav>
         </div>
 
         {/* User playlists quick list */}
+        {!collapsed && (
         <div>
           <div className="mb-1.5 flex items-center justify-between px-2.5">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
@@ -205,6 +285,7 @@ export const Sidebar = memo(function Sidebar({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Bottom utilities */}
@@ -212,12 +293,14 @@ export const Sidebar = memo(function Sidebar({
         <button
           type="button"
           onClick={onOpenExternalDisplay}
+          title="Vinyl Display"
           className="flex w-full items-center gap-2.5 rounded-[5px] px-2.5 py-1.5 text-[12.5px] font-medium text-[#9299A6] transition-colors hover:bg-[#191E28] hover:text-[#269FD6]"
         >
           <Disc3 className="h-4 w-4 shrink-0" />
-          <span className="truncate">Vinyl Display</span>
+          {!collapsed && <span className="truncate">Vinyl Display</span>}
         </button>
 
+        {!collapsed && (
         <div className="flex gap-1">
           <button
             type="button"
@@ -235,6 +318,16 @@ export const Sidebar = memo(function Sidebar({
             <Upload className="h-3.5 w-3.5" />
             Import
           </button>
+          {onOpenCsvImport && (
+            <button
+              type="button"
+              onClick={onOpenCsvImport}
+              title="Import Spotify / CSV playlist"
+              className="flex items-center justify-center rounded-[5px] border border-[#272D38] bg-[#12151C] px-2 py-1.5 text-[11px] font-medium text-[#269FD6] transition-colors hover:bg-[#191E28]"
+            >
+              CSV
+            </button>
+          )}
           <input
             ref={fileInputRef}
             type="file"
@@ -248,6 +341,7 @@ export const Sidebar = memo(function Sidebar({
             }}
           />
         </div>
+        )}
 
         <div className="flex items-center gap-1 pt-0.5">
           {(() => {
@@ -290,9 +384,11 @@ export const Sidebar = memo(function Sidebar({
                     }`}
                   />
                 )}
-                <span className={`truncate ${ytValid ? "text-[#F1F2F5]" : ""}`}>
-                  {label}
-                </span>
+                {!collapsed && (
+                  <span className={`truncate ${ytValid ? "text-[#F1F2F5]" : ""}`}>
+                    {label}
+                  </span>
+                )}
               </button>
             );
           })()}
@@ -311,6 +407,15 @@ export const Sidebar = memo(function Sidebar({
           </button>
         </div>
       </div>
+          {!collapsed && (
+          <div
+            onPointerDown={() => {
+              resizingRef.current = true;
+            }}
+            title="Drag to resize sidebar"
+            className="absolute top-0 right-0 h-full w-1 cursor-col-resize hover:bg-[#269FD6]/40"
+          />
+          )}
     </aside>
   );
 });

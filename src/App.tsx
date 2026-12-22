@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CsvImportModal } from "./components/CsvImportModal";
 import { EngineerModeView } from "./components/EngineerModeView";
 import { LyricsDrawer } from "./components/LyricsDrawer";
 import { MixerPanel } from "./components/MixerPanel";
@@ -23,6 +24,7 @@ import {
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { VinylDisplay } from "./components/VinylDisplay";
+import { WhatsNewPopover } from "./components/WhatsNewPopover";
 import {
   createDefaultDjControls,
   createDefaultEngineerParams,
@@ -147,7 +149,15 @@ export default function App() {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | null>(
     null
   );
-  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sv_right_panel_open") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [csvImportOpen, setCsvImportOpen] = useState(false);
+  const headerSearchRef = useRef<HTMLInputElement | null>(null);
 
   const [mixerConfig, setMixerConfig] = useState<MixerConfig>(INITIAL_MIXER);
   const [engineerParams, setEngineerParams] =
@@ -226,6 +236,16 @@ export default function App() {
         tag === "select" ||
         target?.isContentEditable
       ) {
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        ((!e.shiftKey && e.key.toLowerCase() === "k") ||
+          (e.shiftKey && e.key.toLowerCase() === "l"))
+      ) {
+        e.preventDefault();
+        headerSearchRef.current?.focus();
+        headerSearchRef.current?.select();
         return;
       }
       if (!isTauriRuntime()) return;
@@ -512,6 +532,38 @@ export default function App() {
     [refreshLibrary]
   );
 
+  const handleRenamePlaylist = useCallback(
+    (id: number, newName: string) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi
+        .renamePlaylist(id, newName)
+        .then(() => {
+          setStatusMessage(`Renamed playlist to "${newName}".`);
+          return refreshLibrary();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [refreshLibrary]
+  );
+
+  const handleRemoveFromPlaylist = useCallback(
+    (playlistId: number, videoId: string) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi
+        .removeFromPlaylist(playlistId, videoId)
+        .then(() => {
+          setStatusMessage("Removed track from playlist.");
+          return refreshLibrary();
+        })
+        .catch((e: unknown) =>
+          setStatusMessage(e instanceof Error ? e.message : String(e))
+        );
+    },
+    [refreshLibrary]
+  );
+
   const handleOpenExternalDisplay = useCallback(() => {
     void sanjeVibeApi.openExternalDisplay().catch((e: unknown) => {
       setStatusMessage(e instanceof Error ? e.message : String(e));
@@ -763,6 +815,14 @@ export default function App() {
     },
     [refreshTasteSelection]
   );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("sv_right_panel_open", lyricsOpen ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, [lyricsOpen]);
 
   const handlePlayNext = useCallback(
     (song: Song) => {
@@ -1054,6 +1114,7 @@ export default function App() {
           onOpenExternalDisplay={handleOpenExternalDisplay}
           onExportBackup={handleExportBackup}
           onImportBackup={handleImportBackup}
+          onOpenCsvImport={() => setCsvImportOpen(true)}
           authState={authState}
           authDiagnostics={authDiagnostics}
           firebaseUser={firebaseUser}
@@ -1073,28 +1134,32 @@ export default function App() {
               </span>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const q = headerSearch.trim();
-                if (!q) return;
-                setSelectedPlaylistId(null);
-                setActiveTab("search");
-                setExternalSearchQuery(q);
-                setExternalSearchSeq((n) => n + 1);
-              }}
-              role="search"
-              className="relative flex w-56 shrink-0 items-center sm:w-72 lg:w-80"
-            >
-              <Search className="pointer-events-none absolute left-3 h-4 w-4 text-[#9299A6]" />
-              <input
-                type="search"
-                value={headerSearch}
-                onChange={(e) => setHeaderSearch(e.target.value)}
-                placeholder="Search songs, artists, albums..."
-                className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
-              />
-            </form>
+            <div className="flex items-center gap-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const q = headerSearch.trim();
+                  if (!q) return;
+                  setSelectedPlaylistId(null);
+                  setActiveTab("search");
+                  setExternalSearchQuery(q);
+                  setExternalSearchSeq((n) => n + 1);
+                }}
+                role="search"
+                className="relative flex w-56 shrink-0 items-center sm:w-72 lg:w-80"
+              >
+                <Search className="pointer-events-none absolute left-3 h-4 w-4 text-[#9299A6]" />
+                <input
+                  ref={headerSearchRef}
+                  type="search"
+                  value={headerSearch}
+                  onChange={(e) => setHeaderSearch(e.target.value)}
+                  placeholder="Search songs, artists... (⌘K)"
+                  className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
+                />
+              </form>
+              <WhatsNewPopover currentVersion="1.1.0" />
+            </div>
           </header>
 
           <main className="min-w-0 flex-1 overflow-y-auto px-6 py-6 lg:px-8">
@@ -1224,6 +1289,7 @@ export default function App() {
               tasteProfile={tasteProfile}
               playlistSongs={playlistSongs}
               playlistTitle={selectedPlaylist?.name ?? "Playlist"}
+              selectedPlaylistId={selectedPlaylistId}
               onPlaySongs={handlePlaySongs}
               onToggleLike={handleToggleLike}
               onDownloadOffline={handleDownloadOffline}
@@ -1233,7 +1299,10 @@ export default function App() {
               onAddToPlaylistPrompt={handleAddToPlaylistPrompt}
               onSelectPlaylist={handleSelectPlaylist}
               onCreatePlaylist={handleCreatePlaylist}
+              onRenamePlaylist={handleRenamePlaylist}
+              onRemoveFromPlaylist={handleRemoveFromPlaylist}
               onDeletePlaylist={handleDeletePlaylist}
+              onOpenCsvImport={() => setCsvImportOpen(true)}
               onNavigateSearch={handleNavigateSearch}
               onNavigateAutoMix={handleNavigateAutoMix}
               featuredSelection={featuredSelection}
@@ -1252,12 +1321,33 @@ export default function App() {
         {lyricsOpen && (
           <LyricsDrawer
             song={playback.track}
+            upNextSong={
+              playback.manualQueue[0] ??
+              playback.queue[playback.queueIndex + 1] ??
+              null
+            }
+            audioMode={playback.audioMode}
+            bpm={playback.bpm}
             onSeek={handleSeek}
             onToggleDownload={handleDownloadOffline}
+            onOpenQueue={() => {
+              setSelectedPlaylistId(null);
+              setActiveTab("queue");
+            }}
             onClose={handleCloseLyrics}
           />
         )}
       </div>
+
+      <CsvImportModal
+        open={csvImportOpen}
+        onClose={() => setCsvImportOpen(false)}
+        onImported={(playlistId, summary) => {
+          setStatusMessage(summary);
+          setSelectedPlaylistId(playlistId);
+          void refreshLibrary();
+        }}
+      />
 
       <PlayerBar
         playback={playback}

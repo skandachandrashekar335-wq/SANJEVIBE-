@@ -360,6 +360,23 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn remove_from_playlist(&self, playlist_id: i64, video_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json: String = conn.query_row(
+            "SELECT track_ids_json FROM playlists WHERE id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let mut ids: Vec<String> = serde_json::from_str(&json)?;
+        ids.retain(|id| id != video_id);
+        let updated = serde_json::to_string(&ids)?;
+        conn.execute(
+            "UPDATE playlists SET track_ids_json = ?1 WHERE id = ?2",
+            params![updated, playlist_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt =

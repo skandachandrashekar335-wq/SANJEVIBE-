@@ -2,6 +2,24 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.1.0] - 2026-12-22
+
+### Added
+- **Signed & Verified Android APK:** Permanent 2048-bit RSA release keystore signing (`v1` + `v2` schemes, `compileSdk = 35`, `targetSdk = 35`, `versionCode = 2`), minimal manifest permissions audit, `zipalign` verification, and `apksigner verify` gate in CI.
+- **iOS AudioToolbox/CoreAudio/AVFoundation Linkage:** Explicit framework linkage in `src-tauri/build.rs` for `target_os = "ios"` builds.
+- **Inline Library Search, Filter & Sort:** `"Search in Your Library"` filter bar, `All / Liked / Playlists / Downloads` chips, and `Recent / A–Z / Artist` sorting.
+- **Global Search Shortcuts:** `Cmd/Ctrl+K` and `Cmd/Ctrl+Shift+L` focus the global search bar from anywhere outside text inputs.
+- **Collapsible & Resizable Panels:** Persisted collapse/width for the left Library sidebar (`192–340px`) and right **Now Playing / Lyrics** drawer (`280–440px`).
+- **Drag-and-Drop Queue Reordering:** Pointer drag-and-drop reordering in `Next in queue` alongside Up/Down buttons.
+- **In-App "What's New" Releases Bell:** On-demand public GitHub Releases popover with offline fallback.
+- **Inline Playlist Editing:** Inline playlist rename (`rename_playlist`) and track removal (`remove_from_playlist`) directly from the playlist detail view.
+- **Spotify / CSV Library Importer:** Guided CSV parser (`Exportify` / generic CSV) resolving tracks via InnerTube search with live progress and summary.
+
+### Security & Dependencies
+- Upgraded `rusqlite` `0.32` → `0.44` (`libsqlite3-sys` `0.41.0`, resolving `RUSTSEC-2026-0459`).
+- Upgraded `ringbuf` `0.4` → `0.6.0` (resolving `RUSTSEC-2026-0293`).
+- Documented `RUSTSEC-2026-0543` (`chrono` unmaintained informational notice) in `audit.toml` and `SECURITY.md`.
+
 ## [1.0.0] - 2026-12-22
 
 First desktop release-gate build (`macOS` Apple Silicon `.dmg`, ready for tagged Windows `.msi`/`.exe` builds via CI).

@@ -471,6 +471,10 @@ export const sanjeVibeApi = {
     call<PlaylistRecord>("create_playlist", { name, songs }),
   addToPlaylist: (playlistId: number, song: Song) =>
     call<void>("add_to_playlist", { playlistId, song }),
+  renamePlaylist: (id: number, newName: string) =>
+    call<void>("rename_playlist", { id, newName }),
+  removeFromPlaylist: (playlistId: number, videoId: string) =>
+    call<void>("remove_from_playlist", { playlistId, videoId }),
   deletePlaylist: (id: number) => call<void>("delete_playlist", { id }),
   exportBackupJson: () => call<string>("export_backup_json"),
   importBackupJson: (json: string) =>

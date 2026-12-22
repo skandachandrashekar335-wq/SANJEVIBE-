@@ -1,5 +1,14 @@
-import { Check, Download, Languages, Loader2, Search, X } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import {
+  Check,
+  Disc3,
+  Download,
+  Languages,
+  ListMusic,
+  Loader2,
+  Search,
+  X,
+} from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useDownloadEntry } from "../lib/downloads-store";
 import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
@@ -11,25 +20,68 @@ import { ArtworkImage } from "./ArtworkImage";
 
 interface LyricsDrawerProps {
   song: Song | null;
+  upNextSong?: Song | null;
+  audioMode?: string;
+  bpm?: number | null;
   onSeek: (sec: number) => void;
   onToggleDownload: (song: Song) => void;
+  onOpenQueue?: () => void;
   onClose: () => void;
 }
 
 export const LyricsDrawer = memo(function LyricsDrawer({
   song,
+  upNextSong = null,
+  audioMode = "Standard",
+  bpm = null,
   onSeek,
   onToggleDownload,
+  onOpenQueue,
   onClose,
 }: LyricsDrawerProps) {
   const { positionSec } = usePlaybackTelemetry();
   const dl = useDownloadEntry(song?.id);
+  const [panelTab, setPanelTab] = useState<"lyrics" | "nowPlaying">("lyrics");
+  const [width, setWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("sv_right_panel_width"));
+      return Number.isFinite(saved) && saved >= 280 && saved <= 440 ? saved : 360;
+    } catch {
+      return 360;
+    }
+  });
+  const resizingRef = useRef(false);
   const [lines, setLines] = useState<LyricLine[]>([]);
   const [loading, setLoading] = useState(false);
   const [romanized, setRomanized] = useState(true);
   const [manualMode, setManualMode] = useState(false);
   const [manualTitle, setManualTitle] = useState("");
   const [manualArtist, setManualArtist] = useState("");
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("sv_right_panel_width", String(width));
+    } catch {
+      // ignore storage errors
+    }
+  }, [width]);
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const next = Math.min(440, Math.max(280, window.innerWidth - e.clientX));
+      setWidth(next);
+    };
+    const onUp = () => {
+      resizingRef.current = false;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, []);
 
   useEffect(() => {
     if (!song) {
@@ -68,18 +120,47 @@ export const LyricsDrawer = memo(function LyricsDrawer({
   }
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-[#272D38] bg-[#0C0E13] lg:w-96">
+    <aside
+      style={{ width }}
+      className="relative flex h-full shrink-0 flex-col border-l border-[#272D38] bg-[#0C0E13]"
+    >
+      <div
+        onPointerDown={() => {
+          resizingRef.current = true;
+        }}
+        title="Drag to resize panel"
+        className="absolute top-0 left-0 h-full w-1 cursor-col-resize hover:bg-[#269FD6]/40"
+      />
       {/* Header */}
       <div className="flex h-16 shrink-0 items-center justify-between border-b border-[#272D38] px-4">
-        <div className="flex items-center gap-2">
-          <h2 className="font-display text-sm font-semibold text-[#F1F2F5]">
+        <div className="flex items-center gap-1 rounded-[6px] border border-[#272D38] bg-[#12151C] p-0.5">
+          <button
+            type="button"
+            onClick={() => setPanelTab("nowPlaying")}
+            className={`rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors ${
+              panelTab === "nowPlaying"
+                ? "bg-[#202633] text-[#269FD6]"
+                : "text-[#9299A6] hover:text-[#F1F2F5]"
+            }`}
+          >
+            Now Playing
+          </button>
+          <button
+            type="button"
+            onClick={() => setPanelTab("lyrics")}
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors ${
+              panelTab === "lyrics"
+                ? "bg-[#202633] text-[#269FD6]"
+                : "text-[#9299A6] hover:text-[#F1F2F5]"
+            }`}
+          >
             Lyrics
-          </h2>
-          {lines.length > 0 && (
-            <span className="rounded bg-[#191E28] px-1.5 py-0.5 text-[10px] font-medium text-[#269FD6]">
-              {lines.some((l) => l.timeSec !== null) ? "Synced" : "Plain"}
-            </span>
-          )}
+            {lines.length > 0 && (
+              <span className="rounded bg-[#191E28] px-1 py-0.2 text-[9.5px] text-[#269FD6]">
+                {lines.some((l) => l.timeSec !== null) ? "Synced" : "Plain"}
+              </span>
+            )}
+          </button>
         </div>
         <div className="flex items-center gap-1">
           {hasRomanized && (
@@ -222,8 +303,80 @@ export const LyricsDrawer = memo(function LyricsDrawer({
         </form>
       )}
 
-      {/* Lyrics body */}
-      <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-5">
+      {/* Now Playing view */}
+      {panelTab === "nowPlaying" ? (
+        <div className="flex-1 space-y-5 overflow-y-auto p-5">
+          {!song ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs text-[#626B79]">
+              <Disc3 className="h-8 w-8 text-[#272D38]" />
+              Play a track to inspect Now Playing details.
+            </div>
+          ) : (
+            <>
+              <div className="overflow-hidden rounded-[10px] border border-[#272D38] bg-[#12151C]">
+                <ArtworkImage
+                  src={song.thumbnail}
+                  videoId={song.id}
+                  size={800}
+                  alt={song.title}
+                  className="aspect-square w-full object-cover"
+                />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-editorial text-2xl leading-tight text-[#F1F2F5]">
+                  {song.title}
+                </h3>
+                <p className="text-sm text-[#9299A6]">{song.artist}</p>
+              </div>
+              <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                <span className="rounded bg-[#191E28] px-2 py-1 text-[#269FD6]">
+                  Mode: {audioMode}
+                </span>
+                {bpm ? (
+                  <span className="rounded bg-[#191E28] px-2 py-1 tabular-nums text-[#9299A6]">
+                    {Math.round(bpm)} BPM
+                  </span>
+                ) : null}
+              </div>
+              {upNextSong && (
+                <div className="rounded-[8px] border border-[#272D38] bg-[#12151C] p-3">
+                  <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#626B79]">
+                    <span>Next in Queue</span>
+                    {onOpenQueue && (
+                      <button
+                        type="button"
+                        onClick={onOpenQueue}
+                        className="inline-flex items-center gap-1 font-medium normal-case text-[#269FD6] hover:underline"
+                      >
+                        <ListMusic className="h-3 w-3" />
+                        Open queue
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <ArtworkImage
+                      src={upNextSong.thumbnail}
+                      videoId={upNextSong.id}
+                      size={120}
+                      alt={upNextSong.title}
+                      className="h-9 w-9 shrink-0 rounded-[4px] object-cover"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium text-[#F1F2F5]">
+                        {upNextSong.title}
+                      </div>
+                      <div className="truncate text-[11px] text-[#9299A6]">
+                        {upNextSong.artist}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-5">
         {!song ? (
           <p className="text-sm text-[#626B79]">
             Play a track to load word-synced lyrics via LyricsPlus and LRCLIB.
@@ -305,6 +458,7 @@ export const LyricsDrawer = memo(function LyricsDrawer({
           })
         )}
       </div>
+      )}
     </aside>
   );
 });

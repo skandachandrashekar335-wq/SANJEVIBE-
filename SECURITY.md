@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` | Yes |
+| `1.1.x` | Yes |
+| `1.0.x` | Security fixes only |
 | `< 1.0.0` | No |
 
 ## Reporting a Vulnerability
@@ -24,3 +25,4 @@ We aim to acknowledge reports within **72 hours** and release a patched build as
 - **Strict Content Security Policy (CSP):** No `unsafe-eval`, no wildcard `script-src`, explicit HTTPS artwork/font/Firebase origins only.
 - **Path Traversal Prevention:** All cached and offline audio filenames are strictly validated via `sanitize_video_id()` (`[A-Za-z0-9_-]` only) with canonicalized directory containment checks on delete.
 - **TLS Enforcement:** Outbound HTTP uses `reqwest` with `rustls` TLS verification enabled (no `danger_accept_invalid_certs`); HLS segment parsing enforces `https://` outside unit tests.
+- **Dependency Advisories (`cargo-audit`):** `rusqlite` `0.44` (`libsqlite3-sys` `0.41.0`) and `ringbuf` `0.6.0` resolve `RUSTSEC-2026-0459` and `RUSTSEC-2026-0293`. `RUSTSEC-2026-0543` (`chrono` unmaintained informational notice) is documented in `audit.toml` pending upstream/future migration to `time` or `jiff`.
