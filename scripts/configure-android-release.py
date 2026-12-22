@@ -36,7 +36,7 @@ SIGNING_BLOCK = """
             val propsFile = rootProject.file("keystore.properties")
             require(propsFile.exists()) { "Missing keystore.properties for fail-closed release signing" }
             val props = Properties().apply {
-                java.io.FileInputStream(propsFile).use { stream -> load(stream) }
+                propsFile.inputStream().use { stream -> load(stream) }
             }
             val storeFilePath = props.getProperty("storeFile")?.trim().orEmpty()
             val keyAliasVal = props.getProperty("keyAlias")?.trim().orEmpty()
