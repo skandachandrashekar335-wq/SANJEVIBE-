@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.1.1)"
         required: true
-        default: "v1.1.1"
+        default: "v1.2.0"
         type: string
 
 permissions:
@@ -65,7 +65,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          python3 scripts/configure-android-release.py --version-code 5 --version-name "$VERSION"
+          python3 scripts/configure-android-release.py --version-code 6 --version-name "$VERSION"
       - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash
         env:
@@ -154,6 +154,7 @@ jobs:
       matrix:
         api-level: [34, 35]
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: sanjevibe-android-x86_64-test
@@ -172,51 +173,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: |
-            set -euo pipefail
-            APK=$(ls test-apk/SanjeVibe-v*-android-x86_64-test.apk | head -n 1)
-            adb install -r "$APK"
-            adb logcat -c
-
-            # 1. Cold launch & 15s stability check
-            adb shell am start -W -n com.sanjevibe.app/.MainActivity
-            sleep 15
-            PID1=$(adb shell pidof com.sanjevibe.app || true)
-            echo "Cold launch PID: ${PID1}"
-            test -n "$PID1"
-
-            # 2. Background & resume check
-            adb shell input keyevent KEYCODE_HOME
-            sleep 3
-            adb shell am start -W -n com.sanjevibe.app/.MainActivity
-            sleep 5
-            PID2=$(adb shell pidof com.sanjevibe.app || true)
-            echo "Resumed PID: ${PID2}"
-            test -n "$PID2"
-
-            # 3. Force-stop & cold relaunch (catches logger re-init bugs)
-            adb shell am force-stop com.sanjevibe.app
-            sleep 2
-            adb shell am start -W -n com.sanjevibe.app/.MainActivity
-            sleep 10
-            PID3=$(adb shell pidof com.sanjevibe.app || true)
-            echo "Cold relaunch PID: ${PID3}"
-            test -n "$PID3"
-
-            # 4. Screenshot capture
-            adb exec-out screencap -p > "emulator-api-${{ matrix.api-level }}.png"
-
-            # 5. Crash & panic logcat gate
-            adb logcat -b crash -d > "crash-api-${{ matrix.api-level }}.log" || true
-            adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLinkError|SIGABRT|SIGSEGV|FORTIFY|panicked at|SanjeVibe|tauri|wry" > "filtered-api-${{ matrix.api-level }}.log" || true
-            echo "=== Crash Buffer ==="
-            cat "crash-api-${{ matrix.api-level }}.log"
-            echo "=== Filtered Logcat (tail 80) ==="
-            tail -n 80 "filtered-api-${{ matrix.api-level }}.log"
-            if grep -qE "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at" "crash-api-${{ matrix.api-level }}.log" "filtered-api-${{ matrix.api-level }}.log"; then
-              echo "::error::Crash or Rust panic detected in Android emulator logcat!"
-              exit 1
-            fi
+          script: bash scripts/emulator-smoke-test.sh "${{ matrix.api-level }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

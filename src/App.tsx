@@ -25,6 +25,7 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { VinylDisplay } from "./components/VinylDisplay";
 import { WhatsNewPopover } from "./components/WhatsNewPopover";
+import { MobileShell } from "./components/mobile/MobileShell";
 import {
   createDefaultDjControls,
   createDefaultEngineerParams,
@@ -142,6 +143,19 @@ export default function App() {
   const [playback, setPlayback] =
     useState<PlaybackStateEvent>(INITIAL_PLAYBACK);
   const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(max-width: 767px)").matches
+      : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [prevTab, setPrevTab] = useState<NavTab>("home");
   const [headerSearch, setHeaderSearch] = useState("");
   const [externalSearchQuery, setExternalSearchQuery] = useState("");
@@ -1101,6 +1115,110 @@ export default function App() {
     }
   })();
 
+  if (isMobile) {
+    return (
+      <>
+        <MobileShell
+          playback={playback}
+          tracks={libraryTracks}
+          playlists={playlists}
+          featuredSelection={featuredSelection}
+          tasteProfile={tasteProfile}
+          homeSections={homeSectionsSynced ?? []}
+          homeLoading={homeSyncing}
+          onRefreshHomeTaste={() => void refreshTasteSelection(true)}
+          mixerConfig={mixerConfig}
+          engineerParams={engineerParams}
+          djControls={djControls}
+          studioPresets={studioPresets}
+          authState={authState}
+          authDiagnostics={authDiagnostics}
+          firebaseUser={firebaseUser}
+          statusMessage={statusMessage}
+          onClearStatus={() => setStatusMessage(null)}
+          onPlaySong={(song, queue, index) => {
+            if (queue && queue.length > 0) {
+              handlePlaySongs(queue, index ?? Math.max(0, queue.indexOf(song)));
+            } else {
+              handlePlaySongs([song], 0);
+            }
+          }}
+          onTogglePlay={handleTogglePlay}
+          onNext={handleNext}
+          onPrevious={handlePrevious}
+          onSeek={handleSeek}
+          onVolumeChange={handleVolumeChange}
+          onToggleLike={handleToggleLike}
+          onToggleShuffle={handleToggleShuffle}
+          onCycleRepeat={() => {
+            const next: RepeatMode =
+              playback.repeatMode === "off"
+                ? "all"
+                : playback.repeatMode === "all"
+                  ? "one"
+                  : "off";
+            handleCycleRepeat(next);
+          }}
+          onSetRepeatMode={(mode: RepeatMode) => {
+            if (!isTauriRuntime()) return;
+            void sanjeVibeApi.setRepeatMode(mode).then(applyPlaybackSnapshot);
+          }}
+          onToggleAutoplaySimilar={() =>
+            handleToggleAutoplaySimilarSongs(!playback.autoplaySimilarSongs)
+          }
+          onPlayNext={handlePlayNext}
+          onAddToQueue={handleAddToQueue}
+          onClearManualQueue={handleClearManualQueue}
+          onRemoveManualQueueAt={handleRemoveManualQueueAt}
+          onMoveManualQueue={handleMoveManualQueue}
+          onRemoveUpNextAt={handleRemoveUpNextAt}
+          onPlayQueueIndex={(idx) => {
+            if (!isTauriRuntime()) return;
+            void sanjeVibeApi
+              .playQueue(playback.queue, idx)
+              .then(applyPlaybackSnapshot);
+          }}
+          onCreatePlaylist={(name) => handleCreatePlaylist(name)}
+          onDeletePlaylist={handleDeletePlaylist}
+          onRefreshLibrary={() => void refreshLibrary()}
+          onChangeMixer={handleMixerChange}
+          onChangeEngineer={handleEngineerParamsChange}
+          onChangeDj={handleDjChange}
+          onApplyStudioPreset={handleApplyStudioPreset}
+          onSaveStudioPreset={(preset) => {
+            if (!isTauriRuntime()) return;
+            void sanjeVibeApi
+              .saveStudioPreset(preset)
+              .then(() => refreshAudioState());
+          }}
+          onDeleteStudioPreset={(id) => {
+            if (!isTauriRuntime()) return;
+            void sanjeVibeApi
+              .deleteStudioPreset(id)
+              .then(() => refreshAudioState());
+          }}
+          onRevertToNormal={handleRevertToNormal}
+          onOpenAuthModal={handleOpenAuthModal}
+          onOpenCsvImport={() => setCsvImportOpen(true)}
+          onExportBackup={handleExportBackup}
+          onImportBackup={(file) => {
+            void file.text().then((json) => handleImportBackup(json));
+          }}
+          onResetAllSettings={handleResetAllSettings}
+        />
+        {csvImportOpen && (
+          <CsvImportModal
+            open={csvImportOpen}
+            onClose={() => setCsvImportOpen(false)}
+            onImported={() => {
+              void refreshLibrary();
+            }}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07080B] text-[#F1F2F5]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1158,7 +1276,7 @@ export default function App() {
                   className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
                 />
               </form>
-              <WhatsNewPopover currentVersion="1.1.0" />
+              <WhatsNewPopover currentVersion="1.2.0" />
             </div>
           </header>
 

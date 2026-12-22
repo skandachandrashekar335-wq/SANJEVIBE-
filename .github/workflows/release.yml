@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build and publish (e.g. v1.0.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.2.0"
         type: string
 
 permissions:
@@ -167,7 +167,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          python3 scripts/configure-android-release.py --version-code 5 --version-name "$VERSION"
+          python3 scripts/configure-android-release.py --version-code 6 --version-name "$VERSION"
       - name: Build, align & verify signed Android APK
         shell: bash
         env:

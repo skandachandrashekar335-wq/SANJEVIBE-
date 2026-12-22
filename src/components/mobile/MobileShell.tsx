@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
+
+import {
+  Disc3,
+  Heart,
+  Home,
+  Library,
+  Pause,
+  Play,
+  Search,
+  SlidersHorizontal,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ArtworkImage } from "../ArtworkImage";
+import { WhatsNewPopover } from "../WhatsNewPopover";
+import { usePlaybackTelemetry } from "../../lib/playback-store";
+import { MobileHome, MobileExplore } from "./MobileHome";
+import { MobileSearch } from "./MobileSearch";
+import {
+  MobileLibrary,
+  MobileLikedSongs,
+  MobilePlaylists,
+} from "./MobileLibrary";
+import { MobilePageDetail, MobilePlaylistDetail } from "./MobileDetailViews";
+import {
+  MobileNowPlaying,
+  MobileQueueSheet,
+  MobileVinylSheet,
+} from "./MobileNowPlaying";
+import { MobileTools } from "./MobileTools";
+import {
+  MobileAudioModes,
+  MobileAutomix,
+  MobileCustomMixer,
+  MobileEngineerStudio,
+} from "./MobileAudioViews";
+import {
+  MobileAbout,
+  MobileAppearance,
+  MobileAudioPlayback,
+  MobileDownloadsStorage,
+  MobilePerformance,
+  MobilePrivacy,
+} from "./MobileSettingsSubviews";
+import type {
+  MobileAppearancePrefs,
+  MobileRoute,
+  MobileShellProps,
+  MobileTab,
+} from "./types";
+
+const APPEARANCE_KEY = "sanjevibe.mobile.appearance.v1";
+
+function loadAppearance(): MobileAppearancePrefs {
+  try {
+    const raw = localStorage.getItem(APPEARANCE_KEY);
+    if (!raw) return { theme: "obsidian", compactDensity: false, reducedMotion: false };
+    const p = JSON.parse(raw) as Partial<MobileAppearancePrefs>;
+    return {
+      theme: p.theme ?? "obsidian",
+      compactDensity: Boolean(p.compactDensity),
+      reducedMotion: Boolean(p.reducedMotion),
+    };
+  } catch {
+    return { theme: "obsidian", compactDensity: false, reducedMotion: false };
+  }
+}
+
+function MiniProgressBar() {
+  const telemetry = usePlaybackTelemetry();
+  const pct =
+    telemetry.durationSec > 0
+      ? Math.min(100, Math.max(0, (telemetry.positionSec / telemetry.durationSec) * 100))
+      : 0;
+  return (
+    <div className="absolute inset-x-0 bottom-0 h-[2px] bg-white/[0.08]">
+      <div
+        className="h-full bg-[#3B82F6] transition-[width] duration-150"
+        style={{ width: `${pct}%` }}
+      />
+    </div>
+  );
+}
+
+export function MobileShell(props: MobileShellProps) {
+  const [tab, setTab] = useState<MobileTab>("home");
+  const [routeStack, setRouteStack] = useState<MobileRoute[]>([{ kind: "home" }]);
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [vinylOpen, setVinylOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [appearance, setAppearance] = useState<MobileAppearancePrefs>(loadAppearance);
+
+  const currentRoute = routeStack[routeStack.length - 1] ?? { kind: "home" };
+
+  const pushRoute = (route: MobileRoute) => {
+    setRouteStack((prev) => [...prev, route]);
+  };
+
+  const popRoute = () => {
+    setRouteStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+  };
+
+  const switchTab = (next: MobileTab) => {
+    setTab(next);
+    const root: MobileRoute =
+      next === "home"
+        ? { kind: "home" }
+        : next === "search"
+          ? { kind: "search" }
+          : next === "library"
+            ? { kind: "library" }
+            : { kind: "tools" };
+    setRouteStack([root]);
+  };
+
+  // Detect soft keyboard via visualViewport so bottom dock doesn't cover inputs
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onResize = () => {
+      setKeyboardOpen(window.innerHeight - vv.height > 150);
+    };
+    vv.addEventListener("resize", onResize);
+    return () => vv.removeEventListener("resize", onResize);
+  }, []);
+
+  const updateAppearance = (next: MobileAppearancePrefs) => {
+    setAppearance(next);
+    try {
+      localStorage.setItem(APPEARANCE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const isCurrentLiked = useMemo(() => {
+    const id = props.playback.track?.id;
+    if (!id) return false;
+    return props.tracks.some((t) => t.song.id === id && t.liked);
+  }, [props.playback.track?.id, props.tracks]);
+
+  const userInitials = useMemo(() => {
+    const label =
+      props.firebaseUser?.displayName ||
+      props.authDiagnostics?.accountLabel ||
+      props.firebaseUser?.email ||
+      "SV";
+    return label
+      .split(/[\s@._-]+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0]?.toUpperCase() ?? "")
+      .join("") || "SV";
+  }, [props.firebaseUser, props.authDiagnostics?.accountLabel]);
+
+  const showMiniPlayer = Boolean(props.playback.track) && !keyboardOpen;
+
+  return (
+    <div
+      className={`sv-mobile-root flex min-h-[100dvh] w-full flex-col overflow-x-hidden ${
+        appearance.theme === "ocean"
+          ? "sv-theme-ocean"
+          : appearance.theme === "warm"
+            ? "sv-theme-warm"
+            : appearance.theme === "nocturne"
+              ? "sv-theme-nocturne"
+              : ""
+      } ${appearance.compactDensity ? "sv-density-compact" : ""} ${
+        appearance.reducedMotion ? "sv-reduced-motion" : ""
+      }`}
+    >
+      {/* Sticky Translucent Top Header */}
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/90 px-4 pb-2.5 pt-[calc(10px+env(safe-area-inset-top,0px))] backdrop-blur-md">
+        <button
+          type="button"
+          onClick={() => switchTab("home")}
+          className="flex min-h-[40px] items-center gap-2.5 text-left"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-[8px] bg-[#3B82F6]/15 text-[#3B82F6]">
+            <Disc3 className="h-5 w-5" />
+          </span>
+          <span className="text-[19px] font-bold tracking-tight text-[#F4F6F9]">
+            SanjeVibe
+          </span>
+        </button>
+
+        <div className="flex items-center gap-1">
+          <WhatsNewPopover currentVersion="1.2.0" />
+          <button
+            type="button"
+            aria-label="Account & Settings"
+            onClick={props.onOpenAuthModal}
+            className="flex h-10 w-10 items-center justify-center rounded-full"
+          >
+            <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#161E29] text-[12px] font-semibold text-[#F4F6F9]">
+              {userInitials}
+            </span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Scrollable Area */}
+      <main
+        className={`min-w-0 flex-1 overflow-y-auto ${
+          keyboardOpen
+            ? "pb-6"
+            : showMiniPlayer
+              ? "pb-[calc(148px+env(safe-area-inset-bottom,0px))]"
+              : "pb-[calc(80px+env(safe-area-inset-bottom,0px))]"
+        }`}
+      >
+        {props.playback.error && (
+          <div className="mx-4 mt-3 rounded-[10px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-[12px] text-[#FCA5A5]">
+            Playback error: {props.playback.error}
+          </div>
+        )}
+        {props.statusMessage && (
+          <button
+            type="button"
+            onClick={props.onClearStatus}
+            className="mx-4 mt-3 block w-[calc(100%-2rem)] rounded-[10px] border border-[#3B82F6]/30 bg-[#131922] px-3 py-2 text-left text-[12px] text-[#F4F6F9]"
+          >
+            {props.statusMessage}
+          </button>
+        )}
+
+        {currentRoute.kind === "home" && (
+          <MobileHome
+            tracks={props.tracks}
+            playlists={props.playlists}
+            featuredSelection={props.featuredSelection}
+            tasteProfile={props.tasteProfile}
+            homeSections={props.homeSections}
+            homeLoading={props.homeLoading}
+            onRefreshHomeTaste={props.onRefreshHomeTaste}
+            onPlaySong={props.onPlaySong}
+            onOpenPage={(page) => pushRoute({ kind: "page", page })}
+            onOpenPlaylist={(playlistId, title) =>
+              pushRoute({ kind: "playlist", playlistId, title })
+            }
+            onNavigate={(target) => {
+              if (target === "explore") pushRoute({ kind: "explore" });
+              else if (target === "liked") pushRoute({ kind: "liked" });
+              else if (target === "playlists") pushRoute({ kind: "playlists" });
+              else pushRoute({ kind: "downloads-storage" });
+            }}
+          />
+        )}
+
+        {currentRoute.kind === "explore" && (
+          <MobileExplore
+            onBack={popRoute}
+            onPlaySong={props.onPlaySong}
+            onOpenPage={(page) => pushRoute({ kind: "page", page })}
+          />
+        )}
+
+        {currentRoute.kind === "search" && (
+          <MobileSearch
+            initialQuery={currentRoute.initialQuery}
+            onPlaySong={props.onPlaySong}
+            onPlayNext={props.onPlayNext}
+            onAddToQueue={props.onAddToQueue}
+            onOpenPage={(page) => pushRoute({ kind: "page", page })}
+          />
+        )}
+
+        {currentRoute.kind === "library" && (
+          <MobileLibrary
+            tracks={props.tracks}
+            playlists={props.playlists}
+            onOpenLiked={() => pushRoute({ kind: "liked" })}
+            onOpenPlaylists={() => pushRoute({ kind: "playlists" })}
+            onOpenDownloads={() => pushRoute({ kind: "downloads-storage" })}
+            onOpenPlaylist={(playlistId, title) =>
+              pushRoute({ kind: "playlist", playlistId, title })
+            }
+            onCreatePlaylist={props.onCreatePlaylist}
+            onPlaySong={props.onPlaySong}
+          />
+        )}
+
+        {currentRoute.kind === "liked" && (
+          <MobileLikedSongs
+            tracks={props.tracks}
+            onBack={popRoute}
+            onPlaySong={props.onPlaySong}
+            onToggleLike={props.onToggleLike}
+          />
+        )}
+
+        {currentRoute.kind === "playlists" && (
+          <MobilePlaylists
+            playlists={props.playlists}
+            onBack={popRoute}
+            onOpenPlaylist={(playlistId, title) =>
+              pushRoute({ kind: "playlist", playlistId, title })
+            }
+            onCreatePlaylist={props.onCreatePlaylist}
+            onDeletePlaylist={props.onDeletePlaylist}
+          />
+        )}
+
+        {currentRoute.kind === "playlist" && (
+          <MobilePlaylistDetail
+            playlistId={currentRoute.playlistId}
+            playlists={props.playlists}
+            tracks={props.tracks}
+            onBack={popRoute}
+            onPlaySong={props.onPlaySong}
+            onAddToQueue={props.onAddToQueue}
+            onRefreshLibrary={props.onRefreshLibrary}
+          />
+        )}
+
+        {currentRoute.kind === "page" && (
+          <MobilePageDetail
+            pageRef={currentRoute.page}
+            onBack={popRoute}
+            onPlaySong={props.onPlaySong}
+            onAddToQueue={props.onAddToQueue}
+            onOpenPage={(page) => pushRoute({ kind: "page", page })}
+          />
+        )}
+
+        {currentRoute.kind === "tools" && (
+          <MobileTools
+            mixerConfig={props.mixerConfig}
+            tasteProfile={props.tasteProfile}
+            authDiagnostics={props.authDiagnostics}
+            firebaseUser={props.firebaseUser}
+            onNavigate={(r) => pushRoute(r)}
+            onOpenAuthModal={props.onOpenAuthModal}
+            onOpenCsvImport={props.onOpenCsvImport}
+            onResetAllSettings={props.onResetAllSettings}
+          />
+        )}
+
+        {currentRoute.kind === "audio-modes" && (
+          <MobileAudioModes
+            mixerConfig={props.mixerConfig}
+            onChangeMixer={props.onChangeMixer}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "custom-mixer" && (
+          <MobileCustomMixer
+            mixerConfig={props.mixerConfig}
+            studioPresets={props.studioPresets}
+            activePresetId={props.playback.activePresetId}
+            onChangeMixer={props.onChangeMixer}
+            onApplyStudioPreset={props.onApplyStudioPreset}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "automix" && (
+          <MobileAutomix
+            mixerConfig={props.mixerConfig}
+            djControls={props.djControls}
+            playback={props.playback}
+            onChangeMixer={props.onChangeMixer}
+            onChangeDj={props.onChangeDj}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "engineer" && (
+          <MobileEngineerStudio
+            params={props.engineerParams}
+            studioPresets={props.studioPresets}
+            activePresetId={props.playback.activePresetId}
+            hasPreviousNormalProfile={props.playback.hasPreviousNormalProfile}
+            onChangeParams={props.onChangeEngineer}
+            onApplyStudioPreset={props.onApplyStudioPreset}
+            onRevertToNormal={props.onRevertToNormal}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "audio-playback" && (
+          <MobileAudioPlayback
+            playback={props.playback}
+            mixerConfig={props.mixerConfig}
+            onVolumeChange={props.onVolumeChange}
+            onToggleAutoplay={props.onToggleAutoplaySimilar}
+            onChangeMixer={props.onChangeMixer}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "appearance" && (
+          <MobileAppearance
+            prefs={appearance}
+            onChangePrefs={updateAppearance}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "downloads-storage" && (
+          <MobileDownloadsStorage onBack={popRoute} />
+        )}
+
+        {currentRoute.kind === "performance" && (
+          <MobilePerformance onBack={popRoute} />
+        )}
+
+        {currentRoute.kind === "privacy" && (
+          <MobilePrivacy
+            authDiagnostics={props.authDiagnostics}
+            onOpenAuthModal={props.onOpenAuthModal}
+            onExportBackup={props.onExportBackup}
+            onImportBackup={props.onImportBackup}
+            onBack={popRoute}
+          />
+        )}
+
+        {currentRoute.kind === "about" && <MobileAbout onBack={popRoute} />}
+      </main>
+
+      {/* Floating 64px Mini-Player */}
+      {showMiniPlayer && props.playback.track && (
+        <div className="fixed inset-x-2.5 bottom-[calc(64px+env(safe-area-inset-bottom,0px)+6px)] z-40 h-16 overflow-hidden rounded-[14px] border border-white/[0.1] bg-[#161E29]/95 shadow-xl backdrop-blur-md">
+          <div className="flex h-full items-center gap-3 px-2.5">
+            <button
+              type="button"
+              onClick={() => setNowPlayingOpen(true)}
+              className="flex min-w-0 flex-1 items-center gap-3 text-left"
+            >
+              <ArtworkImage
+                src={props.playback.artworkUrl ?? props.playback.track.thumbnail}
+                videoId={props.playback.track.id}
+                alt={props.playback.track.title}
+                className="h-11 w-11 shrink-0 rounded-[8px] object-cover"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
+                  {props.playback.track.title}
+                </p>
+                <p className="truncate text-[12px] text-[#94A3B8]">
+                  {props.playback.track.artist}
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              aria-label={isCurrentLiked ? "Unlike" : "Like"}
+              onClick={() => props.playback.track && props.onToggleLike(props.playback.track)}
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+                isCurrentLiked ? "text-[#3B82F6]" : "text-[#94A3B8]"
+              }`}
+            >
+              <Heart className={`h-5 w-5 ${isCurrentLiked ? "fill-current" : ""}`} />
+            </button>
+            <button
+              type="button"
+              aria-label={props.playback.isPlaying ? "Pause" : "Play"}
+              onClick={props.onTogglePlay}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#F4F6F9] text-[#0B0F14]"
+            >
+              {props.playback.isPlaying ? (
+                <Pause className="h-5 w-5 fill-current" />
+              ) : (
+                <Play className="ml-0.5 h-5 w-5 fill-current" />
+              )}
+            </button>
+          </div>
+          <MiniProgressBar />
+        </div>
+      )}
+
+      {/* 4-Tab Bottom Navigation Bar */}
+      {!keyboardOpen && (
+        <nav
+          aria-label="Primary navigation"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.06] bg-[#0B0F14]/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-md"
+        >
+          <div className="grid h-16 grid-cols-4">
+            {(
+              [
+                { id: "home", label: "Home", icon: Home },
+                { id: "search", label: "Search", icon: Search },
+                { id: "library", label: "Library", icon: Library },
+                { id: "tools", label: "Tools", icon: SlidersHorizontal },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => {
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => switchTab(id)}
+                  className={`flex min-h-[44px] flex-col items-center justify-center gap-1 transition-colors ${
+                    active ? "text-[#3B82F6]" : "text-[#94A3B8]"
+                  }`}
+                >
+                  <Icon className="h-5 w-5" />
+                  <span className="text-[11px] font-medium">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
+
+      {/* Fullscreen Overlays */}
+      {nowPlayingOpen && (
+        <MobileNowPlaying
+          playback={props.playback}
+          isLiked={isCurrentLiked}
+          onClose={() => setNowPlayingOpen(false)}
+          onTogglePlay={props.onTogglePlay}
+          onNext={props.onNext}
+          onPrevious={props.onPrevious}
+          onSeek={props.onSeek}
+          onToggleLike={props.onToggleLike}
+          onToggleShuffle={props.onToggleShuffle}
+          onCycleRepeat={props.onCycleRepeat}
+          onOpenQueue={() => setQueueOpen(true)}
+          onOpenVinyl={() => setVinylOpen(true)}
+          onOpenMixer={() => {
+            setNowPlayingOpen(false);
+            setTab("tools");
+            setRouteStack([{ kind: "tools" }, { kind: "custom-mixer" }]);
+          }}
+        />
+      )}
+
+      {queueOpen && (
+        <MobileQueueSheet
+          playback={props.playback}
+          onClose={() => setQueueOpen(false)}
+          onToggleAutoplay={props.onToggleAutoplaySimilar}
+          onClearManualQueue={props.onClearManualQueue}
+          onRemoveManualQueueAt={props.onRemoveManualQueueAt}
+          onMoveManualQueue={props.onMoveManualQueue}
+          onRemoveUpNextAt={props.onRemoveUpNextAt}
+          onPlayQueueIndex={props.onPlayQueueIndex}
+        />
+      )}
+
+      {vinylOpen && (
+        <MobileVinylSheet
+          playback={props.playback}
+          onClose={() => setVinylOpen(false)}
+          onTogglePlay={props.onTogglePlay}
+        />
+      )}
+    </div>
+  );
+}

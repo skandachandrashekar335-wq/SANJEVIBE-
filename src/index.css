@@ -18,9 +18,9 @@
   --color-warning: #f59e0b;
   --color-error: #ef4444;
 
-  --font-display: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Manrope", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-editorial: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Inter", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 @layer base {
@@ -28,6 +28,7 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     background-color: #07080b;
     color: #f1f2f5;
     font-family: var(--font-sans);
@@ -103,4 +104,40 @@
 
 .font-display {
   font-family: var(--font-display);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Mobile Stitch theme tokens (< 768px) */
+.sv-mobile-root {
+  background-color: #0b0f14;
+  color: #f4f6f9;
+  font-family: "Inter", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+  line-height: 1.38;
+}
+.sv-mobile-root.sv-theme-ocean {
+  background-color: #071019;
+}
+.sv-mobile-root.sv-theme-warm {
+  background-color: #0f0d0b;
+}
+.sv-mobile-root.sv-theme-nocturne {
+  background-color: #07080b;
+}
+.sv-mobile-root.sv-density-compact button,
+.sv-mobile-root.sv-density-compact a {
+  letter-spacing: -0.005em;
+}
+.sv-mobile-root.sv-reduced-motion *,
+.sv-mobile-root.sv-reduced-motion *::before,
+.sv-mobile-root.sv-reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }
