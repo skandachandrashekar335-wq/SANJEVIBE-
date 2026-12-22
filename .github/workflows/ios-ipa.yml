@@ -1,0 +1,90 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build iOS (unsigned .ipa)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Initialize Tauri iOS project & link audio frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tauri ios init --ci
+          PLIST=$(find src-tauri/gen/apple -name "Info.plist" -maxdepth 3 | head -n 1)
+          if [ -n "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
+          fi
+          python3 - <<'PY'
+          import pathlib, re
+          pbx = next(pathlib.Path("src-tauri/gen/apple").rglob("project.pbxproj"))
+          txt = pbx.read_text(encoding="utf-8")
+          if "AudioToolbox" not in txt:
+              if "OTHER_LDFLAGS = (" in txt:
+                  txt = txt.replace(
+                      "OTHER_LDFLAGS = (",
+                      'OTHER_LDFLAGS = (\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AudioToolbox",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"CoreAudio",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AVFoundation",',
+                  )
+              else:
+                  txt = re.sub(
+                      r"(buildSettings = \{)",
+                      r'\1\n\t\t\t\tOTHER_LDFLAGS = (\n\t\t\t\t\t"$(inherited)",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AudioToolbox",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"CoreAudio",\n\t\t\t\t\t"-framework",\n\t\t\t\t\t"AVFoundation",\n\t\t\t\t);',
+                      txt,
+                  )
+              pbx.write_text(txt, encoding="utf-8")
+          print("Verified AudioToolbox in", pbx, "count=", txt.count("AudioToolbox"))
+          PY
+      - name: Build unsigned iOS archive & package .ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          mkdir -p artifacts
+          npx tauri ios build --ci --no-sign
+          IPA=$(find src-tauri/gen/apple -type f -name "*.ipa" | head -n 1 || true)
+          if [ -n "$IPA" ]; then
+            cp "$IPA" "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa"
+          else
+            APP=$(find src-tauri/gen/apple/build -type d -name "*.app" | head -n 1 || true)
+            if [ -z "$APP" ]; then
+              APP=$(find "${HOME}/Library/Developer/Xcode/DerivedData" -type d -path "*Release-iphoneos/*.app" | head -n 1 || true)
+            fi
+            if [ -z "$APP" ]; then
+              echo "No iOS .ipa or .app found after tauri ios build --ci --no-sign"
+              find src-tauri/gen/apple -maxdepth 5 || true
+              exit 1
+            fi
+            mkdir -p /tmp/ipa/Payload
+            cp -R "$APP" /tmp/ipa/Payload/
+            (cd /tmp/ipa && zip -r "${GITHUB_WORKSPACE}/artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" Payload)
+          fi
+          unzip -l "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" | grep -E "Payload/.*\.app/(Info\.plist|sanjevibe)"
+          ls -lh "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanjevibe-ios-unsigned
+          path: artifacts/SanjeVibe-v*-ios-unsigned.ipa

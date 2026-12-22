@@ -222,7 +222,7 @@ jobs:
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)
-    needs: security-check
+    needs: [security-check, release-macos]
     continue-on-error: true
     runs-on: macos-latest
     steps:
