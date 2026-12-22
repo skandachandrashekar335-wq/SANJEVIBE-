@@ -20,7 +20,7 @@
           "date": "2026-12-22",
           "localizedDescription": "v1.2.1 polish release: mobile card overflow fix, Devanagari-safe truncation, unified Android CI workflow, and versionCode 7. Experimental unsigned iOS build (requires SideStore / AltStore / Sideloadly).",
           "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.2.1/SanjeVibe-v1.2.1-ios-unsigned.ipa",
-          "size": 8176676
+          "size": 8176793
         }
       ]
     }
