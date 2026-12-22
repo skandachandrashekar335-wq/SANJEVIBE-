@@ -28,7 +28,6 @@ FORBIDDEN_PERMISSIONS = {
 
 SIGNING_IMPORTS = (
     "import java.util.Properties\n"
-    "import java.io.FileInputStream\n"
 )
 
 SIGNING_BLOCK = """
@@ -37,7 +36,7 @@ SIGNING_BLOCK = """
             val propsFile = rootProject.file("keystore.properties")
             require(propsFile.exists()) { "Missing keystore.properties for fail-closed release signing" }
             val props = Properties().apply {
-                FileInputStream(propsFile).use { load(it) }
+                java.io.FileInputStream(propsFile).use { stream -> load(stream) }
             }
             val storeFilePath = props.getProperty("storeFile")?.trim().orEmpty()
             val keyAliasVal = props.getProperty("keyAlias")?.trim().orEmpty()

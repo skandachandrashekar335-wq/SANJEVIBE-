@@ -77,6 +77,9 @@ jobs:
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$OUT"
           cp -R "$APP" "$STAGE/"
+          xattr -cr "$STAGE/SanjeVibe.app"
+          codesign --force --deep --sign - --timestamp=none "$STAGE/SanjeVibe.app"
+          codesign --verify --deep --strict --verbose=2 "$STAGE/SanjeVibe.app"
           ln -s /Applications "$STAGE/Applications"
           hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           hdiutil verify "$DMG"
