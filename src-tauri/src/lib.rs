@@ -935,6 +935,13 @@ async fn exclude_artist(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("SanjeVibe"),
+    );
+
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
@@ -947,6 +954,8 @@ pub fn run() {
         } else {
             "non-string panic payload".to_string()
         };
+        #[cfg(target_os = "android")]
+        log::error!("SanjeVibe panic at {loc}: {msg}");
         tracing::error!("SanjeVibe panic at {loc}: {msg}");
         eprintln!("SanjeVibe panic at {loc}: {msg}");
     }));

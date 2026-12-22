@@ -1,4 +1,9 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        // oboe-sys 0.6.1 compiles C++ without emitting c++abi (required for __cxa_pure_virtual on NDK r27).
+        println!("cargo:rustc-link-lib=c++_static");
+        println!("cargo:rustc-link-lib=c++abi");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         // CoreAudio / cpal on iOS requires explicit AudioToolbox, CoreAudio, and AVFoundation linkage.
         println!("cargo:rustc-link-lib=framework=AudioToolbox");

@@ -89,7 +89,8 @@ pub struct AudioEngine {
     atomics: Arc<SharedAtomics>,
     decoder_txs: [Sender<DecoderCmd>; 2],
     inner: Mutex<EngineInner>,
-    _host_shutdown: Option<Sender<()>>,
+    pending_host: Mutex<Option<(AudioCallbackProcessor, u32)>>,
+    host_shutdown: Mutex<Option<Sender<()>>>,
 }
 
 impl AudioEngine {
@@ -122,47 +123,16 @@ impl AudioEngine {
             chosen_rate as f64,
         ));
 
-        let host_shutdown = if open_device {
-            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-            let proc_owned = processor.take().unwrap();
-            let _ = std::thread::Builder::new()
-                .name("sanjevibe-cpal-host".into())
-                .spawn(move || {
-                    // Wait briefly on mobile so Activity/ndk-context finishes mounting before Oboe probes audio.
-                    #[cfg(target_os = "android")]
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-
-                    // Probe and open hardware audio strictly off the UI thread with panic isolation.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if let Some(device) = cpal::default_host().default_output_device() {
-                            if let Ok(default_cfg) = device.default_output_config() {
-                                let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
-                                preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
-                                let ch = (preferred_cfg.channels as usize).max(1);
-                                let proc_cell = std::cell::RefCell::new(proc_owned);
-                                if let Ok(stream) = device.build_output_stream(
-                                    &preferred_cfg,
-                                    move |data: &mut [f32], _| {
-                                        // Safety: cpal guarantees serialized callback execution on the audio thread
-                                        if let Ok(mut guard) = proc_cell.try_borrow_mut() {
-                                            guard.process_block(data, ch);
-                                        }
-                                    },
-                                    |err| {
-                                        tracing::warn!("cpal output stream error: {err}");
-                                    },
-                                    None,
-                                ) {
-                                    let _ = stream.play();
-                                    let _ = stop_rx.recv();
-                                }
-                            }
-                        }
-                    }));
-                });
-            Some(stop_tx)
+        let (pending_host, host_shutdown) = if open_device {
+            if cfg!(target_os = "android") {
+                // Defer Oboe/AAudio stream creation until first Play/Resume so cold launch never blocks or probes audio early.
+                (Some((processor.take().unwrap(), chosen_rate)), None)
+            } else {
+                let proc_owned = processor.take().unwrap();
+                (None, Some(Self::spawn_cpal_host(proc_owned, chosen_rate)))
+            }
         } else {
-            None
+            (None, None)
         };
 
         Self {
@@ -184,7 +154,51 @@ impl AudioEngine {
                 previous_normal_profile: None,
                 epochs: [0, 0],
             }),
-            _host_shutdown: host_shutdown,
+            pending_host: Mutex::new(pending_host),
+            host_shutdown: Mutex::new(host_shutdown),
+        }
+    }
+
+    fn spawn_cpal_host(proc_owned: AudioCallbackProcessor, chosen_rate: u32) -> Sender<()> {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("sanjevibe-cpal-host".into())
+            .spawn(move || {
+                // Probe and open hardware audio strictly off the UI thread with panic isolation.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(device) = cpal::default_host().default_output_device() {
+                        if let Ok(default_cfg) = device.default_output_config() {
+                            let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
+                            preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
+                            let ch = (preferred_cfg.channels as usize).max(1);
+                            let proc_cell = std::cell::RefCell::new(proc_owned);
+                            if let Ok(stream) = device.build_output_stream(
+                                &preferred_cfg,
+                                move |data: &mut [f32], _| {
+                                    // Safety: cpal guarantees serialized callback execution on the audio thread
+                                    if let Ok(mut guard) = proc_cell.try_borrow_mut() {
+                                        guard.process_block(data, ch);
+                                    }
+                                },
+                                |err| {
+                                    tracing::warn!("cpal output stream error: {err}");
+                                },
+                                None,
+                            ) {
+                                let _ = stream.play();
+                                let _ = stop_rx.recv();
+                            }
+                        }
+                    }
+                }));
+            });
+        stop_tx
+    }
+
+    fn ensure_host_started(&self) {
+        if let Some((proc_owned, chosen_rate)) = self.pending_host.lock().unwrap().take() {
+            let tx = Self::spawn_cpal_host(proc_owned, chosen_rate);
+            *self.host_shutdown.lock().unwrap() = Some(tx);
         }
     }
 
@@ -193,6 +207,7 @@ impl AudioEngine {
     }
 
     pub fn start_track(&self, prepared: &PreparedAudio, start_sec: f64) {
+        self.ensure_host_started();
         let mut inner = self.inner.lock().unwrap();
         inner.scheduled = None;
         inner.transition = None;
@@ -254,6 +269,7 @@ impl AudioEngine {
     }
 
     pub fn resume(&self) {
+        self.ensure_host_started();
         let mut inner = self.inner.lock().unwrap();
         if inner.decks[inner.active].song_id.is_none() {
             return;
