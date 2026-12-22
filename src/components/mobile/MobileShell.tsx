@@ -178,8 +178,8 @@ export function MobileShell(props: MobileShellProps) {
         appearance.reducedMotion ? "sv-reduced-motion" : ""
       }`}
     >
-      {/* Sticky Translucent Top Header — sits flush below native status bar (#0B0F14) */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/95 px-4 py-2.5 backdrop-blur-md">
+      {/* Sticky Translucent Top Header — single env(safe-area-inset-top) handles Android 15 edge-to-edge without doubling on Android 14 */}
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/95 px-4 pb-2.5 pt-[calc(10px+env(safe-area-inset-top,0px))] backdrop-blur-md">
         <button
           type="button"
           onClick={() => switchTab("home")}
