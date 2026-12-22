@@ -96,8 +96,8 @@ jobs:
             VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT_APK")
             echo "$VERIFY_OUT"
             echo "$VERIFY_OUT" | grep -q "Verifies"
-            echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
             echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+            echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
             echo "$VERIFY_OUT" | grep -q "38c0016798e014d5b4e7b099ef00716aa92d07f48ccee313af23235fe862d8c4"
             if echo "$VERIFY_OUT" | grep -qi "Android Debug"; then
               echo "::error::APK is signed with Android Debug key!"
