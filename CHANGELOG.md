@@ -2,6 +2,19 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.2.1] - 2026-12-22
+
+### Fixed
+- **Mobile 2-Column Card Overflow:** Added `min-w-0 overflow-hidden` and `w-full truncate leading-[1.4]` across all mobile 2-column card grids (`MobileHome.tsx`, `MobileLibrary.tsx`, `MobileDetailViews.tsx`, `MobileSearch.tsx`) so long titles/subtitles truncate cleanly inside card bounds at `320px`, `360px`, `390px`, and `430px` without clipping Devanagari matras.
+- **Unified Android CI Workflow:** Refactored `.github/workflows/release.yml` to invoke `.github/workflows/android-apk.yml` via `workflow_call` (single Android build + 16 KB + API 34/35 emulator verification per release tag) with Gradle caching and a transient retry safeguard, eliminating concurrent Maven Central HTTP `429` failures.
+- Bumped Android `versionCode` to `7` and version manifests to `1.2.1`.
+
+## [1.2.0] - 2026-12-22
+
+### Added
+- **Full Mobile UI (`< 768px`):** Implemented all 23 Stitch mobile screens under `src/components/mobile/` (`Home`, `Explore`, `Search`, `Library`, `Liked Songs`, `Playlists`, `Playlist/Album/Artist Detail`, `Now Playing`, `Queue`, `Vinyl Mode`, `Tools & Settings`, `Audio Modes`, `Custom Mixer`, `AutoMix`, `Engineer Studio`, `Audio & Playback`, `Appearance`, `Downloads & Storage`, `Performance`, `Privacy`, `About`) wired to real SanjeVibe state and Tauri IPC commands. Zero desktop (`>= 768px`) regressions.
+- **Android Emulator Smoke Gate:** Extracted `scripts/emulator-smoke-test.sh` for API 34 & API 35 launch/background/force-stop/relaunch verification with screenshot capture and logcat crash checks.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

@@ -335,15 +335,15 @@ export function MobileHome({
                 key={pl.id}
                 type="button"
                 onClick={() => onOpenPlaylist(pl.id, pl.name)}
-                className="flex flex-col rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
+                className="flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
               >
                 <div className="mb-2.5 flex aspect-square w-full items-center justify-center overflow-hidden rounded-[8px] bg-[#161E29] text-[#3B82F6]">
                   <ListMusic className="h-9 w-9 opacity-70" />
                 </div>
-                <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
+                <p className="w-full truncate text-[14px] font-semibold leading-[1.4] text-[#F4F6F9]">
                   {pl.name}
                 </p>
-                <p className="truncate text-[12px] tabular-nums text-[#94A3B8]">
+                <p className="w-full truncate text-[12px] leading-[1.4] tabular-nums text-[#94A3B8]">
                   Playlist · {pl.trackIds.length} tracks
                 </p>
               </button>
@@ -354,7 +354,7 @@ export function MobileHome({
                 key={`${p.kind}-${p.id}`}
                 type="button"
                 onClick={() => onOpenPage(p)}
-                className="flex flex-col rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
+                className="flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
               >
                 <div className="mb-2.5 aspect-square w-full overflow-hidden rounded-[8px] bg-[#161E29]">
                   <ArtworkImage
@@ -363,10 +363,10 @@ export function MobileHome({
                     className="h-full w-full object-cover"
                   />
                 </div>
-                <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
+                <p className="w-full truncate text-[14px] font-semibold leading-[1.4] text-[#F4F6F9]">
                   {p.title}
                 </p>
-                <p className="truncate text-[12px] text-[#94A3B8]">
+                <p className="w-full truncate text-[12px] leading-[1.4] text-[#94A3B8]">
                   {p.subtitle || p.kind}
                 </p>
               </button>
@@ -457,7 +457,7 @@ export function MobileExplore({
         key={`${item.page.kind}-${item.page.id}-${idx}`}
         type="button"
         onClick={() => onOpenPage(item.page)}
-        className="flex flex-col rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
+        className="flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left active:bg-[#161E29]"
       >
         <div className="mb-2 aspect-square w-full overflow-hidden rounded-[8px] bg-[#161E29]">
           <ArtworkImage
@@ -466,10 +466,10 @@ export function MobileExplore({
             className="h-full w-full object-cover"
           />
         </div>
-        <p className="truncate text-[13px] font-semibold text-[#F4F6F9]">
+        <p className="w-full truncate text-[13px] font-semibold leading-[1.4] text-[#F4F6F9]">
           {item.page.title}
         </p>
-        <p className="truncate text-[12px] text-[#94A3B8]">
+        <p className="w-full truncate text-[12px] leading-[1.4] text-[#94A3B8]">
           {item.page.subtitle || item.page.kind}
         </p>
       </button>

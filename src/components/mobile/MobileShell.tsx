@@ -187,7 +187,7 @@ export function MobileShell(props: MobileShellProps) {
         </button>
 
         <div className="flex items-center gap-1">
-          <WhatsNewPopover currentVersion="1.2.0" />
+          <WhatsNewPopover currentVersion="1.2.1" />
           <button
             type="button"
             aria-label="Account & Settings"

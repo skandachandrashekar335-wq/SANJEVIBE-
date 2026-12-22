@@ -406,20 +406,20 @@ export function MobilePlaylists({
         {playlists.map((pl) => (
           <div
             key={pl.id}
-            className="flex flex-col rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5"
+            className="flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5"
           >
             <button
               type="button"
               onClick={() => onOpenPlaylist(pl.id, pl.name)}
-              className="text-left"
+              className="w-full min-w-0 text-left"
             >
               <div className="mb-2 flex aspect-square w-full items-center justify-center rounded-[8px] bg-[#161E29] text-[#3B82F6]">
                 <ListMusic className="h-9 w-9 opacity-75" />
               </div>
-              <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
+              <p className="w-full truncate text-[14px] font-semibold leading-[1.4] text-[#F4F6F9]">
                 {pl.name}
               </p>
-              <p className="text-[12px] tabular-nums text-[#94A3B8]">
+              <p className="w-full truncate text-[12px] leading-[1.4] tabular-nums text-[#94A3B8]">
                 {pl.trackIds.length} tracks
               </p>
             </button>

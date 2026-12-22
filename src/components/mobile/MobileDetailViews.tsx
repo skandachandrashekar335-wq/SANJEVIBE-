@@ -373,7 +373,7 @@ export function MobilePageDetail({
                     key={`${item.page.id}-${i}`}
                     type="button"
                     onClick={() => onOpenPage(item.page)}
-                    className="flex flex-col rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left"
+                    className="flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-white/[0.06] bg-[#131922] p-2.5 text-left"
                   >
                     <div className="mb-2 aspect-square w-full overflow-hidden rounded-[8px] bg-[#161E29]">
                       <ArtworkImage
@@ -382,10 +382,10 @@ export function MobilePageDetail({
                         className="h-full w-full object-cover"
                       />
                     </div>
-                    <p className="truncate text-[13px] font-semibold text-[#F4F6F9]">
+                    <p className="w-full truncate text-[13px] font-semibold leading-[1.4] text-[#F4F6F9]">
                       {item.page.title}
                     </p>
-                    <p className="truncate text-[12px] text-[#94A3B8]">
+                    <p className="w-full truncate text-[12px] leading-[1.4] text-[#94A3B8]">
                       {item.page.subtitle || item.page.kind}
                     </p>
                   </button>

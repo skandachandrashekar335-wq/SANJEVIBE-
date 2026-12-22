@@ -443,10 +443,10 @@ export function MobileSearch({
                   void runSearch(c.query, "all");
                 }}
                 style={{ backgroundColor: c.tint }}
-                className="flex min-h-[76px] flex-col justify-between rounded-[12px] border border-white/[0.06] p-3 text-left active:opacity-85"
+                className="flex min-h-[76px] min-w-0 flex-col justify-between overflow-hidden rounded-[12px] border border-white/[0.06] p-3 text-left active:opacity-85"
               >
-                <p className="text-[15px] font-bold text-[#F4F6F9]">{c.label}</p>
-                <p className="text-[12px] text-[#94A3B8]">{c.sub}</p>
+                <p className="w-full truncate text-[15px] font-bold leading-[1.4] text-[#F4F6F9]">{c.label}</p>
+                <p className="w-full truncate text-[12px] leading-[1.4] text-[#94A3B8]">{c.sub}</p>
               </button>
             ))}
           </div>
