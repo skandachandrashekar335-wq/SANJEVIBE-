@@ -12,6 +12,17 @@ echo "Installing ${APK} on API ${API_LEVEL} emulator..."
 adb install -r "${APK}"
 adb logcat -c
 
+dump_evidence() {
+  adb exec-out screencap -p > "emulator-api-${API_LEVEL}.png" || true
+  adb logcat -b crash -d > "crash-api-${API_LEVEL}.log" || true
+  adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLinkError|SIGABRT|SIGSEGV|FORTIFY|panicked at|SanjeVibe|tauri|wry" > "filtered-api-${API_LEVEL}.log" || true
+  echo "=== Crash Buffer ==="
+  cat "crash-api-${API_LEVEL}.log" || true
+  echo "=== Filtered Logcat (tail 80) ==="
+  tail -n 80 "filtered-api-${API_LEVEL}.log" || true
+}
+trap dump_evidence EXIT
+
 # 1. Cold launch & 15s stability check
 adb shell am start -W -n com.sanjevibe.app/.MainActivity
 sleep 15
@@ -37,16 +48,9 @@ PID3="$(adb shell pidof com.sanjevibe.app || true)"
 echo "Cold relaunch PID: ${PID3}"
 test -n "${PID3}"
 
-# 4. Screenshot capture
-adb exec-out screencap -p > "emulator-api-${API_LEVEL}.png"
-
-# 5. Crash & panic logcat gate
-adb logcat -b crash -d > "crash-api-${API_LEVEL}.log" || true
-adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLinkError|SIGABRT|SIGSEGV|FORTIFY|panicked at|SanjeVibe|tauri|wry" > "filtered-api-${API_LEVEL}.log" || true
-echo "=== Crash Buffer ==="
-cat "crash-api-${API_LEVEL}.log"
-echo "=== Filtered Logcat (tail 80) ==="
-tail -n 80 "filtered-api-${API_LEVEL}.log"
+# 4. Capture & validate evidence
+dump_evidence
+trap - EXIT
 if grep -qE "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at" "crash-api-${API_LEVEL}.log" "filtered-api-${API_LEVEL}.log"; then
   echo "::error::Crash or Rust panic detected in Android emulator logcat!"
   exit 1
