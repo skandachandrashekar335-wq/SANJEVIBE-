@@ -189,19 +189,17 @@ jobs:
             exit 1
           fi
           OUT="artifacts/SanjeVibe-v${VERSION}-android.apk"
-          if ! "${BUILD_TOOLS}/zipalign" -c -v 4 "$APK" >/dev/null 2>&1; then
-            "${BUILD_TOOLS}/zipalign" -p -f 4 "$APK" "$OUT"
-            "${BUILD_TOOLS}/apksigner" sign \
-              --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
-              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
-              --ks-pass "pass:${ANDROID_KEY_PASSWORD}" \
-              --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              "$OUT"
-          else
-            cp "$APK" "$OUT"
-          fi
+          "${BUILD_TOOLS}/zipalign" -p -f 4 "$APK" "$OUT"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --ks-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "$OUT"
+          "${BUILD_TOOLS}/zipalign" -c -v 4 "$OUT" >/dev/null
           VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT")
           echo "$VERIFY_OUT"
           echo "$VERIFY_OUT" | grep -q "Verifies"
