@@ -41,6 +41,8 @@ cookies*.txt
 *cookies*
 *cookie*.json
 *auth*.json
+google-services.json
+**/google-services.json
 
 # OS / Editor
 .DS_Store

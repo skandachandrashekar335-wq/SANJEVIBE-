@@ -2,16 +2,11 @@
 // Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
 
 import {
-  CheckCircle2,
-  ChevronDown,
-  LogOut,
-  RefreshCw,
   Search,
-  Shield,
-  Trash2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AuthModal } from "./components/AuthModal";
 import { CsvImportModal } from "./components/CsvImportModal";
 import { EngineerModeView } from "./components/EngineerModeView";
 import { LyricsDrawer } from "./components/LyricsDrawer";
@@ -37,7 +32,6 @@ import {
 } from "./lib/defaults";
 import {
   completeFirebaseRedirect,
-  deleteCloudTaste,
   pullTasteFromCloud,
   pushTasteToCloud,
   signInWithGoogleFirebase,
@@ -49,6 +43,7 @@ import {
   getLatestTelemetry,
   publishPlaybackTelemetry,
 } from "./lib/playback-store";
+import { mergeTastePreferences } from "./lib/taste-sync";
 import {
   publishDownloadProgress,
   removeDownloadFromStore,
@@ -196,11 +191,7 @@ export default function App() {
   const [firebaseSigningIn, setFirebaseSigningIn] = useState(false);
   const [tasteSyncing, setTasteSyncing] = useState(false);
   const [lastTasteSyncAt, setLastTasteSyncAt] = useState<string | null>(null);
-  const [authSigningIn, setAuthSigningIn] = useState(false);
-  const [ytImporting, setYtImporting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [showAdvancedAuth, setShowAdvancedAuth] = useState(false);
-  const [cookieDraft, setCookieDraft] = useState("");
   const authCancelRef = useRef(0);
   const [featuredSelection, setFeaturedSelection] =
     useState<FeaturedSelection | null>(null);
@@ -352,7 +343,6 @@ export default function App() {
       if (pList.length > 0) setPresets(pList);
       setAuthState(auth);
       setAuthDiagnostics(diag);
-      setCookieDraft(auth.cookie ?? "");
       await refreshAudioState();
     } catch {
       // Non-fatal during initial mount
@@ -407,9 +397,37 @@ export default function App() {
           const summary = await sanjeVibeApi.importBackupJson(remote.backupJson);
           importedMsg = `Merged ${summary.songsImported} tracks & ${summary.playlistsImported} playlists. `;
         }
-        // 2. Push combined local taste snapshot back to Firestore (music taste only)
+        // 2. Bidirectional merge of TastePreferences (languages, era, lockAutoplayLanguage)
+        const localPrefs = await sanjeVibeApi.getTastePreferences();
+        let remotePrefs = null;
+        if (remote?.tastePreferencesJson) {
+          try {
+            remotePrefs = JSON.parse(remote.tastePreferencesJson);
+          } catch {
+            remotePrefs = null;
+          }
+        }
+        let localPrefsUpdatedAt = lastTasteSyncAt;
+        try {
+          const savedTs = localStorage.getItem("sanjevibe.tastePrefsUpdatedAt.v1");
+          if (savedTs) localPrefsUpdatedAt = savedTs;
+        } catch {
+          // ignore storage errors
+        }
+        const mergedPrefs = mergeTastePreferences(
+          localPrefs,
+          remotePrefs,
+          localPrefsUpdatedAt,
+          remote?.updatedAt ?? null
+        );
+        await sanjeVibeApi.setTastePreferences(mergedPrefs);
+        // 3. Push combined local taste snapshot + merged preferences back to Firestore
         const localJson = await sanjeVibeApi.exportBackupJson();
-        const saved = await pushTasteToCloud(user.uid, localJson);
+        const saved = await pushTasteToCloud(
+          user.uid,
+          localJson,
+          JSON.stringify(mergedPrefs)
+        );
         setLastTasteSyncAt(saved.updatedAt);
         setStatusMessage(
           `${importedMsg}Synced ${saved.likedCount} liked songs, ${saved.trackCount} tracks, and ${saved.playlistCount} playlists for ${user.email ?? "your Gmail"}.`
@@ -422,7 +440,7 @@ export default function App() {
         setTasteSyncing(false);
       }
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   useEffect(() => {
@@ -464,7 +482,6 @@ export default function App() {
       void sanjeVibeApi
         .onAuthUpdated((nextAuth) => {
           setAuthState(nextAuth);
-          setAuthSigningIn(false);
           setAuthError(null);
           setAuthModalOpen(false);
           setStatusMessage("Connected YouTube Music session locally — syncing your Home feed...");
@@ -533,7 +550,7 @@ export default function App() {
     (name: string) => {
       void sanjeVibeApi.createPlaylist(name, []).then(() => refreshLibrary());
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -543,7 +560,7 @@ export default function App() {
         return refreshLibrary();
       });
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleRenamePlaylist = useCallback(
@@ -559,7 +576,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleRemoveFromPlaylist = useCallback(
@@ -575,7 +592,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleOpenExternalDisplay = useCallback(() => {
@@ -621,7 +638,7 @@ export default function App() {
     (song: Song) => {
       void sanjeVibeApi.toggleLike(song).then(() => refreshLibrary());
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleRemoveDownload = useCallback(
@@ -637,7 +654,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleDownloadOffline = useCallback(
@@ -1020,7 +1037,7 @@ export default function App() {
         void refreshLibrary();
       });
     },
-    [refreshLibrary]
+    [lastTasteSyncAt, refreshLibrary]
   );
 
   const handleResetAllSettings = useCallback(() => {
@@ -1215,6 +1232,73 @@ export default function App() {
             }}
           />
         )}
+        <AuthModal
+          open={authModalOpen}
+          firebaseUser={firebaseUser}
+          firebaseSigningIn={firebaseSigningIn}
+          tasteSyncing={tasteSyncing}
+          lastTasteSyncAt={lastTasteSyncAt}
+          authError={authError}
+          isTauri={isTauriRuntime()}
+          onClose={() => {
+            authCancelRef.current += 1;
+            setAuthModalOpen(false);
+            setAuthError(null);
+            setFirebaseSigningIn(false);
+          }}
+          onSignInGoogle={() => {
+            setAuthError(null);
+            setFirebaseSigningIn(true);
+            const token = ++authCancelRef.current;
+            const timeout = new Promise<never>((_, reject) => {
+              window.setTimeout(
+                () =>
+                  reject(
+                    new Error(
+                      "Google sign-in timed out after 60s. Ensure Firebase Auth is configured for this app."
+                    )
+                  ),
+                60_000
+              );
+            });
+            void Promise.race([signInWithGoogleFirebase(), timeout])
+              .then(async (user) => {
+                if (authCancelRef.current !== token) return;
+                if (!user) {
+                  setAuthError(
+                    "Redirecting for Google sign-in… If blocked inside the app WebView, complete Firebase Android/Deep-Link setup."
+                  );
+                  return;
+                }
+                setFirebaseUser(user);
+                await syncMusicTasteWithCloud(user);
+              })
+              .catch((e: unknown) => {
+                if (authCancelRef.current === token) {
+                  setAuthError(e instanceof Error ? e.message : String(e));
+                }
+              })
+              .finally(() => {
+                if (authCancelRef.current === token) {
+                  setFirebaseSigningIn(false);
+                }
+              });
+          }}
+          onCancelSignIn={() => {
+            authCancelRef.current += 1;
+            setFirebaseSigningIn(false);
+            setAuthError("Sign-in cancelled.");
+          }}
+          onSignOut={() => {
+            void signOutFirebase().then(() => {
+              setLastTasteSyncAt(null);
+              setStatusMessage("Signed out of SanjeVibe.");
+            });
+          }}
+          onSyncNow={() => {
+            if (firebaseUser) void syncMusicTasteWithCloud(firebaseUser);
+          }}
+        />
       </>
     );
   }
@@ -1276,7 +1360,7 @@ export default function App() {
                   className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
                 />
               </form>
-              <WhatsNewPopover currentVersion="1.3.0" />
+              <WhatsNewPopover currentVersion="1.4.0" />
             </div>
           </header>
 
@@ -1509,393 +1593,73 @@ export default function App() {
         </div>
       )}
 
-      {authModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="auth-dialog-title"
-        >
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[12px] border border-[#272D38] bg-[#12151C] p-6 shadow-2xl">
-            <div className="flex items-start justify-between gap-3 border-b border-[#272D38] pb-4">
-              <div className="flex items-center gap-3">
-                <img
-                  src="/logo.png"
-                  alt="SanjeVibe"
-                  className="h-10 w-10 rounded-full object-cover ring-1 ring-[#272D38]"
-                />
-                <div>
-                  <h2
-                    id="auth-dialog-title"
-                    className="font-display text-base font-semibold text-[#F1F2F5]"
-                  >
-                    YouTube Music Account Sync
-                  </h2>
-                  <p className="text-xs text-[#9299A6]">
-                    {authDiagnostics?.isSignedIn && authDiagnostics.sessionValid
-                      ? "YT Music Connected — pulling your real account data"
-                      : "Guest Mode — Not Synced"}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  authCancelRef.current += 1;
-                  setAuthModalOpen(false);
-                  setAuthError(null);
-                  setAuthSigningIn(false);
-                  setFirebaseSigningIn(false);
-                }}
-                aria-label="Close sign-in dialog"
-                className="rounded p-1 text-[#9299A6] hover:bg-[#191E28] hover:text-[#F1F2F5]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {/* Honest privacy disclosure */}
-            <div className="mt-4 flex items-start gap-2.5 rounded-[8px] border border-[#22C55E]/25 bg-[#22C55E]/5 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[#D1D5DB]">
-              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#22C55E]" />
-              <div>
-                <div className="font-semibold text-[#F1F2F5]">
-                  Stored Strictly in OS Keychain — Zero Tracking
-                </div>
-                <p className="mt-0.5 text-[#9299A6]">
-                  Cookies stay strictly inside your macOS Keychain (never logged,
-                  never stored in plaintext SQLite). Only your YouTube Music
-                  history, likes, and playlists are fetched directly from
-                  InnerTube.
-                </p>
-              </div>
-            </div>
-
-            {/* PRIMARY: YouTube Music Session Import + Live Validation */}
-            <div className="mt-4 space-y-3">
-              {authDiagnostics?.isSignedIn && authDiagnostics.sessionValid ? (
-                <div className="space-y-3 rounded-[8px] border border-[#22C55E]/35 bg-[#22C55E]/10 p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <CheckCircle2 className="h-4 w-4 text-[#22C55E]" />
-                      <span className="text-sm font-semibold text-[#F1F2F5]">
-                        YT Music Connected
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void sanjeVibeApi.clearAuthState().then(() => {
-                          setCookieDraft("");
-                          setStatusMessage("Disconnected YouTube Music session.");
-                          return refreshLibrary();
-                        });
-                      }}
-                      className="text-xs font-medium text-[#FCA5A5] hover:underline"
-                    >
-                      Disconnect
-                    </button>
-                  </div>
-                  <p className="text-xs tabular-nums text-[#D1D5DB]">
-                    {authDiagnostics.historyCount} history ·{" "}
-                    {authDiagnostics.likedSongsCount} liked songs ·{" "}
-                    {authDiagnostics.likedPlaylistsCount} playlist items pulled
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void refreshTasteSelection(true)}
-                    className="inline-flex items-center gap-1.5 rounded-[5px] bg-[#269FD6] px-3 py-1.5 text-xs font-semibold text-[#07080B] hover:opacity-90"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Re-Sync Home &amp; Explore Now
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-3 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-3.5">
-                  <div>
-                    <h3 className="text-xs font-semibold text-[#F1F2F5]">
-                      Import YouTube Music Session (Recommended)
-                    </h3>
-                    <p className="mt-1 text-[11px] leading-relaxed text-[#9299A6]">
-                      Google often blocks OAuth inside embedded app windows. Open{" "}
-                      <code className="text-[#269FD6]">music.youtube.com</code>{" "}
-                      in Chrome/Safari → DevTools → Network → copy a{" "}
-                      <code className="text-[#269FD6]">Cookie</code> header (or
-                      Netscape <code className="text-[#269FD6]">cookies.txt</code>
-                      ) and paste below:
-                    </p>
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={cookieDraft}
-                    onChange={(e) => setCookieDraft(e.target.value)}
-                    placeholder="Paste Cookie header (SID=...; SAPISID=...; __Secure-3PAPISID=...) OR Netscape cookies.txt"
-                    className="w-full rounded-[6px] border border-[#272D38] bg-[#07080B] p-2.5 text-[11px] text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={ytImporting || !isTauriRuntime() || !cookieDraft.trim()}
-                      onClick={() => {
-                        setAuthError(null);
-                        setYtImporting(true);
-                        void sanjeVibeApi
-                          .importYtmusicSession(cookieDraft)
-                          .then(async (payload) => {
-                            setFeaturedSelection(payload.featured);
-                            setHomeSectionsSynced(payload.sections);
-                            setAuthDiagnostics(payload.diagnostics);
-                            if (payload.diagnostics.sessionValid) {
-                              setCookieDraft("");
-                              setAuthModalOpen(false);
-                              setStatusMessage(
-                                `YT Music Connected — ${payload.diagnostics.historyCount} history, ${payload.diagnostics.likedSongsCount} likes synced.`
-                              );
-                            } else {
-                              setAuthError(
-                                payload.diagnostics.lastError ??
-                                  "Imported session returned a logged-out response. Export fresh cookies from music.youtube.com."
-                              );
-                            }
-                            await refreshLibrary();
-                          })
-                          .catch((e: unknown) => {
-                            setAuthError(e instanceof Error ? e.message : String(e));
-                          })
-                          .finally(() => {
-                            setYtImporting(false);
-                          });
-                      }}
-                      className="flex-1 rounded-[6px] bg-[#269FD6] px-4 py-2 text-xs font-semibold text-[#07080B] transition-opacity hover:opacity-90 disabled:opacity-50"
-                    >
-                      {ytImporting
-                        ? "Validating in OS Keychain…"
-                        : "Import YouTube Music Session"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!isTauriRuntime()}
-                      onClick={() => {
-                        setAuthError(null);
-                        setAuthSigningIn(true);
-                        const token = ++authCancelRef.current;
-                        const timer = window.setTimeout(() => {
-                          if (authCancelRef.current === token) {
-                            setAuthSigningIn(false);
-                            setAuthError(
-                              "Login window timed out after 60s. Google may block embedded WebView OAuth — use Import YouTube Music Session above."
-                            );
-                          }
-                        }, 60_000);
-                        void sanjeVibeApi
-                          .openGoogleSignIn()
-                          .catch((e: unknown) => {
-                            window.clearTimeout(timer);
-                            if (authCancelRef.current === token) {
-                              setAuthSigningIn(false);
-                              setAuthError(e instanceof Error ? e.message : String(e));
-                            }
-                          });
-                      }}
-                      className="rounded-[6px] border border-[#272D38] bg-[#191E28] px-3 py-2 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
-                    >
-                      {authSigningIn ? "Waiting…" : "Browser Window"}
-                    </button>
-                  </div>
-                  {authSigningIn && (
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAuthError(null);
-                          void sanjeVibeApi
-                            .completeGoogleSignIn()
-                            .then((next) => {
-                              setAuthState(next);
-                              setAuthSigningIn(false);
-                              return refreshLibrary();
-                            })
-                            .catch((e: unknown) =>
-                              setAuthError(e instanceof Error ? e.message : String(e))
-                            );
-                        }}
-                        className="flex-1 rounded-[5px] border border-[#269FD6]/50 bg-[#202633] py-1.5 text-xs font-medium text-[#269FD6]"
-                      >
-                        I&apos;ve signed in — Sync Now
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          authCancelRef.current += 1;
-                          setAuthSigningIn(false);
-                        }}
-                        className="rounded-[5px] border border-[#272D38] px-3 py-1.5 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {authError && (
-                <div className="rounded-[6px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-xs text-[#FCA5A5]">
-                  {authError}
-                </div>
-              )}
-
-              {/* SECONDARY: Optional Firebase Gmail Cloud Backup (with 60s timeout + Cancel) */}
-              <div className="border-t border-[#272D38] pt-3">
-                <button
-                  type="button"
-                  onClick={() => setShowAdvancedAuth((v) => !v)}
-                  className="flex w-full items-center justify-between text-xs text-[#626B79] hover:text-[#9299A6]"
-                >
-                  <span>
-                    Optional: Gmail Cloud Taste Backup (
-                    {firebaseUser ? firebaseUser.email ?? "Connected" : "Off"})
-                  </span>
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${
-                      showAdvancedAuth ? "rotate-180" : ""
-                    }`}
-                  />
-                </button>
-                {showAdvancedAuth && (
-                  <div className="mt-3 space-y-2.5">
-                    {firebaseUser ? (
-                      <div className="space-y-2.5">
-                        <div className="flex items-center gap-3 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-medium text-[#F1F2F5]">
-                              {firebaseUser.displayName ?? "Google Account"}
-                            </div>
-                            <div className="truncate text-[11px] text-[#9299A6]">
-                              {firebaseUser.email}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void signOutFirebase().then(() => {
-                                setLastTasteSyncAt(null);
-                                setStatusMessage("Signed out of Gmail cloud backup.");
-                              });
-                            }}
-                            className="inline-flex items-center gap-1 rounded-[5px] border border-[#272D38] bg-[#191E28] px-2.5 py-1 text-[11px] text-[#F1F2F5] hover:border-[#EF4444]/50"
-                          >
-                            <LogOut className="h-3 w-3" />
-                            Sign Out
-                          </button>
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            disabled={tasteSyncing || !isTauriRuntime()}
-                            onClick={() => void syncMusicTasteWithCloud(firebaseUser)}
-                            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-[5px] border border-[#272D38] bg-[#191E28] px-3 py-1.5 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
-                          >
-                            <RefreshCw
-                              className={`h-3.5 w-3.5 ${tasteSyncing ? "animate-spin" : ""}`}
-                            />
-                            {tasteSyncing ? "Syncing…" : "Sync Cloud Backup"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAuthError(null);
-                              void deleteCloudTaste(firebaseUser.uid)
-                                .then(() => {
-                                  setLastTasteSyncAt(null);
-                                  setStatusMessage(
-                                    "Deleted your synced music taste copy from the cloud."
-                                  );
-                                })
-                                .catch((e: unknown) =>
-                                  setAuthError(
-                                    e instanceof Error ? e.message : String(e)
-                                  )
-                                );
-                            }}
-                            className="inline-flex items-center gap-1 rounded-[5px] border border-[#272D38] px-2.5 py-1.5 text-xs text-[#9299A6] hover:text-[#FCA5A5]"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={firebaseSigningIn}
-                          onClick={() => {
-                            setAuthError(null);
-                            setFirebaseSigningIn(true);
-                            const token = ++authCancelRef.current;
-                            const timeout = new Promise<never>((_, reject) => {
-                              window.setTimeout(
-                                () =>
-                                  reject(
-                                    new Error(
-                                      "Google sign-in timed out after 60s. Use Import YouTube Music Session above instead."
-                                    )
-                                  ),
-                                60_000
-                              );
-                            });
-                            void Promise.race([signInWithGoogleFirebase(), timeout])
-                              .then(async (user) => {
-                                if (authCancelRef.current !== token) return;
-                                if (!user) {
-                                  setAuthError(
-                                    "Embedded WebView redirected instead of returning a session. Use Import YouTube Music Session above."
-                                  );
-                                  return;
-                                }
-                                setFirebaseUser(user);
-                                await syncMusicTasteWithCloud(user);
-                              })
-                              .catch((e: unknown) => {
-                                if (authCancelRef.current === token) {
-                                  setAuthError(
-                                    e instanceof Error ? e.message : String(e)
-                                  );
-                                }
-                              })
-                              .finally(() => {
-                                if (authCancelRef.current === token) {
-                                  setFirebaseSigningIn(false);
-                                }
-                              });
-                          }}
-                          className="flex flex-1 items-center justify-center gap-2 rounded-[6px] border border-[#272D38] bg-[#191E28] px-4 py-2 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
-                        >
-                          {firebaseSigningIn
-                            ? "Signing in with Google… (60s max)"
-                            : "Continue with Google (Cloud Backup)"}
-                        </button>
-                        {firebaseSigningIn && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              authCancelRef.current += 1;
-                              setFirebaseSigningIn(false);
-                              setAuthError("Sign-in cancelled.");
-                            }}
-                            className="rounded-[6px] border border-[#272D38] px-3 py-2 text-xs text-[#9299A6] hover:text-[#F1F2F5]"
-                          >
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <AuthModal
+        open={authModalOpen}
+        firebaseUser={firebaseUser}
+        firebaseSigningIn={firebaseSigningIn}
+        tasteSyncing={tasteSyncing}
+        lastTasteSyncAt={lastTasteSyncAt}
+        authError={authError}
+        isTauri={isTauriRuntime()}
+        onClose={() => {
+          authCancelRef.current += 1;
+          setAuthModalOpen(false);
+          setAuthError(null);
+          setFirebaseSigningIn(false);
+        }}
+        onSignInGoogle={() => {
+          setAuthError(null);
+          setFirebaseSigningIn(true);
+          const token = ++authCancelRef.current;
+          const timeout = new Promise<never>((_, reject) => {
+            window.setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    "Google sign-in timed out after 60s. Ensure Firebase Auth is configured for this app."
+                  )
+                ),
+              60_000
+            );
+          });
+          void Promise.race([signInWithGoogleFirebase(), timeout])
+            .then(async (user) => {
+              if (authCancelRef.current !== token) return;
+              if (!user) {
+                setAuthError(
+                  "Redirecting for Google sign-in… If blocked inside the app WebView, complete Firebase Android/Deep-Link setup."
+                );
+                return;
+              }
+              setFirebaseUser(user);
+              await syncMusicTasteWithCloud(user);
+            })
+            .catch((e: unknown) => {
+              if (authCancelRef.current === token) {
+                setAuthError(e instanceof Error ? e.message : String(e));
+              }
+            })
+            .finally(() => {
+              if (authCancelRef.current === token) {
+                setFirebaseSigningIn(false);
+              }
+            });
+        }}
+        onCancelSignIn={() => {
+          authCancelRef.current += 1;
+          setFirebaseSigningIn(false);
+          setAuthError("Sign-in cancelled.");
+        }}
+        onSignOut={() => {
+          void signOutFirebase().then(() => {
+            setLastTasteSyncAt(null);
+            setStatusMessage("Signed out of SanjeVibe.");
+          });
+        }}
+        onSyncNow={() => {
+          if (firebaseUser) void syncMusicTasteWithCloud(firebaseUser);
+        }}
+      />
     </div>
   );
 }

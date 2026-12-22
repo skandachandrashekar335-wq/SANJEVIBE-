@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build and publish (e.g. v1.0.0)"
         required: true
-        default: "v1.3.0"
+        default: "v1.4.0"
         type: string
 
 permissions:
@@ -64,6 +64,9 @@ jobs:
           workspaces: ". -> target"
       - run: npm ci
       - name: Build macOS .app bundle
+        env:
+          DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
+          DESKTOP_OAUTH_CLIENT_SECRET: ${{ secrets.DESKTOP_OAUTH_CLIENT_SECRET }}
         run: npx tauri build --target aarch64-apple-darwin --bundles app
       - name: Package & verify macOS DMG (bypasses Finder AppleScript -10006)
         shell: bash
@@ -105,7 +108,10 @@ jobs:
         with:
           workspaces: ". -> target"
       - run: npm ci
-      - run: npx tauri build --bundles msi,nsis
+      - env:
+          DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
+          DESKTOP_OAUTH_CLIENT_SECRET: ${{ secrets.DESKTOP_OAUTH_CLIENT_SECRET }}
+        run: npx tauri build --bundles msi,nsis
       - uses: actions/upload-artifact@v4
         with:
           name: sanjevibe-windows
@@ -120,7 +126,7 @@ jobs:
     secrets: inherit
     with:
       tag: ${{ inputs.tag || github.ref_name }}
-      version_code: 8
+      version_code: 9
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)

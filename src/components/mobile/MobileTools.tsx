@@ -86,6 +86,11 @@ export function MobileTools({
 
   const updateTastePrefs = (next: TastePreferences) => {
     setTastePrefs(next);
+    try {
+      localStorage.setItem("sanjevibe.tastePrefsUpdatedAt.v1", new Date().toISOString());
+    } catch {
+      // ignore storage errors
+    }
     if (!isTauriRuntime()) return;
     void sanjeVibeApi.setTastePreferences(next).catch(() => {});
   };

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
 
+#[cfg(desktop)]
+mod desktop_oauth;
 mod media_controls;
 
 use sanjevibe_core::models::{
@@ -401,6 +403,18 @@ async fn complete_google_signin(
     {
         let _ = (app, state);
         Err("Google sign-in window is currently supported on desktop targets only.".into())
+    }
+}
+
+#[tauri::command]
+async fn desktop_google_sign_in() -> Result<String, String> {
+    #[cfg(desktop)]
+    {
+        desktop_oauth::run_desktop_google_oauth().await
+    }
+    #[cfg(not(desktop))]
+    {
+        Err("Desktop loopback OAuth is only available on macOS, Windows, and Linux.".into())
     }
 }
 
@@ -1068,6 +1082,7 @@ pub fn run() {
             clear_auth_state,
             open_google_signin,
             complete_google_signin,
+            desktop_google_sign_in,
             fetch_lyrics,
             search_lyrics_manual,
             play_song,

@@ -6,24 +6,24 @@ on:
       tag:
         description: "Release tag (e.g. v1.2.1)"
         required: false
-        default: "v1.3.0"
+        default: "v1.4.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 8
+        default: 9
         type: number
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.3.0)"
+        description: "Release tag (e.g. v1.4.0)"
         required: true
-        default: "v1.3.0"
+        default: "v1.4.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 8
+        default: 9
         type: number
 
 permissions:
@@ -67,10 +67,15 @@ jobs:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
           if [ -z "${ANDROID_KEY_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
             echo "::error::Missing ANDROID_KEY_BASE64, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD secret (fail-closed)"
+            exit 1
+          fi
+          if [ -z "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" ]; then
+            echo "::error::Missing ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret for Firebase Android SDK (fail-closed)"
             exit 1
           fi
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -80,6 +85,8 @@ jobs:
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           npx tauri android init --ci
           npx tauri icon src-tauri/icons/icon.png
+          echo "${ANDROID_GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > src-tauri/gen/android/app/google-services.json
+          chmod 600 src-tauri/gen/android/app/google-services.json
           echo "${ANDROID_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/sanjevibe-release.jks"
           chmod 600 "${RUNNER_TEMP}/sanjevibe-release.jks"
           cat > src-tauri/gen/android/keystore.properties <<EOF
@@ -162,10 +169,10 @@ jobs:
           fi
           test -n "$X64_APK"
           sign_and_verify "$X64_APK" "artifacts/SanjeVibe-v${VERSION}-android-x86_64-test.apk"
-      - name: Scrub temporary keystore
+      - name: Scrub temporary keystore and Firebase config
         if: always()
         shell: bash
-        run: rm -f "${RUNNER_TEMP}/sanjevibe-release.jks" src-tauri/gen/android/keystore.properties
+        run: rm -f "${RUNNER_TEMP}/sanjevibe-release.jks" src-tauri/gen/android/keystore.properties src-tauri/gen/android/app/google-services.json
       - uses: actions/upload-artifact@v4
         with:
           name: sanjevibe-android

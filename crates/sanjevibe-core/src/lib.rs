@@ -9,6 +9,7 @@ pub mod error;
 pub mod innertube;
 pub mod lyrics;
 pub mod models;
+pub mod pipeline;
 pub mod taste;
 
 use crate::analysis::plan_transition_with_crossfade;

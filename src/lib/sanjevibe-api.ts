@@ -387,6 +387,7 @@ export const sanjeVibeApi = {
   clearAuthState: () => call<void>("clear_auth_state"),
   openGoogleSignIn: () => call<void>("open_google_signin"),
   completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
+  desktopGoogleSignIn: () => call<string>("desktop_google_sign_in"),
   importYtmusicSession: (rawInput: string, accountLabel?: string) =>
     call<HomeSyncPayload>("import_ytmusic_session", {
       rawInput,

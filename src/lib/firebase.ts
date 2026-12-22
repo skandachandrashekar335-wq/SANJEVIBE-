@@ -1,9 +1,11 @@
+import { invoke } from "@tauri-apps/api/core";
 import { initializeApp, type FirebaseApp } from "firebase/app";
 import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -49,6 +51,8 @@ export interface TasteSyncMetadata {
   presetCount: number;
   /** Portable SanjeVibe `LibraryBackupFile` JSON containing music taste only. */
   backupJson: string;
+  /** Optional language/era Taste Engine preferences synced across devices. */
+  tastePreferencesJson?: string;
 }
 
 let cachedApp: FirebaseApp | null = null;
@@ -93,11 +97,67 @@ export function subscribeFirebaseAuth(
 }
 
 /**
- * Signs in with Google using only basic Gmail identity scopes (`openid email profile`).
- * Never requests Gmail messages, Drive, Contacts, or Calendar access.
- * Automatically falls back to `signInWithRedirect` when popups are blocked (e.g. Tauri WKWebView).
+ * Exchanges a native Google ID token (from Android Credential Manager or Desktop system-browser
+ * loopback OAuth with PKCE) for a Firebase Auth session.
+ */
+export async function signInWithGoogleIdToken(
+  idToken: string
+): Promise<FirebaseTasteUser> {
+  const { auth } = getFirebaseInstances();
+  const credential = GoogleAuthProvider.credential(idToken);
+  const result = await signInWithCredential(auth, credential);
+  const mapped = toTasteUser(result.user);
+  if (!mapped) {
+    throw new Error("Firebase credential exchange returned no user profile.");
+  }
+  return mapped;
+}
+
+/**
+ * Signs in with Google using only basic identity scopes (`openid email profile`).
+ * NEVER uses embedded WebView popup/redirect inside packaged Android or Desktop Tauri shells
+ * (where Google blocks `disallowed_useragent` / `tauri.localhost` referers).
  */
 export async function signInWithGoogleFirebase(): Promise<FirebaseTasteUser | null> {
+  const isTauri =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>);
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const isAndroid = /Android/i.test(ua);
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+
+  // Android native Credential Manager bridge (if plugin is attached)
+  const nativeBridge = (
+    window as unknown as {
+      __SANJEVIBE_NATIVE_AUTH__?: {
+        signInWithGoogle: () => Promise<{ idToken: string }>;
+      };
+    }
+  ).__SANJEVIBE_NATIVE_AUTH__;
+
+  if (isAndroid) {
+    if (nativeBridge) {
+      const { idToken } = await nativeBridge.signInWithGoogle();
+      return signInWithGoogleIdToken(idToken);
+    }
+    throw new Error(
+      "Android native Google Sign-In requires google-services.json + Credential Manager plugin in this build."
+    );
+  }
+
+  if (isIOS) {
+    throw new Error(
+      "Google Sign-In is not yet enabled on the experimental unsigned iOS build. Library & playback work fully offline/guest."
+    );
+  }
+
+  if (isTauri) {
+    // Packaged Desktop Tauri: system browser + 127.0.0.1 loopback OAuth with PKCE (S256)
+    const idToken = await invoke<string>("desktop_google_sign_in");
+    return signInWithGoogleIdToken(idToken);
+  }
+
+  // Plain browser preview / dev origin (localhost) only
   const { auth } = getFirebaseInstances();
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: "select_account" });
@@ -235,10 +295,14 @@ function sanitizeTastePayload(backupJson: string): TasteSyncMetadata {
 
 export async function pushTasteToCloud(
   uid: string,
-  backupJson: string
+  backupJson: string,
+  tastePreferencesJson?: string
 ): Promise<TasteSyncMetadata> {
   const { db } = getFirebaseInstances();
   const payload = sanitizeTastePayload(backupJson);
+  if (tastePreferencesJson) {
+    payload.tastePreferencesJson = tastePreferencesJson;
+  }
   await setDoc(doc(db, "users", uid, "taste", "profile"), payload, {
     merge: false,
   });

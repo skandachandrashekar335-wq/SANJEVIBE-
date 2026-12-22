@@ -2,6 +2,20 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.4.0] - 2026-12-22
+
+### Added
+- **Native Android Google Sign-In (Credential Manager):** Pure-Kotlin `@JavascriptInterface` bridge (`window.__SANJEVIBE_NATIVE_AUTH__`) wired idempotently via `scripts/configure-android-release.py` using `GetSignInWithGoogleOption` + `R.string.default_web_client_id`, `JSONObject.quote(...)` escaping, zero token logging, and `com.google.gms.google-services`. Decodes `ANDROID_GOOGLE_SERVICES_JSON_BASE64` fail-closed in CI and scrubs afterward.
+- **Desktop Loopback OAuth + PKCE (`S256`):** Added `#[cfg(desktop)]` Tauri command `desktop_google_sign_in` (`src-tauri/src/desktop_oauth.rs`) opening the system default browser with ephemeral `127.0.0.1:0` loopback redirect, CSPRNG `state` validation, and Firebase `signInWithCredential` exchange.
+- **Clean `AuthModal.tsx`:** Replaced the ~320-line DevTools cookie-paste dialog with one clean `"Continue with Google"` button shared across Desktop and Mobile (`< 768px`).
+- **7-Stage Audio & Metadata Pipeline Facade:** Added `crates/sanjevibe-core/src/pipeline.rs` documenting and typing the linear flow (`innertube → metadata → stream_resolver → buffer → cache → audio::engine → Player UI`).
+- **Timestamp-Aware Two-Way Taste Sync:** Added `src/lib/taste-sync.ts` (`mergeTastePreferences`) synced bidirectionally via Firestore (`users/{uid}/taste/profile`, locked to `request.auth.uid == userId`).
+
+### Security
+- Enforced `android:allowBackup="false"` on `<application>` in `AndroidManifest.xml`.
+- Added `google-services.json` and `**/google-services.json` to `.gitignore`.
+- Bumped Android `versionCode` to `9` and version manifests to `1.4.0`.
+
 ## [1.3.0] - 2026-12-22
 
 ### Fixed
