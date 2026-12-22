@@ -137,38 +137,53 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
     kt_files = list((android_dir / "app" / "src" / "main" / "java").rglob("MainActivity.kt"))
     for kt in kt_files:
         text = kt.read_text(encoding="utf-8")
-        if "statusBarColor" in text or "WindowCompat" in text:
+        if "statusBarColor" in text and "WindowCompat.setDecorFitsSystemWindows" in text:
             continue
-        imports = (
-            "import android.graphics.Color\n"
-            "import android.os.Bundle\n"
-            "import androidx.core.view.WindowCompat\n"
-        )
-        if "package " in text:
+        # Ensure required imports without duplicating existing ones
+        extra_imports = []
+        if "import android.graphics.Color" not in text:
+            extra_imports.append("import android.graphics.Color")
+        if "import android.os.Bundle" not in text:
+            extra_imports.append("import android.os.Bundle")
+        if "import androidx.core.view.WindowCompat" not in text:
+            extra_imports.append("import androidx.core.view.WindowCompat")
+        if extra_imports and "package " in text:
             lines = text.splitlines(keepends=True)
             out = []
             inserted = False
             for line in lines:
                 out.append(line)
                 if not inserted and line.startswith("package "):
-                    out.append(imports)
+                    out.append("\n".join(extra_imports) + "\n")
                     inserted = True
             text = "".join(out)
-        override_block = (
-            "\n  override fun onCreate(savedInstanceState: Bundle?) {\n"
-            "    super.onCreate(savedInstanceState)\n"
-            "    WindowCompat.setDecorFitsSystemWindows(window, true)\n"
-            "    window.statusBarColor = Color.parseColor(\"#0B0F14\")\n"
-            "    window.navigationBarColor = Color.parseColor(\"#0B0F14\")\n"
-            "    val controller = WindowCompat.getInsetsController(window, window.decorView)\n"
-            "    controller.isAppearanceLightStatusBars = false\n"
-            "    controller.isAppearanceLightNavigationBars = false\n"
-            "  }\n"
+
+        status_snippet = (
+            '    WindowCompat.setDecorFitsSystemWindows(window, true)\n'
+            '    window.statusBarColor = Color.parseColor("#0B0F14")\n'
+            '    window.navigationBarColor = Color.parseColor("#0B0F14")\n'
+            '    val controller = WindowCompat.getInsetsController(window, window.decorView)\n'
+            '    controller.isAppearanceLightStatusBars = false\n'
+            '    controller.isAppearanceLightNavigationBars = false\n'
         )
-        if text.rstrip().endswith("}"):
+        # If Tauri v2 already generated override fun onCreate(...), inject right after super.onCreate(...)
+        if "override fun onCreate(" in text and "super.onCreate(" in text:
+            text = re.sub(
+                r"(super\.onCreate\([^\n]*\)\n)",
+                r"\1" + status_snippet,
+                text,
+                count=1,
+            )
+        elif "override fun onCreate(" not in text and text.rstrip().endswith("}"):
+            override_block = (
+                "\n  override fun onCreate(savedInstanceState: Bundle?) {\n"
+                "    super.onCreate(savedInstanceState)\n"
+                + status_snippet
+                + "  }\n"
+            )
             idx = text.rfind("}")
             text = text[:idx] + override_block + "}\n"
-            kt.write_text(text, encoding="utf-8")
+        kt.write_text(text, encoding="utf-8")
 
 
 def audit_manifest(manifest_path: pathlib.Path) -> list[str]:
@@ -231,6 +246,19 @@ android {
         assert "isMinifyEnabled = false" in out
         perms = audit_manifest(m)
         assert perms == ["android.permission.INTERNET", "android.permission.WAKE_LOCK"]
+
+        kt_dir = p / "app" / "src" / "main" / "java" / "com" / "sanjevibe" / "app"
+        kt_dir.mkdir(parents=True)
+        kt = kt_dir / "MainActivity.kt"
+        kt.write_text(
+            "package com.sanjevibe.app\n\nimport android.os.Bundle\n\nclass MainActivity : TauriActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(savedInstanceState)\n  }\n}\n",
+            encoding="utf-8",
+        )
+        patch_themes_and_activity(p)
+        kt_out = kt.read_text(encoding="utf-8")
+        assert kt_out.count("import android.os.Bundle") == 1
+        assert kt_out.count("override fun onCreate(") == 1
+        assert 'window.statusBarColor = Color.parseColor("#0B0F14")' in kt_out
     print("configure-android-release.py self-test passed")
 
 
