@@ -54,6 +54,7 @@ jobs:
           echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon.png
           echo "${ANDROID_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/sanjevibe-release.jks"
           chmod 600 "${RUNNER_TEMP}/sanjevibe-release.jks"
           cat > src-tauri/gen/android/keystore.properties <<EOF

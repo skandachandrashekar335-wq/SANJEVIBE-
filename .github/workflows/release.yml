@@ -156,6 +156,7 @@ jobs:
           echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon.png
           echo "${ANDROID_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/sanjevibe-release.jks"
           chmod 600 "${RUNNER_TEMP}/sanjevibe-release.jks"
           cat > src-tauri/gen/android/keystore.properties <<EOF
@@ -166,7 +167,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          python3 scripts/configure-android-release.py --version-code 2 --version-name "$VERSION"
+          python3 scripts/configure-android-release.py --version-code 5 --version-name "$VERSION"
       - name: Build, align & verify signed Android APK
         shell: bash
         env:
@@ -189,7 +190,8 @@ jobs:
             exit 1
           fi
           OUT="artifacts/SanjeVibe-v${VERSION}-android.apk"
-          "${BUILD_TOOLS}/zipalign" -p -f 4 "$APK" "$OUT"
+          LLVM_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "$APK" "$OUT"
           "${BUILD_TOOLS}/apksigner" sign \
             --ks "${RUNNER_TEMP}/sanjevibe-release.jks" \
             --ks-key-alias "${ANDROID_KEY_ALIAS}" \
@@ -199,17 +201,24 @@ jobs:
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             "$OUT"
-          "${BUILD_TOOLS}/zipalign" -c -v 4 "$OUT" >/dev/null
+          "${BUILD_TOOLS}/zipalign" -c -P 16 -v 4 "$OUT" >/dev/null
           VERIFY_OUT=$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT")
           echo "$VERIFY_OUT"
           echo "$VERIFY_OUT" | grep -q "Verifies"
           echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          echo "$VERIFY_OUT" | grep -q "38c0016798e014d5b4e7b099ef00716aa92d07f48ccee313af23235fe862d8c4"
           if echo "$VERIFY_OUT" | grep -qi "Android Debug"; then
             echo "::error::APK is signed with Android Debug key!"
             exit 1
           fi
           unzip -l "$OUT" | grep -q "lib/arm64-v8a/libsanjevibe_app_lib.so"
           unzip -l "$OUT" | grep -q "lib/armeabi-v7a/libsanjevibe_app_lib.so"
+          "${LLVM_BIN}/llvm-objdump" -p target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -q "2\*\*14"
+          if "${LLVM_BIN}/llvm-readelf" --dyn-syms target/aarch64-linux-android/release/libsanjevibe_app_lib.so | grep -E "UND.*__cxa_pure_virtual"; then
+            echo "::error::Unresolved __cxa_pure_virtual in arm64 libsanjevibe_app_lib.so"
+            exit 1
+          fi
           ls -lh "$OUT"
       - name: Scrub temporary keystore
         if: always()
@@ -243,6 +252,7 @@ jobs:
         run: |
           set -euo pipefail
           npx tauri ios init --ci
+          npx tauri icon src-tauri/icons/icon.png
           PLIST=$(find src-tauri/gen/apple -name "Info.plist" -maxdepth 3 | head -n 1)
           if [ -n "$PLIST" ]; then
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true

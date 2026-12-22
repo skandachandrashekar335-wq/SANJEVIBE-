@@ -34,6 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           npx tauri ios init --ci
+          npx tauri icon src-tauri/icons/icon.png
           PLIST=$(find src-tauri/gen/apple -name "Info.plist" -maxdepth 3 | head -n 1)
           if [ -n "$PLIST" ]; then
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
