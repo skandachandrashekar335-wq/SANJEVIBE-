@@ -894,24 +894,38 @@ export default function App() {
     setYtMusicSigningIn(true);
     const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
     const isAndroid = /Android/i.test(ua);
-    const nativeBridge = (
-      window as unknown as {
+
+    if (isAndroid) {
+      const win = window as unknown as {
         __SANJEVIBE_NATIVE_AUTH__?: {
           signInYouTubeMusic?: () => Promise<{ cookie: string }>;
         };
-      }
-    ).__SANJEVIBE_NATIVE_AUTH__;
+        SanjeVibeAndroidAuth?: {
+          signInYouTubeMusic?: () => void;
+        };
+        __svYtResolve?: (v: { cookie: string }) => void;
+        __svYtReject?: (err: Error) => void;
+      };
 
-    if (isAndroid) {
-      if (!nativeBridge?.signInYouTubeMusic) {
-        setAuthError(
-          "YouTube Music in-app login bridge is missing in this Android build."
+      const startYtMusicLogin = (): Promise<{ cookie: string }> => {
+        if (win.__SANJEVIBE_NATIVE_AUTH__?.signInYouTubeMusic) {
+          return win.__SANJEVIBE_NATIVE_AUTH__.signInYouTubeMusic();
+        }
+        if (win.SanjeVibeAndroidAuth?.signInYouTubeMusic) {
+          return new Promise<{ cookie: string }>((resolve, reject) => {
+            win.__svYtResolve = resolve;
+            win.__svYtReject = reject;
+            win.SanjeVibeAndroidAuth!.signInYouTubeMusic!();
+          });
+        }
+        return Promise.reject(
+          new Error(
+            "YouTube Music in-app login bridge is missing in this Android build."
+          )
         );
-        setYtMusicSigningIn(false);
-        return;
-      }
-      void nativeBridge
-        .signInYouTubeMusic()
+      };
+
+      void startYtMusicLogin()
         .then(async ({ cookie }) => {
           const payload = await sanjeVibeApi.importYtmusicSession(cookie);
           setFeaturedSelection(payload.featured);

@@ -178,8 +178,6 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
     kt_files = list((android_dir / "app" / "src" / "main" / "java").rglob("MainActivity.kt"))
     for kt in kt_files:
         text = kt.read_text(encoding="utf-8")
-        if "statusBarColor" in text and "WindowCompat.setDecorFitsSystemWindows" in text:
-            continue
         # Ensure required imports without duplicating existing ones
         extra_imports = []
         for imp in (
@@ -228,22 +226,23 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
             '    controller.isAppearanceLightNavigationBars = false\n'
         )
         # If Tauri v2 already generated override fun onCreate(...), inject right after super.onCreate(...)
-        if "override fun onCreate(" in text and "super.onCreate(" in text:
-            text = re.sub(
-                r"(super\.onCreate\([^\n]*\)\n)",
-                r"\1" + status_snippet,
-                text,
-                count=1,
-            )
-        elif "override fun onCreate(" not in text and text.rstrip().endswith("}"):
-            override_block = (
-                "\n  override fun onCreate(savedInstanceState: Bundle?) {\n"
-                "    super.onCreate(savedInstanceState)\n"
-                + status_snippet
-                + "  }\n"
-            )
-            idx = text.rfind("}")
-            text = text[:idx] + override_block + "}\n"
+        if "statusBarColor" not in text:
+            if "override fun onCreate(" in text and "super.onCreate(" in text:
+                text = re.sub(
+                    r"(super\.onCreate\([^\n]*\)\n)",
+                    r"\1" + status_snippet,
+                    text,
+                    count=1,
+                )
+            elif "override fun onCreate(" not in text and text.rstrip().endswith("}"):
+                override_block = (
+                    "\n  override fun onCreate(savedInstanceState: Bundle?) {\n"
+                    "    super.onCreate(savedInstanceState)\n"
+                    + status_snippet
+                    + "  }\n"
+                )
+                idx = text.rfind("}")
+                text = text[:idx] + override_block + "}\n"
 
         # Inject pure-Kotlin Credential Manager bridge exposed as window.__SANJEVIBE_NATIVE_AUTH__
         # (never logs tokens, always JSONObject.quote()-escapes strings before evaluateJavascript)

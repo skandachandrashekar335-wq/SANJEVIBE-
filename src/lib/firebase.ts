@@ -141,6 +141,23 @@ export async function signInWithGoogleFirebase(): Promise<FirebaseTasteUser | nu
       const { idToken } = await nativeBridge.signInWithGoogle();
       return signInWithGoogleIdToken(idToken);
     }
+    const rawAndroid = (
+      window as unknown as {
+        SanjeVibeAndroidAuth?: { signIn?: () => void };
+        __svAuthResolve?: (v: { idToken: string }) => void;
+        __svAuthReject?: (err: Error) => void;
+      }
+    );
+    if (rawAndroid.SanjeVibeAndroidAuth?.signIn) {
+      const { idToken } = await new Promise<{ idToken: string }>(
+        (resolve, reject) => {
+          rawAndroid.__svAuthResolve = resolve;
+          rawAndroid.__svAuthReject = reject;
+          rawAndroid.SanjeVibeAndroidAuth!.signIn!();
+        }
+      );
+      return signInWithGoogleIdToken(idToken);
+    }
     throw new Error(
       "Android native Google Sign-In requires google-services.json + Credential Manager plugin in this build."
     );
