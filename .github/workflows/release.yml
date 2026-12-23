@@ -49,7 +49,7 @@ jobs:
   release-macos:
     name: Build macOS (arm64 .dmg)
     needs: security-check
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -132,7 +132,7 @@ jobs:
     name: Build iOS (unsigned .ipa — experimental)
     needs: [security-check, release-macos]
     continue-on-error: true
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
