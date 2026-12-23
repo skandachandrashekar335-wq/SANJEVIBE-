@@ -179,7 +179,7 @@ pub const ANDROID_VR: ClientProfile = ClientProfile {
     platform: Some("MOBILE"),
     login_supported: false,
     is_embedded: false,
-    own_visitor_id: false,
+    own_visitor_id: true,
 };
 
 pub const IOS: ClientProfile = ClientProfile {
@@ -198,7 +198,7 @@ pub const IOS: ClientProfile = ClientProfile {
     platform: Some("MOBILE"),
     login_supported: false,
     is_embedded: false,
-    own_visitor_id: false,
+    own_visitor_id: true,
 };
 
 pub const TVHTML5_SIMPLY_EMBEDDED_PLAYER: ClientProfile = ClientProfile {

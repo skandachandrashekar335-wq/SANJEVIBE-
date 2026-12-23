@@ -97,7 +97,7 @@ function isCoarsePlaybackChanged(
     prev.queueIndex !== next.queueIndex ||
     prev.queue[prev.queueIndex]?.id !== next.queue[next.queueIndex]?.id ||
     prev.manualQueue.length !== next.manualQueue.length ||
-    prev.manualQueue[0]?.id !== next.manualQueue[0]?.id ||
+    prev.manualQueue.some((s, i) => s.id !== next.manualQueue[i]?.id) ||
     prev.autoplayFinding !== next.autoplayFinding ||
     prev.error !== next.error
   );
@@ -189,6 +189,7 @@ export default function App() {
     null
   );
   const [firebaseSigningIn, setFirebaseSigningIn] = useState(false);
+  const [ytMusicSigningIn, setYtMusicSigningIn] = useState(false);
   const [tasteSyncing, setTasteSyncing] = useState(false);
   const [lastTasteSyncAt, setLastTasteSyncAt] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -858,10 +859,15 @@ export default function App() {
   const handlePlayNext = useCallback(
     (song: Song) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.playNext(song).then((snap) => {
-        applyPlaybackSnapshot(snap);
-        setStatusMessage(`Playing "${song.title}" next.`);
-      });
+      void sanjeVibeApi
+        .playNext(song)
+        .then((snap) => {
+          applyPlaybackSnapshot(snap);
+          setStatusMessage(`Playing "${song.title}" next.`);
+        })
+        .catch((err) => {
+          setStatusMessage(`Could not queue "${song.title}": ${String(err)}`);
+        });
     },
     [applyPlaybackSnapshot]
   );
@@ -869,13 +875,101 @@ export default function App() {
   const handleAddToQueue = useCallback(
     (song: Song) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.addToQueue(song).then((snap) => {
-        applyPlaybackSnapshot(snap);
-        setStatusMessage(`Added "${song.title}" to queue.`);
-      });
+      void sanjeVibeApi
+        .addToQueue(song)
+        .then((snap) => {
+          applyPlaybackSnapshot(snap);
+          setStatusMessage(`Added "${song.title}" to queue.`);
+        })
+        .catch((err) => {
+          setStatusMessage(`Could not queue "${song.title}": ${String(err)}`);
+        });
     },
     [applyPlaybackSnapshot]
   );
+
+  const handleSignInYouTubeMusic = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    setAuthError(null);
+    setYtMusicSigningIn(true);
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    const isAndroid = /Android/i.test(ua);
+    const nativeBridge = (
+      window as unknown as {
+        __SANJEVIBE_NATIVE_AUTH__?: {
+          signInYouTubeMusic?: () => Promise<{ cookie: string }>;
+        };
+      }
+    ).__SANJEVIBE_NATIVE_AUTH__;
+
+    if (isAndroid) {
+      if (!nativeBridge?.signInYouTubeMusic) {
+        setAuthError(
+          "YouTube Music in-app login bridge is missing in this Android build."
+        );
+        setYtMusicSigningIn(false);
+        return;
+      }
+      void nativeBridge
+        .signInYouTubeMusic()
+        .then(async ({ cookie }) => {
+          const payload = await sanjeVibeApi.importYtmusicSession(cookie);
+          setFeaturedSelection(payload.featured);
+          setHomeSectionsSynced(payload.sections);
+          setAuthDiagnostics(payload.diagnostics);
+          const refreshed = await sanjeVibeApi.getAuthState();
+          setAuthState(refreshed);
+          setStatusMessage("YouTube Music connected.");
+          setAuthModalOpen(false);
+        })
+        .catch((err) => {
+          setAuthError(
+            err instanceof Error ? err.message : "YouTube Music sign-in failed."
+          );
+        })
+        .finally(() => setYtMusicSigningIn(false));
+      return;
+    }
+
+    // Desktop (macOS / Windows): open native WebviewWindow loading music.youtube.com sign-in
+    void sanjeVibeApi
+      .openGoogleSignIn()
+      .then(() => {
+        setStatusMessage(
+          "Complete Google sign-in in the YouTube Music window…"
+        );
+      })
+      .catch((err) => {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : "Could not open YouTube Music sign-in window."
+        );
+      })
+      .finally(() => setYtMusicSigningIn(false));
+  }, []);
+
+  const handleSignOutYouTubeMusic = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    void sanjeVibeApi
+      .clearAuthState()
+      .then(async () => {
+        setAuthState({
+          cookie: null,
+          visitorData: null,
+          dataSyncId: null,
+          accountName: null,
+          authUser: null,
+          pageId: null,
+        });
+        const diag = await sanjeVibeApi.getAuthDiagnostics();
+        setAuthDiagnostics(diag);
+        setStatusMessage("Disconnected YouTube Music account.");
+      })
+      .catch((err) => {
+        setAuthError(String(err));
+      });
+  }, []);
 
   const handleClearManualQueue = useCallback(() => {
     if (!isTauriRuntime()) return;
@@ -1236,10 +1330,15 @@ export default function App() {
           open={authModalOpen}
           firebaseUser={firebaseUser}
           firebaseSigningIn={firebaseSigningIn}
+          ytMusicSignedIn={Boolean(authDiagnostics?.isSignedIn && authDiagnostics.sessionValid)}
+          ytMusicAccountLabel={authDiagnostics?.accountLabel ?? authState.accountName}
+          ytMusicSigningIn={ytMusicSigningIn}
           tasteSyncing={tasteSyncing}
           lastTasteSyncAt={lastTasteSyncAt}
           authError={authError}
           isTauri={isTauriRuntime()}
+          onSignInYouTubeMusic={handleSignInYouTubeMusic}
+          onSignOutYouTubeMusic={handleSignOutYouTubeMusic}
           onClose={() => {
             authCancelRef.current += 1;
             setAuthModalOpen(false);
@@ -1597,10 +1696,15 @@ export default function App() {
         open={authModalOpen}
         firebaseUser={firebaseUser}
         firebaseSigningIn={firebaseSigningIn}
+        ytMusicSignedIn={Boolean(authDiagnostics?.isSignedIn && authDiagnostics.sessionValid)}
+        ytMusicAccountLabel={authDiagnostics?.accountLabel ?? authState.accountName}
+        ytMusicSigningIn={ytMusicSigningIn}
         tasteSyncing={tasteSyncing}
         lastTasteSyncAt={lastTasteSyncAt}
         authError={authError}
         isTauri={isTauriRuntime()}
+        onSignInYouTubeMusic={handleSignInYouTubeMusic}
+        onSignOutYouTubeMusic={handleSignOutYouTubeMusic}
         onClose={() => {
           authCancelRef.current += 1;
           setAuthModalOpen(false);

@@ -206,7 +206,13 @@ impl InnerTubeClient {
     }
 
     /// YouTube Music Home feed (`FEmusic_home`), personalized when local Google sign-in cookies are set.
+    /// Ensures a `visitorData` id is present so YouTube returns full multi-shelf results.
     pub async fn home(&self) -> Result<Vec<BrowseSection>> {
+        if self.last_visitor_data.read().await.is_none()
+            && self.auth.read().await.visitor_data.is_none()
+        {
+            let _ = self.mint_visitor_id(&WEB_REMIX).await;
+        }
         let page = self.browse("FEmusic_home", None).await?;
         Ok(page.sections)
     }
@@ -397,10 +403,12 @@ impl InnerTubeClient {
             }
         }
 
-        // Fallback to YouTube `RD{videoId}` if YT Music Radio returned empty
+        // Fallback to YouTube `RD{videoId}` if YT Music Radio returned empty.
+        // Send login auth when available so recommendations match the user's real YouTube account.
+        let has_login = self.auth.read().await.cookie.is_some();
         let rd_playlist = format!("RD{video_id}");
         let body = serde_json::json!({
-            "context": self.build_context(&WEB, false, None, None).await,
+            "context": self.build_context(&WEB, has_login, None, None).await,
             "videoId": video_id,
             "playlistId": rd_playlist,
         });
@@ -409,7 +417,7 @@ impl InnerTubeClient {
                 &WEB,
                 &format!("{ORIGIN_YOUTUBE}/youtubei/v1/next"),
                 body,
-                false,
+                has_login,
             )
             .await?;
         Ok(parse_songs(&json)
@@ -483,7 +491,9 @@ impl InnerTubeClient {
             }
         }
 
-        let clients = [&ANDROID_VR, &IOS, &TVHTML5_SIMPLY_EMBEDDED_PLAYER, &VISIONOS];
+        // VISIONOS goes FIRST: it mints its own visitorData and avoids the byte-1MiB 403 gate
+        // currently enforced on ANDROID_VR / IOS direct URLs.
+        let clients = [&VISIONOS, &ANDROID_VR, &IOS, &TVHTML5_SIMPLY_EMBEDDED_PLAYER];
         for profile in clients {
             if excluded_clients.contains(&profile.client_name) {
                 continue;

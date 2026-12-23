@@ -286,7 +286,10 @@ fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
     let has_sapisid = merged.contains_key("SAPISID")
         || merged.contains_key("__Secure-3PAPISID")
         || merged.contains_key("__Secure-1PAPISID");
-    if !has_sapisid {
+    let has_session_id = merged.contains_key("SID")
+        || merged.contains_key("__Secure-1PSID")
+        || merged.contains_key("__Secure-3PSID");
+    if !has_sapisid || !has_session_id {
         return None;
     }
     let mut pairs: Vec<String> = merged
@@ -320,6 +323,7 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
             WebviewUrl::External(login_url),
         )
         .title("Sign in with Google — SanjeVibe")
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
         .inner_size(960.0, 720.0)
         .resizable(true)
         .center()
@@ -331,32 +335,35 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
         let app_poll = app.clone();
         let core_poll = state.core.clone();
         tauri::async_runtime::spawn(async move {
-            // Poll up to 5 minutes (250 * 1.2s) for YouTube Music SAPISID session cookie
+            // Poll up to 5 minutes (250 * 1.2s) until WebView lands on music.youtube.com with SAPISID
             for _ in 0..250 {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
-                if app_poll.get_webview_window("google-signin").is_none() {
+                let Some(w) = app_poll.get_webview_window("google-signin") else {
                     break;
+                };
+                let landed = w
+                    .url()
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .as_deref()
+                    == Some("music.youtube.com");
+                if !landed {
+                    continue;
                 }
                 if let Some(cookie) = extract_ytmusic_cookie_header(&app_poll) {
-                    let auth = LocalAuthState {
-                        cookie: Some(cookie),
-                        visitor_data: None,
-                        data_sync_id: None,
-                        account_name: Some("Google Account".to_string()),
-                        auth_user: Some("0".to_string()),
-                        page_id: None,
-                    };
-                    if core_poll.set_auth(auth.clone()).await.is_ok() {
-                        let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
-                        let sync_core = core_poll.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = sync_core.sync_home_taste().await;
-                        });
+                    if let Ok(payload) = core_poll
+                        .import_ytmusic_session(&cookie, Some("Google Account".to_string()))
+                        .await
+                    {
+                        if payload.diagnostics.session_valid {
+                            let auth = core_poll.innertube.auth_state().await;
+                            let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
+                            if let Some(w_close) = app_poll.get_webview_window("google-signin") {
+                                let _ = w_close.close();
+                            }
+                            break;
+                        }
                     }
-                    if let Some(w) = app_poll.get_webview_window("google-signin") {
-                        let _ = w.close();
-                    }
-                    break;
                 }
             }
         });

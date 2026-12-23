@@ -183,10 +183,18 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
         # Ensure required imports without duplicating existing ones
         extra_imports = []
         for imp in (
+            "import android.app.Dialog",
             "import android.graphics.Color",
             "import android.os.Bundle",
+            "import android.view.Gravity",
+            "import android.view.ViewGroup",
+            "import android.webkit.CookieManager",
             "import android.webkit.JavascriptInterface",
             "import android.webkit.WebView",
+            "import android.webkit.WebViewClient",
+            "import android.widget.Button",
+            "import android.widget.LinearLayout",
+            "import android.widget.TextView",
             "import androidx.core.view.WindowCompat",
             "import androidx.credentials.CredentialManager",
             "import androidx.credentials.CustomCredential",
@@ -248,7 +256,7 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 '    webView.addJavascriptInterface(NativeAuthBridge(), "SanjeVibeAndroidAuth")\n'
                 "    webView.post {\n"
                 "      webView.evaluateJavascript(\n"
-                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});}};void 0;",\n'
+                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});},signInYouTubeMusic:function(){return new Promise(function(res,rej){window.__svYtResolve=res;window.__svYtReject=rej;window.SanjeVibeAndroidAuth.signInYouTubeMusic();});}};void 0;",\n'
                 "        null\n"
                 "      )\n"
                 "    }\n"
@@ -277,6 +285,80 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 '          val quotedErr = JSONObject.quote(e.message ?: "Google Sign-In cancelled or failed.")\n'
                 '          wv.post { wv.evaluateJavascript("window.__svAuthReject&&window.__svAuthReject(new Error($quotedErr))", null) }\n'
                 "        }\n"
+                "      }\n"
+                "    }\n\n"
+                "    @JavascriptInterface\n"
+                "    fun signInYouTubeMusic() {\n"
+                "      val wv = svWebView ?: return\n"
+                "      runOnUiThread {\n"
+                "        var settled = false\n"
+                "        val dialog = Dialog(this@MainActivity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)\n"
+                "        val root = LinearLayout(this@MainActivity).apply {\n"
+                "          orientation = LinearLayout.VERTICAL\n"
+                '          setBackgroundColor(Color.parseColor("#0B0F14"))\n'
+                "        }\n"
+                "        val bar = LinearLayout(this@MainActivity).apply {\n"
+                "          orientation = LinearLayout.HORIZONTAL\n"
+                "          gravity = Gravity.CENTER_VERTICAL\n"
+                "          setPadding(32, 24, 32, 24)\n"
+                '          setBackgroundColor(Color.parseColor("#0B0F14"))\n'
+                "        }\n"
+                "        val title = TextView(this@MainActivity).apply {\n"
+                '          text = "Sign in to YouTube Music"\n'
+                "          textSize = 16f\n"
+                "          setTextColor(Color.WHITE)\n"
+                "          layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)\n"
+                "        }\n"
+                "        val cancelBtn = Button(this@MainActivity).apply {\n"
+                '          text = "Cancel"\n'
+                "          setOnClickListener {\n"
+                "            if (!settled) {\n"
+                "              settled = true\n"
+                '              val quotedErr = JSONObject.quote("YouTube Music sign-in cancelled.")\n'
+                '              wv.post { wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null) }\n'
+                "            }\n"
+                "            dialog.dismiss()\n"
+                "          }\n"
+                "        }\n"
+                "        bar.addView(title)\n"
+                "        bar.addView(cancelBtn)\n"
+                "        val loginWv = WebView(this@MainActivity).apply {\n"
+                "          layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)\n"
+                "          settings.javaScriptEnabled = true\n"
+                "          settings.domStorageEnabled = true\n"
+                '          settings.userAgentString = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"\n'
+                "          CookieManager.getInstance().setAcceptCookie(true)\n"
+                "          CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)\n"
+                "          webViewClient = object : WebViewClient() {\n"
+                "            override fun onPageFinished(view: WebView, url: String) {\n"
+                '              if (settled || !url.startsWith("https://music.youtube.com")) return\n'
+                '              val ytCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
+                '              val gCookie = CookieManager.getInstance().getCookie("https://www.google.com") ?: ""\n'
+                '              val hasSapi = ytCookie.contains("SAPISID=") || ytCookie.contains("__Secure-3PAPISID=") || ytCookie.contains("__Secure-1PAPISID=")\n'
+                '              val hasSid = ytCookie.contains("SID=") || ytCookie.contains("__Secure-1PSID=") || ytCookie.contains("__Secure-3PSID=")\n'
+                "              if (hasSapi && hasSid) {\n"
+                "                settled = true\n"
+                "                CookieManager.getInstance().flush()\n"
+                '                val merged = if (gCookie.isNotBlank()) "$gCookie; $ytCookie" else ytCookie\n'
+                "                val quoted = JSONObject.quote(merged)\n"
+                '                wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted})", null) }\n'
+                "                dialog.dismiss()\n"
+                "              }\n"
+                "            }\n"
+                "          }\n"
+                '          loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://music.youtube.com")\n'
+                "        }\n"
+                "        dialog.setOnCancelListener {\n"
+                "          if (!settled) {\n"
+                "            settled = true\n"
+                '            val quotedErr = JSONObject.quote("YouTube Music sign-in cancelled.")\n'
+                '            wv.post { wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null) }\n'
+                "          }\n"
+                "        }\n"
+                "        root.addView(bar)\n"
+                "        root.addView(loginWv)\n"
+                "        dialog.setContentView(root)\n"
+                "        dialog.show()\n"
                 "      }\n"
                 "    }\n"
                 "  }\n"

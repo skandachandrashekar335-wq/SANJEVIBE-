@@ -8,11 +8,16 @@ interface AuthModalProps {
   open: boolean;
   firebaseUser: FirebaseTasteUser | null;
   firebaseSigningIn: boolean;
+  ytMusicSignedIn?: boolean;
+  ytMusicAccountLabel?: string | null;
+  ytMusicSigningIn?: boolean;
   tasteSyncing: boolean;
   lastTasteSyncAt: string | null;
   authError: string | null;
   isTauri: boolean;
   onClose: () => void;
+  onSignInYouTubeMusic?: () => void;
+  onSignOutYouTubeMusic?: () => void;
   onSignInGoogle: () => void;
   onCancelSignIn: () => void;
   onSignOut: () => void;
@@ -20,18 +25,24 @@ interface AuthModalProps {
 }
 
 /**
- * Clean single-action Firebase Google Sign-In modal shared across Desktop and Mobile (< 768px).
- * Zero DevTools cookie textareas or embedded WebView hacks.
+ * Clean one-tap sign-in modal shared across Desktop and Mobile (< 768px).
+ * Primary: Sign in with YouTube Music (in-app WebView cookie handoff straight to Rust Keychain / 0600 storage — zero manual cookie paste).
+ * Optional secondary: Firebase Google Sign-In for cross-device DSP & settings sync.
  */
 export function AuthModal({
   open,
   firebaseUser,
   firebaseSigningIn,
+  ytMusicSignedIn = false,
+  ytMusicAccountLabel = null,
+  ytMusicSigningIn = false,
   tasteSyncing,
   lastTasteSyncAt,
   authError,
   isTauri,
   onClose,
+  onSignInYouTubeMusic,
+  onSignOutYouTubeMusic,
   onSignInGoogle,
   onCancelSignIn,
   onSignOut,
@@ -89,6 +100,50 @@ export function AuthModal({
         </div>
 
         <div className="mt-4 space-y-3">
+          {/* Primary: One-tap YouTube Music Account Sign-In (History, Likes, Playlists & Exact Recs) */}
+          {onSignInYouTubeMusic && (
+            <div className="rounded-[10px] border border-[#272D38] bg-[#0C0E13] p-3">
+              {ytMusicSignedIn ? (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 text-xs font-semibold text-[#22C55E]">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      YouTube Music Connected
+                    </p>
+                    <p className="truncate text-[11px] text-[#9299A6]">
+                      {ytMusicAccountLabel || "Pulling real history, likes & recs"}
+                    </p>
+                  </div>
+                  {onSignOutYouTubeMusic && (
+                    <button
+                      type="button"
+                      onClick={onSignOutYouTubeMusic}
+                      className="rounded-[6px] border border-[#272D38] bg-[#191E28] px-3 py-1.5 text-[11px] font-medium text-[#F1F2F5] hover:border-[#EF4444]/50"
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={ytMusicSigningIn || !isTauri}
+                  onClick={onSignInYouTubeMusic}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[8px] bg-[#269FD6] px-4 text-sm font-semibold text-[#07080B] transition-opacity hover:opacity-90 disabled:opacity-60"
+                >
+                  {ytMusicSigningIn
+                    ? "Waiting for YouTube Music login…"
+                    : "Sign in with YouTube Music"}
+                </button>
+              )}
+              <p className="mt-2 text-[11px] leading-relaxed text-[#626B79]">
+                Sign in once via Google&apos;s own login page to sync your real
+                YouTube Music history, likes, playlists &amp; Up Next mix. Stored
+                only in OS Keychain / app-private storage.
+              </p>
+            </div>
+          )}
+
           {firebaseUser ? (
             <>
               <div className="flex items-center gap-3 rounded-[10px] border border-[#272D38] bg-[#0C0E13] p-3">

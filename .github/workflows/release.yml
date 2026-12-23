@@ -211,7 +211,7 @@ jobs:
     permissions:
       contents: write
     needs: [release-macos, release-windows, release-android, release-ios]
-    if: ${{ !cancelled() && (needs.release-macos.result == 'success' || needs.release-windows.result == 'success') && startsWith(inputs.tag || github.ref_name, 'v') }}
+    if: ${{ !cancelled() && needs.release-macos.result == 'success' && needs.release-windows.result == 'success' && needs.release-android.result == 'success' && startsWith(inputs.tag || github.ref_name, 'v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
