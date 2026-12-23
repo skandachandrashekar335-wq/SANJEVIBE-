@@ -437,7 +437,7 @@ impl SanjeVibeCore {
     /// safe auth diagnostics (cookie key names only).
     pub async fn sync_home_taste(&self) -> Result<HomeSyncPayload> {
         let has_cookie = self.innertube.auth_state().await.cookie.is_some();
-        let session_valid = if has_cookie {
+        let canary_valid = if has_cookie {
             self.innertube.is_session_valid().await
         } else {
             false
@@ -448,7 +448,9 @@ impl SanjeVibeCore {
         let mut liked_songs: Vec<Song> = Vec::new();
         let mut liked_playlists: Vec<BrowseSection> = Vec::new();
 
-        if session_valid {
+        // Always attempt authenticated fetches when cookies are present — never let a single
+        // `account_menu` canary quirk hide the user's real history, likes, or playlists.
+        if has_cookie {
             let (hist, likes, pls) = tokio::join!(
                 self.innertube.history(),
                 self.innertube.liked_songs(),
@@ -464,6 +466,17 @@ impl SanjeVibeCore {
                 liked_playlists = p;
             }
         }
+        let session_valid = canary_valid
+            || !remote_history.is_empty()
+            || !liked_songs.is_empty()
+            || !liked_playlists.is_empty();
+        tracing::info!(
+            "sync_home_taste: has_cookie={has_cookie} canary_valid={canary_valid} session_valid={session_valid} home_sections={} history={} liked_songs={} liked_playlists={}",
+            home_sections.len(),
+            remote_history.len(),
+            liked_songs.len(),
+            liked_playlists.len()
+        );
         self.history_count.store(remote_history.len(), Ordering::Relaxed);
         self.liked_songs_count.store(liked_songs.len(), Ordering::Relaxed);
         let playlist_item_count: usize = liked_playlists.iter().map(|s| s.items.len()).sum();

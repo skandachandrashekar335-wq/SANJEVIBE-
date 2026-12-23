@@ -59,8 +59,9 @@ pub fn parse_ytmusic_cookie_input(raw: &str) -> std::result::Result<String, Stri
             .collect::<Vec<_>>()
             .join("; ")
     } else {
-        // Strip optional leading "Cookie:" prefix copied from DevTools headers
-        trimmed
+        // Strip optional leading "Cookie:" prefix copied from DevTools headers and deduplicate
+        // (later pairs win so `music.youtube.com` overrides `www.google.com`).
+        let raw_header = trimmed
             .strip_prefix("Cookie:")
             .or_else(|| trimmed.strip_prefix("cookie:"))
             .unwrap_or(trimmed)
@@ -68,7 +69,23 @@ pub fn parse_ytmusic_cookie_input(raw: &str) -> std::result::Result<String, Stri
             .lines()
             .map(str::trim)
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        let mut pairs: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for part in raw_header.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if !name.is_empty() && !val.is_empty() {
+                    pairs.insert(name.to_string(), val.to_string());
+                }
+            }
+        }
+        pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     };
 
     if extract_sapisid(&header).is_none() {
@@ -358,7 +375,7 @@ pub fn is_innertube_response_signed_in(json: &Value) -> bool {
     if find_key_exists(json, "accountItem") {
         return true;
     }
-    // Check responseContext `LOGGED_IN` tracking param when present
+    // Check responseContext `logged_in` tracking param across ALL services (don't stop on first "0")
     if let Some(params) = json
         .pointer("/responseContext/serviceTrackingParams")
         .and_then(|v| v.as_array())
@@ -366,8 +383,10 @@ pub fn is_innertube_response_signed_in(json: &Value) -> bool {
         for svc in params {
             if let Some(kv) = svc.get("params").and_then(|p| p.as_array()) {
                 for pair in kv {
-                    if pair.get("key").and_then(|k| k.as_str()) == Some("logged_in") {
-                        return pair.get("value").and_then(|v| v.as_str()) == Some("1");
+                    if pair.get("key").and_then(|k| k.as_str()) == Some("logged_in")
+                        && pair.get("value").and_then(|v| v.as_str()) == Some("1")
+                    {
+                        return true;
                     }
                 }
             }
