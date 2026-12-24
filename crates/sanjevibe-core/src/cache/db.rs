@@ -211,6 +211,111 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Persists songs returned by the authenticated YT Music "Liked songs" browse into the local
+    /// library with `liked = 1`, so Favorites are visible in Home and Library without a manual
+    /// re-like. Idempotent: an existing `liked_at` is preserved so repeated syncs never reshuffle
+    /// local ordering, and songs already liked are not counted again.
+    pub fn mark_remote_liked(&self, songs: &[Song]) -> Result<usize> {
+        if songs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut newly_liked = 0usize;
+        for song in songs {
+            let already_liked: bool = conn
+                .query_row(
+                    "SELECT liked FROM tracks WHERE video_id = ?1",
+                    params![song.id],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            conn.execute(
+                "
+                INSERT INTO tracks (video_id, title, artist, thumbnail, duration, liked, liked_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                    liked = 1,
+                    liked_at = COALESCE(tracks.liked_at, excluded.liked_at)
+                ",
+                params![song.id, song.title, song.artist, song.thumbnail, song.duration, now],
+            )?;
+            if !already_liked {
+                newly_liked += 1;
+            }
+        }
+        Ok(newly_liked)
+    }
+
+    /// Persists authenticated YT Music listening-history entries into the local library so
+    /// "Recently played" reflects the real account. Input is newest-first (as YouTube returns
+    /// it), so the first entry gets the freshest `last_played` and later entries step back in
+    /// time; a track only increments `play_count` once per `dedupe_hours` window (repeated syncs
+    /// must not inflate play counts).
+    pub fn record_remote_history(&self, songs: &[Song], dedupe_hours: i64) -> Result<usize> {
+        if songs.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now();
+        let mut counted = 0usize;
+        for (idx, song) in songs.iter().enumerate() {
+            let played_at = (now - chrono::Duration::seconds(idx as i64)).to_rfc3339();
+            {
+                let conn = self.conn.lock().unwrap();
+                let previous: Option<String> = conn
+                    .query_row(
+                        "SELECT last_played FROM tracks WHERE video_id = ?1",
+                        params![song.id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                conn.execute(
+                    "
+                    INSERT INTO tracks (video_id, title, artist, thumbnail, duration, last_played)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(video_id) DO UPDATE SET
+                        title = excluded.title,
+                        artist = excluded.artist,
+                        thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
+                        duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                        last_played = excluded.last_played
+                    ",
+                    params![
+                        song.id,
+                        song.title,
+                        song.artist,
+                        song.thumbnail,
+                        song.duration,
+                        played_at
+                    ],
+                )?;
+                let stale = match previous.as_deref() {
+                    None => true,
+                    Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+                        .map(|dt| {
+                            now.signed_duration_since(dt).num_hours() >= dedupe_hours.max(0)
+                        })
+                        .unwrap_or(true),
+                };
+                if stale {
+                    conn.execute(
+                        "UPDATE tracks SET play_count = play_count + 1,
+                            listened_seconds = listened_seconds + ?1 WHERE video_id = ?2",
+                        params![song.duration as f64, song.id],
+                    )?;
+                    counted += 1;
+                }
+            }
+        }
+        Ok(counted)
+    }
+
     pub fn record_play(&self, song: &Song, listened_delta_sec: f64) -> Result<()> {
         self.upsert_song(song)?;
         let conn = self.conn.lock().unwrap();
@@ -1351,5 +1456,69 @@ mod tests {
 
         db.delete_studio_preset("custom-dup-1").unwrap();
         assert_eq!(db.list_studio_presets().unwrap().len(), 6);
+    }
+
+    fn song(id: &str, title: &str, artist: &str, duration: u32) -> Song {
+        Song {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            thumbnail: None,
+            duration,
+        }
+    }
+
+    #[test]
+    fn remote_liked_songs_persist_into_library_and_stay_idempotent() {
+        let db = LibraryDb::open_in_memory().expect("open db");
+        let liked = song("ytLiked1", "Neon Skyline", "Aurora", 240);
+        let second = song("ytLiked2", "Glass Hour", "Vela", 199);
+
+        // First authenticated sync surfaces the remote favorite in the local Library.
+        assert_eq!(db.mark_remote_liked(std::slice::from_ref(&liked)).unwrap(), 1);
+        let rec = db.get_track("ytLiked1").unwrap().expect("row");
+        assert!(rec.liked);
+        let original_liked_at = rec.liked_at.clone();
+        assert!(original_liked_at.is_some());
+
+        // Re-sync: no double count, original liked_at preserved (stable Favorites ordering).
+        assert_eq!(db.mark_remote_liked(&[liked.clone(), second.clone()]).unwrap(), 1);
+        let rec = db.get_track("ytLiked1").unwrap().expect("row");
+        assert_eq!(rec.liked_at, original_liked_at);
+        assert!(
+            db.list_liked()
+                .unwrap()
+                .iter()
+                .any(|t| t.song.id == "ytLiked2")
+        );
+
+        // A locally unliked track must not be resurrected by an empty remote response.
+        db.toggle_like(&liked).unwrap();
+        assert_eq!(db.mark_remote_liked(&[]).unwrap(), 0);
+        assert!(!db.get_track("ytLiked1").unwrap().expect("row").liked);
+    }
+
+    #[test]
+    fn remote_history_persists_recently_played_without_inflating_play_counts() {
+        let db = LibraryDb::open_in_memory().expect("open db");
+        // Newest-first, as YouTube returns listening history.
+        let history = [
+            song("histNew", "Second", "Y", 120),
+            song("histOld", "First", "X", 100),
+        ];
+
+        assert_eq!(db.record_remote_history(&history, 6).unwrap(), 2);
+        let recent = db.list_tracks().unwrap();
+        assert_eq!(recent.len(), 2);
+        // The newest history entry wins the freshest last_played.
+        assert_eq!(recent[0].song.id, "histNew");
+        assert!(recent[0].last_played.is_some());
+        assert_eq!(recent[0].play_count, 1);
+        assert_eq!(recent[1].play_count, 1);
+
+        // An immediate re-sync inside the dedupe window must not inflate play counts.
+        assert_eq!(db.record_remote_history(&history, 6).unwrap(), 0);
+        assert_eq!(db.get_track("histNew").unwrap().expect("row").play_count, 1);
+        assert_eq!(db.get_track("histOld").unwrap().expect("row").play_count, 1);
     }
 }

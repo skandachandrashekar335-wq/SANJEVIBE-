@@ -399,6 +399,14 @@ pub fn is_innertube_response_signed_in(json: &Value) -> bool {
     false
 }
 
+/// True when an InnerTube response carries YouTube's explicit logged-out canary (e.g. a
+/// `messageRenderer` saying "Sign in to see your history"). Used as a negative gate for
+/// authenticated-only endpoints: responses without the canary are parsed as-is, so a signed-in
+/// payload that merely omits `logged_in` tracking params is never silently dropped.
+pub fn is_innertube_response_logged_out(json: &Value) -> bool {
+    contains_logged_out_message(json)
+}
+
 fn find_key_exists(val: &Value, target: &str) -> bool {
     match val {
         Value::Object(map) => {

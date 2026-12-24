@@ -333,12 +333,24 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 '              if (settled || !url.startsWith("https://music.youtube.com")) return\n'
                 '              val ytCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
                 '              val gCookie = CookieManager.getInstance().getCookie("https://www.google.com") ?: ""\n'
-                '              val hasSapi = ytCookie.contains("SAPISID=") || ytCookie.contains("__Secure-3PAPISID=") || ytCookie.contains("__Secure-1PAPISID=")\n'
-                '              val hasSid = ytCookie.contains("SID=") || ytCookie.contains("__Secure-1PSID=") || ytCookie.contains("__Secure-3PSID=")\n'
+                '              val aCookie = CookieManager.getInstance().getCookie("https://accounts.google.com") ?: ""\n'
+                '              val cookieMap = linkedMapOf<String, String>()\n'
+                '              for (part in listOf(ytCookie, gCookie, aCookie)) {\n'
+                '                for (kv in part.split(";")) {\n'
+                '                  val idxEq = kv.indexOf("=")\n'
+                '                  if (idxEq > 0) {\n'
+                '                    val k = kv.substring(0, idxEq).trim()\n'
+                '                    val v = kv.substring(idxEq + 1).trim()\n'
+                '                    if (k.isNotEmpty() && v.isNotEmpty() && !cookieMap.containsKey(k)) cookieMap[k] = v\n'
+                '                  }\n'
+                '                }\n'
+                '              }\n'
+                '              val hasSapi = listOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID").any { cookieMap[it]?.isNotEmpty() == true }\n'
+                '              val hasSid = listOf("SID", "__Secure-1PSID", "__Secure-3PSID").any { cookieMap[it]?.isNotEmpty() == true }\n'
                 "              if (hasSapi && hasSid) {\n"
                 "                settled = true\n"
                 "                CookieManager.getInstance().flush()\n"
-                '                val merged = if (gCookie.isNotBlank()) "$gCookie; $ytCookie" else ytCookie\n'
+                '                val merged = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }\n'
                 "                val quoted = JSONObject.quote(merged)\n"
                 '                wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted})", null) }\n'
                 "                dialog.dismiss()\n"
@@ -459,6 +471,19 @@ android {
         assert kt_out.count("NativeAuthBridge") == 2  # class decl + instantiation
         assert "JSONObject.quote" in kt_out
         assert 'window.statusBarColor = Color.parseColor("#0B0F14")' in kt_out
+        # Sign-in must harvest cookies from every Google auth domain, not just YouTube Music,
+        # and merge them without clobbering SAPISID/SID first.
+        assert 'getCookie("https://accounts.google.com")' in kt_out
+        assert 'getCookie("https://www.google.com")' in kt_out
+        assert "linkedMapOf<String, String>()" in kt_out
+        assert "listOf(ytCookie, gCookie, aCookie)" in kt_out
+        assert "!cookieMap.containsKey(k)" in kt_out
+        # SAPISID/SID presence is judged on the merged cookie set (YouTube Music alone only
+        # carries third-party variants), never on a single domain's jar.
+        assert 'listOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID").any { cookieMap[it]?.isNotEmpty() == true }' in kt_out
+        assert 'listOf("SID", "__Secure-1PSID", "__Secure-3PSID").any { cookieMap[it]?.isNotEmpty() == true }' in kt_out
+        # No secret material may ever be written into the generated sources.
+        assert "SAPISID=" not in kt_out
     print("configure-android-release.py self-test passed")
 
 

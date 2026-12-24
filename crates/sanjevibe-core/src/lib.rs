@@ -100,6 +100,21 @@ pub fn should_trigger_autoplay(
         && remaining_after_current <= 2
 }
 
+/// Short, non-secret status tag for an InnerTube fetch result — HTTP status codes and error
+/// kinds only, never response bodies or request material (which could echo account data).
+fn fetch_status<T>(res: &Result<T>) -> String {
+    match res {
+        Ok(_) => "ok".to_string(),
+        Err(crate::error::CoreError::Http { status, .. }) => format!("http_{status}"),
+        Err(crate::error::CoreError::Network(_)) => "network".to_string(),
+        Err(crate::error::CoreError::Json(_)) => "json".to_string(),
+        Err(crate::error::CoreError::Database(_)) => "db".to_string(),
+        Err(crate::error::CoreError::Io(_)) => "io".to_string(),
+        Err(crate::error::CoreError::Url(_)) => "url".to_string(),
+        Err(_) => "error".to_string(),
+    }
+}
+
 /// High-level shared SanjeVibe core orchestrator used identically across desktop & mobile platforms.
 pub struct SanjeVibeCore {
     pub data_dir: PathBuf,
@@ -272,6 +287,12 @@ impl SanjeVibeCore {
     pub async fn set_auth(&self, state: LocalAuthState) -> Result<()> {
         self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
         self.innertube.set_auth(state.clone()).await;
+        if state.cookie.is_some() {
+            // Drop any cached pre-auth (guest/seasonal) Home feed & hero so a stale guest
+            // response can never mask the first authenticated sync.
+            *self.home_sections_cache.lock().await = None;
+            *self.featured_selection.lock().await = None;
+        }
         match save_auth_to_keychain(&state) {
             Ok(()) => {
                 *self.keychain_status.lock().await = "os-keychain".to_string();
@@ -346,6 +367,10 @@ impl SanjeVibeCore {
         let _ = self.cache.db.clear_auth_state();
         *self.keychain_status.lock().await = storage_mode;
         *self.last_auth_error.lock().await = None;
+        // Drop any stale guest/seasonal Home feed cached before this login so the first
+        // authenticated sync cannot be masked by pre-sign-in content.
+        *self.home_sections_cache.lock().await = None;
+        *self.featured_selection.lock().await = None;
         self.innertube.set_auth(auth).await;
         let payload = self.sync_home_taste().await?;
         if !payload.diagnostics.session_valid {
@@ -436,17 +461,35 @@ impl SanjeVibeCore {
     /// Refreshes the full taste-synced Home experience: hero card + ranked personalized shelves +
     /// safe auth diagnostics (cookie key names only).
     pub async fn sync_home_taste(&self) -> Result<HomeSyncPayload> {
-        let has_cookie = self.innertube.auth_state().await.cookie.is_some();
+        let auth = self.innertube.auth_state().await;
+        let has_cookie = auth.cookie.is_some();
+        let has_sapisid = auth.cookie.as_deref().and_then(extract_sapisid).is_some();
+        let has_sid = auth.cookie.as_deref().map(|c| {
+            let names = cookie_key_names(c);
+            names
+                .iter()
+                .any(|n| matches!(n.as_str(), "SID" | "__Secure-1PSID" | "__Secure-3PSID"))
+        }).unwrap_or(false);
+        let has_page_id = auth
+            .page_id
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
         let canary_valid = if has_cookie {
             self.innertube.is_session_valid().await
         } else {
             false
         };
 
-        let home_sections = self.innertube.home().await.unwrap_or_default();
+        let home_res = self.innertube.home().await;
+        let home_status = fetch_status(&home_res);
+        let home_sections = home_res.unwrap_or_default();
         let mut remote_history: Vec<Song> = Vec::new();
         let mut liked_songs: Vec<Song> = Vec::new();
         let mut liked_playlists: Vec<BrowseSection> = Vec::new();
+        let mut history_status = "skipped_no_cookie".to_string();
+        let mut liked_status = "skipped_no_cookie".to_string();
+        let mut playlists_status = "skipped_no_cookie".to_string();
 
         // Always attempt authenticated fetches when cookies are present — never let a single
         // `account_menu` canary quirk hide the user's real history, likes, or playlists.
@@ -456,6 +499,9 @@ impl SanjeVibeCore {
                 self.innertube.liked_songs(),
                 self.innertube.liked_playlists(),
             );
+            history_status = fetch_status(&hist);
+            liked_status = fetch_status(&likes);
+            playlists_status = fetch_status(&pls);
             if let Ok(h) = hist {
                 remote_history = h;
             }
@@ -470,18 +516,62 @@ impl SanjeVibeCore {
             || !remote_history.is_empty()
             || !liked_songs.is_empty()
             || !liked_playlists.is_empty();
-        tracing::info!(
-            "sync_home_taste: has_cookie={has_cookie} canary_valid={canary_valid} session_valid={session_valid} home_sections={} history={} liked_songs={} liked_playlists={}",
-            home_sections.len(),
-            remote_history.len(),
-            liked_songs.len(),
-            liked_playlists.len()
-        );
+
+        // Persist authenticated results into the local library so Favorites and Recently played
+        // reflect the real YouTube Music account. Guest/logged-out responses never touch rows.
+        let mut persisted_liked = 0usize;
+        let mut persisted_history = 0usize;
+        if session_valid {
+            if !liked_songs.is_empty() {
+                match self.cache.db.mark_remote_liked(&liked_songs) {
+                    Ok(n) => persisted_liked = n,
+                    Err(e) => tracing::warn!("persisting remote liked songs failed: {e}"),
+                }
+            }
+            if !remote_history.is_empty() {
+                match self.cache.db.record_remote_history(&remote_history, 6) {
+                    Ok(n) => persisted_history = n,
+                    Err(e) => tracing::warn!("persisting remote history failed: {e}"),
+                }
+            }
+        }
+
         self.history_count.store(remote_history.len(), Ordering::Relaxed);
         self.liked_songs_count.store(liked_songs.len(), Ordering::Relaxed);
         let playlist_item_count: usize = liked_playlists.iter().map(|s| s.items.len()).sum();
         self.liked_playlists_count
             .store(playlist_item_count, Ordering::Relaxed);
+
+        // Why Home is falling back to the raw (guest/seasonal) feed. Always non-empty so silent
+        // fallbacks are diagnosable from logcat without leaking any secret values.
+        let fallback_reason = if !has_cookie {
+            "no_cookie"
+        } else if !session_valid {
+            "session_invalid"
+        } else if home_sections.is_empty() {
+            "home_empty"
+        } else {
+            "none"
+        };
+        tracing::info!(
+            "sync_home_taste diagnostics: auth_connected={has_cookie} has_sapisid={has_sapisid} has_sid={has_sid} auth_user={} has_page_id={has_page_id} canary_valid={canary_valid} session_valid={session_valid} home_status={home_status} home_sections={} liked_status={liked_status} liked_count={} history_status={history_status} history_count={} playlists_status={playlists_status} playlists_count={playlist_item_count} persisted_liked={persisted_liked} persisted_history={persisted_history} fallback_reason={fallback_reason}",
+            auth.auth_user.as_deref().unwrap_or("none"),
+            home_sections.len(),
+            liked_songs.len(),
+            remote_history.len(),
+        );
+
+        // Surface a signed-in-but-logged-out session instead of silently showing guest mixes.
+        if has_cookie {
+            let last_error = if session_valid {
+                None
+            } else {
+                Some(format!(
+                    "YouTube Music answered as signed out (home={home_status}, history={history_status}, liked={liked_status}, playlists={playlists_status}). Reconnect your YouTube Music account to refresh."
+                ))
+            };
+            *self.last_auth_error.lock().await = last_error;
+        }
 
         let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
         let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();
@@ -2221,5 +2311,30 @@ mod tests {
 
         // Missing SAPISID must return clear error
         assert!(parse_ytmusic_cookie_input("SID=only_sid").is_err());
+    }
+
+    #[test]
+    fn fetch_status_reports_only_non_secret_failure_kinds() {
+        let ok: Result<Vec<String>> = Ok(vec![]);
+        assert_eq!(fetch_status(&ok), "ok");
+
+        // HTTP responses are reduced to the status code — bodies can echo account material.
+        let unauthorized: Result<Vec<String>> = Err(crate::error::CoreError::Http {
+            status: 401,
+            message: "SENSITIVE_BODY".into(),
+        });
+        let tag = fetch_status(&unauthorized);
+        assert_eq!(tag, "http_401");
+        assert!(!tag.contains("SENSITIVE"));
+
+        // Local error text (which may describe stored session material) is never surfaced.
+        let invalid: Result<Vec<String>> =
+            Err(crate::error::CoreError::InvalidState("cookie material".into()));
+        assert_eq!(fetch_status(&invalid), "error");
+
+        let json_err: Result<Vec<String>> = Err(crate::error::CoreError::from(
+            serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+        ));
+        assert_eq!(fetch_status(&json_err), "json");
     }
 }

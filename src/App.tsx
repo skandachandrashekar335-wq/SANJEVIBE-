@@ -363,6 +363,9 @@ export default function App() {
         setHomeSectionsSynced(payload.sections);
         setAuthDiagnostics(payload.diagnostics);
         if (prof) setTasteProfile(prof);
+        // Remote likes/history are persisted into SQLite during sync — reload the library so
+        // Favorites and Recently played reflect the signed-in YouTube Music account.
+        void refreshLibrary();
       } else {
         const [sel, diag, prof] = await Promise.all([
           sanjeVibeApi.getFeaturedSelection(),
@@ -378,7 +381,7 @@ export default function App() {
     } finally {
       if (forceSync) setHomeSyncing(false);
     }
-  }, []);
+  }, [refreshLibrary]);
 
   const syncMusicTasteWithCloud = useCallback(
     async (user: FirebaseTasteUser) => {
@@ -933,6 +936,8 @@ export default function App() {
           setAuthDiagnostics(payload.diagnostics);
           const refreshed = await sanjeVibeApi.getAuthState();
           setAuthState(refreshed);
+          // The sync persisted remote likes/history into SQLite — reload Library/Favorites.
+          void refreshLibrary();
           setStatusMessage("YouTube Music connected.");
           setAuthModalOpen(false);
         })
@@ -961,7 +966,7 @@ export default function App() {
         );
       })
       .finally(() => setYtMusicSigningIn(false));
-  }, []);
+  }, [refreshLibrary]);
 
   const handleSignOutYouTubeMusic = useCallback(() => {
     if (!isTauriRuntime()) return;

@@ -986,6 +986,35 @@ async fn exclude_artist(
 
 static INIT_LOGGING: std::sync::Once = std::sync::Once::new();
 
+/// `std::io::Write` sink that forwards formatted `tracing` records into the `log` crate so they
+/// surface in Android logcat (stdout is a no-op on Android). Emits no cookie/session material —
+/// only whatever the caller already put in the event message.
+#[cfg(target_os = "android")]
+struct AndroidLogWriter;
+
+#[cfg(target_os = "android")]
+impl std::io::Write for AndroidLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                log::info!("{line}");
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_log_writer() -> AndroidLogWriter {
+    AndroidLogWriter
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     INIT_LOGGING.call_once(|| {
@@ -1014,6 +1043,15 @@ pub fn run() {
             eprintln!("SanjeVibe panic at {loc}: {msg}");
         }));
 
+        // Android discards stdout, so a plain fmt subscriber would silently swallow every
+        // `tracing` diagnostic (auth/sync status lines). Forward formatted records into the
+        // `log` crate so they reach logcat under the `SanjeVibe` tag.
+        #[cfg(target_os = "android")]
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("sanjevibe=info,sanjevibe_core=info")
+            .with_writer(android_log_writer)
+            .try_init();
+        #[cfg(not(target_os = "android"))]
         let _ = tracing_subscriber::fmt()
             .with_env_filter("sanjevibe=info,sanjevibe_core=info")
             .try_init();

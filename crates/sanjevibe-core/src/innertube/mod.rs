@@ -4,7 +4,8 @@ pub mod parser;
 
 use crate::error::{CoreError, Result};
 use crate::innertube::auth::{
-    extract_sapisid, is_innertube_response_signed_in, merge_set_cookie_headers, normalize_auth_state,
+    extract_sapisid, is_innertube_response_logged_out, is_innertube_response_signed_in,
+    merge_set_cookie_headers, normalize_auth_state,
     save_auth_to_keychain, save_auth_to_private_file,
 };
 use crate::innertube::client::{
@@ -226,7 +227,7 @@ impl InnerTubeClient {
         let json = self
             .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
             .await?;
-        if !is_innertube_response_signed_in(&json) {
+        if is_innertube_response_logged_out(&json) {
             return Ok(Vec::new());
         }
         Ok(parse_songs(&json))
@@ -241,7 +242,7 @@ impl InnerTubeClient {
         let json = self
             .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
             .await?;
-        if !is_innertube_response_signed_in(&json) {
+        if is_innertube_response_logged_out(&json) {
             return Ok(Vec::new());
         }
         Ok(parse_browse_page(&json).sections)
@@ -256,7 +257,7 @@ impl InnerTubeClient {
         let json = self
             .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
             .await?;
-        if !is_innertube_response_signed_in(&json) {
+        if is_innertube_response_logged_out(&json) {
             return Ok(Vec::new());
         }
         Ok(parse_songs(&json))
@@ -861,8 +862,16 @@ impl InnerTubeClient {
         }
         if has_login_cookie {
             if let Some(ref cookie) = auth.cookie {
-                if let Ok(ch) = HeaderValue::from_str(cookie) {
-                    headers.insert(COOKIE, ch);
+                match HeaderValue::from_str(cookie) {
+                    Ok(ch) => {
+                        headers.insert(COOKIE, ch);
+                    }
+                    Err(_) => {
+                        // Never log cookie contents — only the fact that the header was rejected.
+                        tracing::warn!(
+                            "auth cookie header rejected by HTTP client (invalid characters); sending unauthenticated request"
+                        );
+                    }
                 }
                 if let Some(hash) = compute_sapisidhash_header(
                     cookie,
@@ -1122,6 +1131,13 @@ mod tests {
             }
         });
         assert!(is_innertube_response_signed_in(&signed_in_ctx));
+
+        // Negative gate used by history / liked songs / liked playlists: detect the logged-out
+        // canary, but never drop a signed-in payload that merely omits `logged_in` tracking
+        // (that false negative is what silently zeroed out favorites).
+        assert!(is_innertube_response_logged_out(&logged_out_200));
+        assert!(!is_innertube_response_logged_out(&signed_in_menu));
+        assert!(!is_innertube_response_logged_out(&signed_in_ctx));
     }
 
     #[test]
