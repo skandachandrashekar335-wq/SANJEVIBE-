@@ -1,4 +1,6 @@
 pub mod adaptive;
+pub mod filter;
+pub mod ranker;
 
 pub use adaptive::{
     apply_radio_parity_ranking, apply_transition_boosts, blended_recency_decay,
@@ -7,6 +9,8 @@ pub use adaptive::{
     AdaptiveTasteSnapshot, CompactTasteExport, RecommendationMode, TasteEvent, TasteSignalKind,
     TimeBucket, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
 };
+pub use filter::{canonical_track_key, filter_and_dedupe_autoplay, is_autoplay_junk};
+pub use ranker::{fuse_and_rank_autoplay, rerank_tier2_on_skip, AutoPlayDiagnostics};
 
 use crate::models::{
     ArtistWeight, BrowseItem, BrowseSection, ExploreSyncPayload, FeaturedSelection, FeaturedSource,

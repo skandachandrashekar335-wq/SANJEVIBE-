@@ -978,6 +978,13 @@ fn get_tiered_artwork(
 }
 
 #[tauri::command]
+async fn get_autoplay_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<sanjevibe_core::taste::AutoPlayDiagnostics, String> {
+    Ok(state.core.get_autoplay_diagnostics().await)
+}
+
+#[tauri::command]
 async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String> {
     Ok(state.core.get_sync_status().await)
 }
@@ -1354,6 +1361,7 @@ pub fn run() {
             sync_taste_now,
             sync_home_taste,
             get_tiered_artwork,
+            get_autoplay_diagnostics,
             get_sync_status,
             more_like_this,
             reset_taste_profile,

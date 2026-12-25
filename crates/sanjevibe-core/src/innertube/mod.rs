@@ -547,6 +547,65 @@ impl InnerTubeClient {
         Ok(parse_songs(&json))
     }
 
+    /// Returns `(radio_songs, related_songs)` by fusing `RDAMVM<videoId>` with the `"Related"`
+    /// tab browse endpoint when YouTube Music provides it inside `/next`.
+    pub async fn up_next_mix_with_related(&self, video_id: &str) -> Result<(Vec<Song>, Vec<Song>)> {
+        let radio_id = format!("RDAMVM{video_id}");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "videoId": video_id,
+            "playlistId": radio_id,
+        });
+        let api_base = self.ytmusic_api_base().await;
+        if let Ok(Ok(json)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.post_innertube(&WEB_REMIX, &format!("{api_base}/next"), body, true),
+        )
+        .await
+        {
+            let radio_songs: Vec<Song> = parse_songs(&json)
+                .into_iter()
+                .filter(|s| s.id != video_id && (s.duration == 0 || s.duration <= 12 * 60))
+                .map(|mut s| {
+                    s.title = clean_display_title(&s.title, &s.artist);
+                    s
+                })
+                .collect();
+
+            // Optionally fetch the "Related" tab browseId inside `/next` (fast 4s cap)
+            let mut related_songs = Vec::new();
+            if let Some(rel_id) = extract_related_browse_id(&json) {
+                let rel_body = serde_json::json!({
+                    "context": self.build_context(&WEB_REMIX, true, None, None).await,
+                    "browseId": rel_id,
+                });
+                if let Ok(Ok(rel_json)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.post_innertube(&WEB_REMIX, &format!("{api_base}/browse"), rel_body, true),
+                )
+                .await
+                {
+                    related_songs = parse_songs(&rel_json)
+                        .into_iter()
+                        .filter(|s| s.id != video_id && (s.duration == 0 || s.duration <= 12 * 60))
+                        .map(|mut s| {
+                            s.title = clean_display_title(&s.title, &s.artist);
+                            s
+                        })
+                        .take(15)
+                        .collect();
+                }
+            }
+
+            if !radio_songs.is_empty() || !related_songs.is_empty() {
+                return Ok((radio_songs, related_songs));
+            }
+        }
+
+        let fallback = self.up_next_mix(video_id).await?;
+        Ok((fallback, Vec::new()))
+    }
+
     /// Up Next Mix / AutoPlay Radio for a song. Routes through authenticated `WEB_REMIX`
     /// (`music.youtube.com/youtubei/v1/next`) first so it shares the exact same auth headers as
     /// Home/Explore/Search/Library, falling back to `WEB` only if empty or unreachable.
@@ -1182,6 +1241,22 @@ impl InnerTubeClient {
 }
 
 pub type SharedInnerTube = Arc<InnerTubeClient>;
+
+fn extract_related_browse_id(json: &Value) -> Option<String> {
+    let tabs = json.pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")?.as_array()?;
+    for t in tabs {
+        let tr = t.get("tabRenderer")?;
+        let title = tr.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if title.eq_ignore_ascii_case("related") {
+            if let Some(id) = tr.pointer("/endpoint/browseEndpoint/browseId").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 fn clean_display_title(title: &str, artist: &str) -> String {
     let cleaned = clean_title(title);

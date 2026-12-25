@@ -17,6 +17,8 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
+  ThumbsDown,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -185,6 +187,22 @@ export function MobileNowPlaying({
               className="flex h-11 w-11 items-center justify-center rounded-full text-[#94A3B8]"
             >
               <ArrowDownCircle className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              aria-label="More like this"
+              onClick={() => void sanjeVibeApi.moreLikeThis(track).catch(() => {})}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#94A3B8] hover:text-[#22C55E]"
+            >
+              <Sparkles className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Not interested"
+              onClick={() => void sanjeVibeApi.setDisliked(track, true).catch(() => {})}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#94A3B8] hover:text-[#EF4444]"
+            >
+              <ThumbsDown className="h-4 w-4" />
             </button>
             <button
               type="button"

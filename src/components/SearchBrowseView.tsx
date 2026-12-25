@@ -2724,6 +2724,15 @@ function TrackRow({
         </button>
         <button
           type="button"
+          onClick={() => void sanjeVibeApi.moreLikeThis(song).catch(() => {})}
+          title="More like this"
+          aria-label="More like this"
+          className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#22C55E]"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
           onClick={onDislike}
           aria-label="Not interested"
           className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#F1F2F5]"

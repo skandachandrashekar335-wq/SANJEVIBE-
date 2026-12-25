@@ -228,6 +228,16 @@ export interface ExploreSyncPayload {
 
 export type RepeatMode = "off" | "all" | "one";
 
+export interface AutoPlayDiagnostics {
+  radioCount: number;
+  relatedCount: number;
+  transitionCount: number;
+  junkFiltered: number;
+  deduped: number;
+  languageCoherencePct: number;
+  finalCount: number;
+}
+
 export interface HomeSyncPayload {
   featured: FeaturedSelection;
   sections: BrowseSection[];
@@ -538,6 +548,7 @@ export const sanjeVibeApi = {
   syncTasteNow: () => call<FeaturedSelection>("sync_taste_now"),
   syncHomeTaste: () => call<HomeSyncPayload>("sync_home_taste"),
   getSyncStatus: () => call<SyncState>("get_sync_status"),
+  getAutoplayDiagnostics: () => call<AutoPlayDiagnostics>("get_autoplay_diagnostics"),
   moreLikeThis: (song: Song) => call<void>("more_like_this", { song }),
   resetTasteProfile: () => call<void>("reset_taste_profile"),
   getAuthDiagnostics: () => call<AuthDiagnostics>("get_auth_diagnostics"),

@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
+
+//! Coherent multi-signal AutoPlay reranker, diagnostics, and live skip-pivot engine.
+
+use crate::models::Song;
+use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
+use crate::taste::filter::{canonical_track_key, is_autoplay_junk};
+use crate::taste::{detect_track_language, split_artists, TrackLanguage};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPlayDiagnostics {
+    pub radio_count: usize,
+    pub related_count: usize,
+    pub transition_count: usize,
+    pub junk_filtered: usize,
+    pub deduped: usize,
+    pub language_coherence_pct: u8,
+    pub final_count: usize,
+}
+
+fn primary_artist_key(song: &Song) -> String {
+    split_artists(&song.artist)
+        .into_iter()
+        .next()
+        .map(|a| a.trim().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Fuses `/next` `RDAMVM` radio, `"Related"` tab tracks, and local transitions:
+/// - In `ExactYoutubeOrder`, keeps radio order verbatim (only removing hard-blocked dislikes).
+/// - In `AdaptiveTasteMix` / `BalancedMix`, filters junk & canonical duplicates, respects
+///   local 30-day dislikes even when YT returns `INDIFFERENT`, enforces script/language
+///   coherence when seed language is clear, and applies a 1-per-4-track artist diversity cap
+///   (with max-2 consecutive hard cap fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn fuse_and_rank_autoplay(
+    radio_songs: Vec<Song>,
+    related_songs: Vec<Song>,
+    transition_songs: Vec<Song>,
+    seed_song: &Song,
+    mode: RecommendationMode,
+    snapshot: &AdaptiveTasteSnapshot,
+    blocked_ids: &HashSet<String>,
+    recent_played_ids: &HashSet<String>,
+    excluded_artists: &HashSet<String>,
+    limit: usize,
+) -> (Vec<Song>, AutoPlayDiagnostics) {
+    let mut diag = AutoPlayDiagnostics {
+        radio_count: radio_songs.len(),
+        related_count: related_songs.len(),
+        transition_count: transition_songs.len(),
+        ..Default::default()
+    };
+
+    if mode == RecommendationMode::ExactYoutubeOrder {
+        let mut seen = HashSet::new();
+        let kept: Vec<Song> = radio_songs
+            .into_iter()
+            .filter(|s| {
+                s.id != seed_song.id
+                    && !blocked_ids.contains(&s.id)
+                    && !snapshot.hard_blocked_ids.contains(&s.id)
+                    && seen.insert(s.id.clone())
+            })
+            .take(limit)
+            .collect();
+        diag.final_count = kept.len();
+        diag.language_coherence_pct = 100;
+        return (kept, diag);
+    }
+
+    let seed_lang = detect_track_language(&seed_song.title, &seed_song.artist);
+    let excl_lower: HashSet<String> = excluded_artists
+        .iter()
+        .map(|a| a.trim().to_lowercase())
+        .collect();
+
+    let mut seen_ids = HashSet::new();
+    let mut seen_keys = HashSet::new();
+    seen_ids.insert(seed_song.id.clone());
+    seen_keys.insert(canonical_track_key(seed_song));
+
+    let mut scored: Vec<(f64, Song)> = Vec::new();
+    let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64| {
+        for (idx, s) in songs.into_iter().enumerate() {
+            if blocked_ids.contains(&s.id) || snapshot.hard_blocked_ids.contains(&s.id) {
+                continue;
+            }
+            let artist_lower = s.artist.to_lowercase();
+            if excl_lower.iter().any(|e| !e.is_empty() && artist_lower.contains(e)) {
+                continue;
+            }
+            if is_autoplay_junk(&s) {
+                diag.junk_filtered += 1;
+                continue;
+            }
+            if !seen_ids.insert(s.id.clone()) || !seen_keys.insert(canonical_track_key(&s)) {
+                diag.deduped += 1;
+                continue;
+            }
+            if recent_played_ids.contains(&s.id) {
+                continue;
+            }
+
+            let cand_lang = detect_track_language(&s.title, &s.artist);
+            let lang_bonus = match (seed_lang, cand_lang) {
+                (TrackLanguage::Unknown, _) | (_, TrackLanguage::Unknown) => 0.0,
+                (a, b) if a == b => 2.2,
+                _ => -3.2, // Strong coherence guard against random cross-language jumps
+            };
+
+            let rank_prior = (source_base - (idx as f64) * rank_decay).max(0.0);
+            let affinity = score_song_affinity(&s, snapshot);
+            let score = rank_prior + lang_bonus + affinity * 0.45;
+            scored.push((score, s));
+        }
+    };
+
+    ingest(radio_songs, 3.0, 0.08);
+    ingest(related_songs, 2.2, 0.06);
+    ingest(transition_songs, 2.6, 0.10);
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Diversity pass: prefer max 1 track per primary artist in any 4-track window,
+    // without ever promoting a cross-language mismatch (score penalty > 2.5 below best)
+    // ahead of a coherent track. Falls back cleanly to max 2 consecutive if needed.
+    let mut remaining: Vec<(f64, Song)> = scored;
+    let mut final_list = Vec::with_capacity(limit.min(remaining.len()));
+    while !remaining.is_empty() && final_list.len() < limit {
+        let best_score = remaining[0].0;
+        let recent_window: HashSet<String> = final_list
+            .iter()
+            .rev()
+            .take(3)
+            .map(primary_artist_key)
+            .filter(|a| !a.is_empty())
+            .collect();
+        let is_coherent_alt = |(sc, s): &(f64, Song)| {
+            let a = primary_artist_key(s);
+            let diverse = a.is_empty() || !recent_window.contains(&a);
+            if !diverse {
+                return false;
+            }
+            // Never let diversity bypass the language-coherence guard.
+            if seed_lang != TrackLanguage::Unknown {
+                let l = detect_track_language(&s.title, &s.artist);
+                if l != TrackLanguage::Unknown && l != seed_lang {
+                    return false;
+                }
+            }
+            *sc >= best_score - 2.5
+        };
+        let pick = remaining
+            .iter()
+            .position(is_coherent_alt)
+            .or_else(|| {
+                let len = final_list.len();
+                if len >= 2 {
+                    let a1 = primary_artist_key(&final_list[len - 1]);
+                    let a2 = primary_artist_key(&final_list[len - 2]);
+                    if !a1.is_empty() && a1 == a2 {
+                        return remaining.iter().position(|(sc, s)| {
+                            primary_artist_key(s) != a1 && *sc >= best_score - 2.5
+                        });
+                    }
+                }
+                Some(0)
+            })
+            .unwrap_or(0);
+        final_list.push(remaining.remove(pick).1);
+    }
+
+    if !final_list.is_empty() && seed_lang != TrackLanguage::Unknown {
+        let coherent = final_list
+            .iter()
+            .filter(|s| {
+                let l = detect_track_language(&s.title, &s.artist);
+                l == TrackLanguage::Unknown || l == seed_lang
+            })
+            .count();
+        diag.language_coherence_pct = ((coherent * 100) / final_list.len()).min(100) as u8;
+    } else {
+        diag.language_coherence_pct = 100;
+    }
+    diag.final_count = final_list.len();
+    (final_list, diag)
+}
+
+/// Immediately re-ranks ONLY upcoming Tier 2 AutoPlay slots (`current_index+1..`) after an
+/// early skip or `Not interested`. Never touches played history or Tier 1 `manual_queue`!
+pub fn rerank_tier2_on_skip(
+    items: &mut [Song],
+    current_index: usize,
+    skipped_song: &Song,
+    snapshot: &AdaptiveTasteSnapshot,
+) {
+    let start = current_index.saturating_add(1);
+    if start >= items.len() {
+        return;
+    }
+    let skipped_artist = primary_artist_key(skipped_song);
+    let tail = &mut items[start..];
+    tail.sort_by(|a, b| {
+        let sa = score_song_affinity(a, snapshot)
+            - if a.id == skipped_song.id { 20.0 } else { 0.0 }
+            - if !skipped_artist.is_empty() && primary_artist_key(a) == skipped_artist {
+                3.5
+            } else {
+                0.0
+            };
+        let sb = score_song_affinity(b, snapshot)
+            - if b.id == skipped_song.id { 20.0 } else { 0.0 }
+            - if !skipped_artist.is_empty() && primary_artist_key(b) == skipped_artist {
+                3.5
+            } else {
+                0.0
+            };
+        sb.total_cmp(&sa)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::taste::TasteEvent;
+    use crate::taste::TasteSignalKind;
+
+    fn song(id: &str, title: &str, artist: &str, duration: u32) -> Song {
+        Song {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            thumbnail: None,
+            duration,
+        }
+    }
+
+    #[test]
+    fn fuses_radio_related_and_transitions_with_junk_dedupe_dislike_and_language_guard() {
+        let seed = song("s0", "Radhimaa", "Sai Abhyankkar", 240);
+        let radio = vec![
+            song("j1", "Rain 1 Hour Loop", "Sleep", 3600),
+            song("d1", "Disliked Tamil Track", "Anirudh", 200),
+            song("t1", "Oorum Blood (Official Video)", "Sai Abhyankkar", 210),
+            song("t2", "Oorum Blood (Lyric Video)", "Sai Abhyankkar", 210),
+            song("h1", "Tum Hi Ho", "Arijit Singh", 250),
+        ];
+        let related = vec![
+            song("t3", "Aasa Kooda", "Sai Abhyankkar", 215),
+            song("t4", "Katchi Sera", "Anirudh", 205),
+        ];
+        let trans = vec![song("t5", "Vikram Title", "Anirudh", 220)];
+        let mut blocked = HashSet::new();
+        blocked.insert("d1".to_string()); // SQLite dislike overrides YT INDIFFERENT!
+
+        let (ranked, diag) = fuse_and_rank_autoplay(
+            radio,
+            related,
+            trans,
+            &seed,
+            RecommendationMode::AdaptiveTasteMix,
+            &AdaptiveTasteSnapshot::default(),
+            &blocked,
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(diag.junk_filtered, 1);
+        assert_eq!(diag.deduped, 1);
+        assert!(diag.language_coherence_pct >= 75);
+        assert!(!ranked.iter().any(|s| s.id == "d1"));
+        assert!(!ranked.iter().any(|s| s.id == "j1"));
+        // Coherent Tamil tracks strictly outrank random cross-language Hindi track
+        assert!(ranked.iter().position(|s| s.id == "t4").unwrap() < ranked.iter().position(|s| s.id == "h1").unwrap());
+    }
+
+    #[test]
+    fn early_skip_reranks_only_tier2_after_current_index() {
+        let skipped = song("a1", "Skipped Track", "BadArtist", 200);
+        let mut items = vec![
+            song("prev", "Played", "Artist0", 200),
+            skipped.clone(),
+            song("a2", "Same Bad Artist", "BadArtist", 200),
+            song("g1", "Fresh Great Track", "GoodArtist", 200),
+        ];
+        let mut snap = AdaptiveTasteSnapshot::default();
+        snap.artist_scores.insert("goodartist".into(), 2.0);
+        let _ = TasteEvent::new(&skipped, TasteSignalKind::EarlySkip, None, 1_760_000_000);
+        rerank_tier2_on_skip(&mut items, 1, &skipped, &snap);
+        assert_eq!(items[0].id, "prev");
+        assert_eq!(items[1].id, "a1");
+        assert_eq!(items[2].id, "g1"); // Promoted immediately!
+        assert_eq!(items[3].id, "a2"); // Pushed back!
+    }
+
+    #[test]
+    fn artist_diversity_caps_to_one_per_four_track_window_when_alternatives_exist() {
+        let seed = song("s0", "Seed", "Other", 200);
+        let radio = vec![
+            song("1", "T1", "ArtA", 200),
+            song("2", "T2", "ArtA", 200),
+            song("3", "T3", "ArtA", 200),
+            song("4", "T4", "ArtB", 200),
+            song("5", "T5", "ArtC", 200),
+            song("6", "T6", "ArtD", 200),
+        ];
+        let (ranked, _) = fuse_and_rank_autoplay(
+            radio,
+            vec![],
+            vec![],
+            &seed,
+            RecommendationMode::AdaptiveTasteMix,
+            &AdaptiveTasteSnapshot::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            4,
+        );
+        let unique_artists: HashSet<String> = ranked.iter().map(primary_artist_key).collect();
+        assert_eq!(unique_artists.len(), 4);
+    }
+}

@@ -33,12 +33,12 @@ use crate::models::{
     RefKind, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile, TrackRecord,
 };
 use crate::taste::{
-    apply_radio_parity_ranking, apply_transition_boosts, build_language_safe_fallback_query,
-    build_personalized_explore, build_personalized_home_sections, build_reels_home_shelves,
-    build_seed_events_from_remote, build_taste_profile, compute_adaptive_snapshot,
-    filter_and_rank_autoplay_candidates, resolve_featured_selection, select_seed_song,
-    CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
-    MAX_TASTE_EVENTS,
+    apply_transition_boosts, build_language_safe_fallback_query, build_personalized_explore,
+    build_personalized_home_sections, build_reels_home_shelves, build_seed_events_from_remote,
+    build_taste_profile, compute_adaptive_snapshot, filter_and_rank_autoplay_candidates,
+    fuse_and_rank_autoplay, rerank_tier2_on_skip, resolve_featured_selection, select_seed_song,
+    AutoPlayDiagnostics, CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences,
+    TasteSignalKind, MAX_TASTE_EVENTS,
 };
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
@@ -149,6 +149,7 @@ pub struct SanjeVibeCore {
     liked_playlists_count: Arc<AtomicUsize>,
     last_sync_ms: Arc<Mutex<Option<i64>>>,
     is_syncing: Arc<AtomicBool>,
+    last_autoplay_diag: Arc<Mutex<AutoPlayDiagnostics>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +260,7 @@ impl SanjeVibeCore {
             liked_playlists_count: Arc::new(AtomicUsize::new(0)),
             last_sync_ms: Arc::new(Mutex::new(None)),
             is_syncing: Arc::new(AtomicBool::new(false)),
+            last_autoplay_diag: Arc::new(Mutex::new(AutoPlayDiagnostics::default())),
         })
     }
 
@@ -488,6 +490,10 @@ impl SanjeVibeCore {
 
     pub async fn check_session_valid(&self) -> bool {
         self.innertube.is_session_valid().await
+    }
+
+    pub async fn get_autoplay_diagnostics(&self) -> AutoPlayDiagnostics {
+        self.last_autoplay_diag.lock().await.clone()
     }
 
     pub async fn get_sync_status(&self) -> SyncState {
@@ -1322,8 +1328,10 @@ impl SanjeVibeCore {
         if advanced {
             let gen = self.abort_all_and_bump_gen().await;
             self.audio.stop();
-            {
+            let skip_pivot = {
                 let mut q = self.queue.lock().await;
+                let prev_song = q.current_track().cloned();
+                let listened = q.listened_accum_sec;
                 q.is_loading = true;
                 q.autoplay_finding = false;
                 q.last_error = None;
@@ -1331,6 +1339,26 @@ impl SanjeVibeCore {
                 q.next_prepared = None;
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
+                prev_song.map(|s| (s, listened))
+            };
+            // Instant early-skip pivot: re-ranks ONLY Tier 2 AutoPlay (leaves manual_queue intact!)
+            if let Some((skipped, listened)) = skip_pivot {
+                if let Some(sig) =
+                    TasteSignalKind::from_playback_progress(listened, skipped.duration)
+                {
+                    self.record_taste_signal(&skipped, sig);
+                    if matches!(sig, TasteSignalKind::EarlySkip | TasteSignalKind::InstantSkip) {
+                        let events = self
+                            .cache
+                            .db
+                            .list_taste_events(MAX_TASTE_EVENTS)
+                            .unwrap_or_default();
+                        let snap = compute_adaptive_snapshot(&events, Utc::now().timestamp());
+                        let mut q = self.queue.lock().await;
+                        let cur_idx = q.index;
+                        rerank_tier2_on_skip(&mut q.items, cur_idx, &skipped, &snap);
+                    }
+                }
             }
             self.spawn_load_current_and_prefetch(gen).await;
         }
@@ -1808,12 +1836,13 @@ impl SanjeVibeCore {
         let prefetch_slot = self.prefetch_abort.clone();
         let audio = self.audio.clone();
         let autoplay_flag = self.autoplay_similar_songs.clone();
+        let autoplay_diag_slot = self.last_autoplay_diag.clone();
 
         let task = tokio::spawn(async move {
             if !autoplay_flag.load(Ordering::SeqCst) {
                 return;
             }
-            let Ok(mix) = innertube.up_next_mix(&seed_song_id).await else {
+            let Ok((radio_mix, related_mix)) = innertube.up_next_mix_with_related(&seed_song_id).await else {
                 return;
             };
             if playback_gen.load(Ordering::SeqCst) != gen {
@@ -1854,28 +1883,52 @@ impl SanjeVibeCore {
                     });
                 let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
                 let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
-                let filtered = filter_and_rank_autoplay_candidates(
-                    mix,
-                    &seed_song,
-                    &prefs,
-                    &local_tracks,
-                    &queue_ids,
-                    &recent_ids,
-                    &excluded_track_ids,
-                    &excluded_artists,
-                    20,
-                );
+                let mut combined_recent = recent_ids.clone();
+                combined_recent.extend(queue_ids);
                 let adaptive_events = cache
                     .db
                     .list_taste_events(MAX_TASTE_EVENTS)
                     .unwrap_or_default();
-                let adaptive_snap =
+                let mut adaptive_snap =
                     compute_adaptive_snapshot(&adaptive_events, Utc::now().timestamp());
-                let filtered = apply_radio_parity_ranking(
-                    filtered,
+                let trans = cache.db.list_transitions_from(&seed_song.id, 10);
+                apply_transition_boosts(&mut adaptive_snap, &trans);
+                let by_id: std::collections::HashMap<&str, &Song> = local_tracks
+                    .iter()
+                    .map(|t| (t.song.id.as_str(), &t.song))
+                    .collect();
+                let trans_songs: Vec<Song> = trans
+                    .iter()
+                    .filter_map(|(id, _)| by_id.get(id.as_str()).map(|s| (*s).clone()))
+                    .collect();
+
+                let (filtered, diag) = fuse_and_rank_autoplay(
+                    radio_mix,
+                    related_mix,
+                    trans_songs,
+                    &seed_song,
                     prefs.radio_recommendation_mode,
                     &adaptive_snap,
+                    &excluded_track_ids,
+                    &combined_recent,
+                    &excluded_artists,
+                    20,
                 );
+                tracing::info!(
+                    "autoplay_diagnostics radio={} related={} transitions={} junk_filtered={} deduped={} coherence_pct={} final={}",
+                    diag.radio_count,
+                    diag.related_count,
+                    diag.transition_count,
+                    diag.junk_filtered,
+                    diag.deduped,
+                    diag.language_coherence_pct,
+                    diag.final_count
+                );
+                let diag_copy = diag.clone();
+                let slot = autoplay_diag_slot.clone();
+                tokio::spawn(async move {
+                    *slot.lock().await = diag_copy;
+                });
                 let count = filtered.len();
                 for s in filtered {
                     q.items.push(s.clone());
