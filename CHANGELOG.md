@@ -2,6 +2,20 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.5.0] - 2026-12-25
+
+### Added
+- **Recency-Weighted Adaptive Taste Engine (`crates/sanjevibe-core/src/taste/adaptive.rs`):** SQLite-backed `taste_events` (bounded to the latest 500 events with index) and `taste_weights` tables tracking explicit and implicit signals (`CompleteHigh +1.0`, `CompleteMid +0.4`, `EarlySkip -0.8`, `Replay24h +1.5`, `QueueAdd +0.8`, `Download +1.2`, `Like +3.0`, `Dislike -3.0`). Uses a blended exponential decay (`0.65` × 7-day half-life + `0.35` × 30-day half-life) plus a 10-track session vector.
+- **Dynamic Home Shelf & Radio Parity:** Adds the `Based on Your Recent Listening` shelf (~80% affinity/history/likes + ~20% fresh discovery tracks) on Home while keeping track radio focused (demoting last-7-day hard skips and preventing >2 consecutive tracks from the same primary artist).
+- **`Recommendation Mode` Toggle (Desktop & Mobile):** Choose between `Adaptive Taste Mix` (default on Home) and `Exact YouTube Order` (default on track radio) in `SettingsView.tsx` and `MobileTools.tsx`.
+- **Instant Post-Login Sync Events:** Added `sanjevibe://home-updated` (`HOME_EVENT_NAME`) emitted after `import_ytmusic_session` and desktop login polling so Home, History, and Library → Liked Songs refresh immediately without manual reload.
+- **Optional macOS Developer ID Signing & Notarization in CI:** `.github/workflows/release.yml` automatically switches from ad-hoc signing to Developer ID signing, `notarytool` submission, and stapling when `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` secrets are configured.
+
+### Fixed
+- **Truthful YouTube Music vs Firebase Account Status:** The header avatar green dot in `MobileShell.tsx` now reflects `authDiagnostics.sessionValid` (YouTube Music connected) only—never Firebase preference backup alone. `AuthModal.tsx` and `SettingsView.tsx` clearly separate primary **Connect YouTube Music** from optional **Cloud Preferences Sync (Optional)** and remove outdated cookie-paste wording.
+- **Multi-Origin Cookie Harvest & Liked Songs Fallback:** Desktop (`src-tauri/src/lib.rs`) and Android (`scripts/configure-android-release.py`) now harvest cookies across `music.youtube.com`, `www.youtube.com`, `www.google.com`, and `accounts.google.com`, pass `authuser` through to `import_ytmusic_session`, and fall back from `VLLM` → `LM` → `FEmusic_liked_videos` in `innertube/mod.rs`.
+- Bumped Android `versionCode` to `14` (above prior test builds) and version manifests to `1.5.0`.
+
 ## [1.4.1] - 2026-12-23
 
 ### Fixed
