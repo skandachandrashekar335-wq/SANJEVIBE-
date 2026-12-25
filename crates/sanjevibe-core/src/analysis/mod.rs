@@ -13,7 +13,7 @@ use symphonia::core::probe::Hint;
 
 const SILENCE_RMS: f32 = 0.00316; // -50 dBFS
 const MAX_ANALYSIS_DURATION_SECS: f64 = 15.0 * 60.0;
-const MAX_ANALYSIS_MONO_SECS: usize = 6 * 60; // Hard cap on buffered mono samples (~15.8 MB at 11.025 kHz)
+pub const MAX_ANALYSIS_MONO_SECS: usize = 6 * 60; // Hard cap on buffered mono samples (~15.8 MB at 11.025 kHz)
 const MIN_CONFIDENCE: f64 = 0.2;
 const MAX_TEMPO_CHANGE: f64 = 0.08;
 const CROSSFADE_FALLBACK_SECS: f64 = 12.0;

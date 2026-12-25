@@ -768,6 +768,16 @@ impl LibraryDb {
         .flatten()
     }
 
+    pub fn read_pragma_i64(&self, pragma_name: &str) -> Result<i64> {
+        let allowed = match pragma_name {
+            "cache_size" | "mmap_size" | "temp_store" => pragma_name,
+            _ => return Err(CoreError::InvalidState("Unsupported pragma name".into())),
+        };
+        let conn = self.conn.lock().unwrap();
+        let val: i64 = conn.query_row(&format!("PRAGMA {allowed}"), [], |r| r.get(0))?;
+        Ok(val)
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
