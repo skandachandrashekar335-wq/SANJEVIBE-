@@ -20,7 +20,7 @@
           "date": "2026-12-25",
           "localizedDescription": "v1.5.0: Truthful YouTube Music vs Firebase status, immediate post-login auto-sync events, multi-origin cookie harvest with authuser passthrough, VLLM/LM/FEmusic_liked_videos fallback, SQLite recency-weighted adaptive taste engine with Recommendation Mode toggle, VISIONOS-first playback, and macOS notarization-ready CI. Experimental unsigned iOS build.",
           "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.5.0/SanjeVibe-v1.5.0-ios-unsigned.ipa",
-          "size": 8220214
+          "size": 7490236
         }
       ]
     }
