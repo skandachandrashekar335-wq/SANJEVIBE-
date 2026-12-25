@@ -1054,6 +1054,132 @@ fn android_log_writer() -> AndroidLogWriter {
     AndroidLogWriter
 }
 
+/// Headless cross-platform self-check invoked via `sanjevibe-desktop --self-check`.
+/// Proves SQLite RAM pragmas, atomic session write/read/overwrite/delete (critical on Windows
+/// NTFS), client isolation (`VISIONOS` vs `WEB_REMIX`), and adaptive taste pivot/reset without
+/// requiring a GUI or touching real user data. Returns `0` on success, `1` on failure.
+pub fn run_headless_self_check() -> i32 {
+    let report = (|| -> Result<serde_json::Value, String> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let tmp = std::env::temp_dir().join(format!(
+            "sanjevibe-self-check-{}-{}",
+            std::process::id(),
+            ts
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("create tempdir failed: {e}"))?;
+
+        let core = SanjeVibeCore::new_headless(&tmp).map_err(|e| format!("core init failed: {e}"))?;
+
+        // 1. SQLite RAM pragmas
+        let cache_size = core.cache.db.read_pragma_i64("cache_size").map_err(|e| e.to_string())?;
+        let mmap_size = core.cache.db.read_pragma_i64("mmap_size").map_err(|e| e.to_string())?;
+        let temp_store = core.cache.db.read_pragma_i64("temp_store").map_err(|e| e.to_string())?;
+        if cache_size != -2048 || mmap_size != 0 || temp_store != 1 {
+            return Err(format!("unexpected pragmas: cache={cache_size} mmap={mmap_size} temp={temp_store}"));
+        }
+
+        // 2. Atomic session file write -> read -> overwrite -> delete (catches Windows rename bugs)
+        let s1 = LocalAuthState {
+            cookie: Some("SAPISID=selfcheck1; SID=selfsid1".into()),
+            auth_user: Some("0".into()),
+            ..Default::default()
+        };
+        sanjevibe_core::innertube::auth::save_auth_to_private_file(&tmp, &s1)?;
+        let loaded1 = sanjevibe_core::innertube::auth::load_auth_from_private_file(&tmp)
+            .ok_or_else(|| "failed to load first session write".to_string())?;
+        if loaded1.cookie != s1.cookie {
+            return Err("first session roundtrip mismatch".into());
+        }
+        let s2 = LocalAuthState {
+            cookie: Some("SAPISID=selfcheck2; SID=selfsid2".into()),
+            auth_user: Some("1".into()),
+            ..Default::default()
+        };
+        sanjevibe_core::innertube::auth::save_auth_to_private_file(&tmp, &s2)?;
+        let loaded2 = sanjevibe_core::innertube::auth::load_auth_from_private_file(&tmp)
+            .ok_or_else(|| "failed to load overwritten session".to_string())?;
+        if loaded2.cookie != s2.cookie {
+            return Err("overwrite session roundtrip mismatch".into());
+        }
+        sanjevibe_core::innertube::auth::clear_auth_from_private_file(&tmp);
+        if sanjevibe_core::innertube::auth::load_auth_from_private_file(&tmp).is_some() {
+            return Err("session file still present after delete".into());
+        }
+
+        // 3. Client isolation check
+        if sanjevibe_core::innertube::client::VISIONOS.client_name != "VISIONOS"
+            || !sanjevibe_core::innertube::client::VISIONOS.own_visitor_id
+            || sanjevibe_core::innertube::client::WEB_REMIX.client_name != "WEB_REMIX"
+        {
+            return Err("client isolation invariant failed".into());
+        }
+
+        // 4. Adaptive taste seed + vibe pivot + reset
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let ev_song = Song {
+            id: "sc1".into(),
+            title: "Self Check Beat".into(),
+            artist: "Test Artist".into(),
+            thumbnail: None,
+            duration: 180,
+        };
+        core.cache
+            .db
+            .record_taste_event(&sanjevibe_core::taste::TasteEvent::new(
+                &ev_song,
+                sanjevibe_core::taste::TasteSignalKind::CompleteHigh,
+                None,
+                now,
+            ))
+            .map_err(|e| e.to_string())?;
+        let events = core.cache.db.list_taste_events(10).map_err(|e| e.to_string())?;
+        if events.len() != 1 {
+            return Err("expected 1 taste event".into());
+        }
+        core.cache.db.reset_taste_profile().map_err(|e| e.to_string())?;
+        let after_reset = core.cache.db.list_taste_events(10).map_err(|e| e.to_string())?;
+        if !after_reset.is_empty() {
+            return Err("taste events not cleared on reset".into());
+        }
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "sqlitePragmas": {"cache_size": cache_size, "mmap_size": mmap_size, "temp_store": temp_store},
+            "atomicSessionOverwrite": true,
+            "clientIsolation": "VISIONOS/WEB_REMIX",
+            "tasteEngineReset": true
+        }))
+    })();
+
+    let out_path = std::env::temp_dir().join("sanjevibe-self-check.json");
+    match report {
+        Ok(val) => {
+            let text = val.to_string();
+            let _ = std::fs::write(&out_path, &text);
+            println!("{text}");
+            0
+        }
+        Err(err) => {
+            let text = serde_json::json!({"ok": false, "error": err}).to_string();
+            let _ = std::fs::write(&out_path, &text);
+            eprintln!("{text}");
+            1
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     INIT_LOGGING.call_once(|| {

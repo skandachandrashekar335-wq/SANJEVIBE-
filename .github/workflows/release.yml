@@ -68,6 +68,12 @@ jobs:
           DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
           DESKTOP_OAUTH_CLIENT_SECRET: ${{ secrets.DESKTOP_OAUTH_CLIENT_SECRET }}
         run: npx tauri build --target aarch64-apple-darwin --bundles app
+      - name: Run headless --self-check on built macOS binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BIN="target/aarch64-apple-darwin/release/bundle/macos/SanjeVibe.app/Contents/MacOS/sanjevibe-desktop"
+          "$APP_BIN" --self-check
       - name: Package & verify macOS DMG (optional Developer ID notarization, bypasses Finder AppleScript -10006)
         shell: bash
         env:
@@ -148,6 +154,19 @@ jobs:
           DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
           DESKTOP_OAUTH_CLIENT_SECRET: ${{ secrets.DESKTOP_OAUTH_CLIENT_SECRET }}
         run: npx tauri build --bundles msi,nsis
+      - name: Run native Windows Rust tests & headless --self-check
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          $exe = "target/release/sanjevibe-desktop.exe"
+          if (-not (Test-Path $exe)) { throw "Missing compiled Windows binary: $exe" }
+          $outFile = Join-Path $env:TEMP "sanjevibe-self-check.json"
+          if (Test-Path $outFile) { Remove-Item $outFile -Force }
+          $proc = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru
+          if (Test-Path $outFile) { Get-Content $outFile }
+          if ($proc.ExitCode -ne 0) { throw "Windows --self-check failed with exit code $($proc.ExitCode)" }
+          $json = Get-Content $outFile -Raw | ConvertFrom-Json
+          if (-not $json.ok) { throw "Windows --self-check JSON did not report ok=true" }
       - uses: actions/upload-artifact@v4
         with:
           name: sanjevibe-windows
