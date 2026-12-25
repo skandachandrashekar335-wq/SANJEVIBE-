@@ -68,8 +68,14 @@ jobs:
           DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
           DESKTOP_OAUTH_CLIENT_SECRET: ${{ secrets.DESKTOP_OAUTH_CLIENT_SECRET }}
         run: npx tauri build --target aarch64-apple-darwin --bundles app
-      - name: Package & verify macOS DMG (bypasses Finder AppleScript -10006)
+      - name: Package & verify macOS DMG (optional Developer ID notarization, bypasses Finder AppleScript -10006)
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
@@ -81,10 +87,40 @@ jobs:
           mkdir -p "$OUT"
           cp -R "$APP" "$STAGE/"
           xattr -cr "$STAGE/SanjeVibe.app"
-          codesign --force --deep --sign - --timestamp=none "$STAGE/SanjeVibe.app"
-          codesign --verify --deep --strict --verbose=2 "$STAGE/SanjeVibe.app"
-          ln -s /Applications "$STAGE/Applications"
-          hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "Importing Apple Developer ID certificate for signing & notarization..."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -base64 24)"
+            CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/{print $2; exit}')
+            if [ -z "$IDENTITY" ]; then
+              echo "ERROR: No Developer ID Application identity found in imported certificate"
+              exit 1
+            fi
+            codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$STAGE/SanjeVibe.app"
+            codesign --verify --deep --strict --verbose=2 "$STAGE/SanjeVibe.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              codesign --force --sign "$IDENTITY" --timestamp "$DMG"
+              xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun stapler staple "$DMG"
+            fi
+            rm -f "$CERT_PATH" "$KEYCHAIN_PATH"
+          else
+            echo "APPLE_CERTIFICATE not set — signing ad-hoc for local/Gatekeeper Open Anyway install"
+            codesign --force --deep --sign - --timestamp=none "$STAGE/SanjeVibe.app"
+            codesign --verify --deep --strict --verbose=2 "$STAGE/SanjeVibe.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          fi
           hdiutil verify "$DMG"
       - uses: actions/upload-artifact@v4
         with:
@@ -126,7 +162,7 @@ jobs:
     secrets: inherit
     with:
       tag: ${{ inputs.tag || github.ref_name }}
-      version_code: 10
+      version_code: 14
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)

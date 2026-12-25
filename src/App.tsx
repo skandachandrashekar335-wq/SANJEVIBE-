@@ -474,6 +474,7 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let unlistenAuth: (() => void) | undefined;
+    let unlistenHome: (() => void) | undefined;
     let unlistenDownload: (() => void) | undefined;
     if (isTauriRuntime()) {
       void sanjeVibeApi
@@ -496,6 +497,16 @@ export default function App() {
           unlistenAuth = fn;
         });
       void sanjeVibeApi
+        .onHomeUpdated((payload) => {
+          setFeaturedSelection(payload.featured);
+          setHomeSectionsSynced(payload.sections);
+          setAuthDiagnostics(payload.diagnostics);
+          void refreshLibrary();
+        })
+        .then((fn) => {
+          unlistenHome = fn;
+        });
+      void sanjeVibeApi
         .onDownloadProgress((ev) => {
           publishDownloadProgress(ev);
           if (ev.status === "completed") {
@@ -514,6 +525,7 @@ export default function App() {
     return () => {
       if (unlisten) unlisten();
       if (unlistenAuth) unlistenAuth();
+      if (unlistenHome) unlistenHome();
       if (unlistenDownload) unlistenDownload();
     };
   }, [
@@ -901,21 +913,21 @@ export default function App() {
     if (isAndroid) {
       const win = window as unknown as {
         __SANJEVIBE_NATIVE_AUTH__?: {
-          signInYouTubeMusic?: () => Promise<{ cookie: string }>;
+          signInYouTubeMusic?: () => Promise<{ cookie: string; authUser?: string | null }>;
         };
         SanjeVibeAndroidAuth?: {
           signInYouTubeMusic?: () => void;
         };
-        __svYtResolve?: (v: { cookie: string }) => void;
+        __svYtResolve?: (v: { cookie: string; authUser?: string | null }) => void;
         __svYtReject?: (err: Error) => void;
       };
 
-      const startYtMusicLogin = (): Promise<{ cookie: string }> => {
+      const startYtMusicLogin = (): Promise<{ cookie: string; authUser?: string | null }> => {
         if (win.__SANJEVIBE_NATIVE_AUTH__?.signInYouTubeMusic) {
           return win.__SANJEVIBE_NATIVE_AUTH__.signInYouTubeMusic();
         }
         if (win.SanjeVibeAndroidAuth?.signInYouTubeMusic) {
-          return new Promise<{ cookie: string }>((resolve, reject) => {
+          return new Promise<{ cookie: string; authUser?: string | null }>((resolve, reject) => {
             win.__svYtResolve = resolve;
             win.__svYtReject = reject;
             win.SanjeVibeAndroidAuth!.signInYouTubeMusic!();
@@ -929,8 +941,12 @@ export default function App() {
       };
 
       void startYtMusicLogin()
-        .then(async ({ cookie }) => {
-          const payload = await sanjeVibeApi.importYtmusicSession(cookie);
+        .then(async ({ cookie, authUser }) => {
+          const payload = await sanjeVibeApi.importYtmusicSession(
+            cookie,
+            undefined,
+            authUser ?? undefined
+          );
           setFeaturedSelection(payload.featured);
           setHomeSectionsSynced(payload.sections);
           setAuthDiagnostics(payload.diagnostics);

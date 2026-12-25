@@ -22,6 +22,7 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub const PLAYBACK_EVENT_NAME: &str = "sanjevibe://playback-state";
 pub const AUTH_EVENT_NAME: &str = "sanjevibe://auth-updated";
+pub const HOME_EVENT_NAME: &str = "sanjevibe://home-updated";
 pub const DOWNLOAD_PROGRESS_EVENT_NAME: &str = "sanjevibe://download-progress";
 
 struct AppState {
@@ -149,15 +150,21 @@ async fn set_brand_account_page_id(
 
 #[tauri::command]
 async fn import_ytmusic_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     raw_input: String,
     account_label: Option<String>,
+    auth_user: Option<String>,
 ) -> Result<HomeSyncPayload, String> {
-    state
+    let payload = state
         .core
-        .import_ytmusic_session(&raw_input, account_label)
+        .import_ytmusic_session_with_user(&raw_input, account_label, auth_user)
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+    let auth = state.core.innertube.auth_state().await;
+    let _ = app.emit(AUTH_EVENT_NAME, &auth);
+    let _ = app.emit(HOME_EVENT_NAME, &payload);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -265,10 +272,12 @@ async fn clear_auth_state(state: State<'_, AppState>) -> Result<(), String> {
 fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
     let win = app.get_webview_window("google-signin")?;
     let mut merged: HashMap<String, String> = HashMap::new();
-    // Read Google origins first, then music.youtube.com last so YT Music values win on conflicts
+    // Read Google/YouTube origins first, then music.youtube.com last so YT Music values win on conflicts
     for raw_url in [
         "https://google.com",
         "https://www.google.com",
+        "https://accounts.google.com",
+        "https://www.youtube.com",
         "https://music.youtube.com",
     ] {
         if let Ok(url) = raw_url.parse() {
@@ -358,6 +367,7 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
                         if payload.diagnostics.session_valid {
                             let auth = core_poll.innertube.auth_state().await;
                             let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
+                            let _ = app_poll.emit(HOME_EVENT_NAME, &payload);
                             if let Some(w_close) = app_poll.get_webview_window("google-signin") {
                                 let _ = w_close.close();
                             }

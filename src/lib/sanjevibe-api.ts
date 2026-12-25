@@ -261,11 +261,15 @@ export interface ArtistWeight {
 
 export type EraPreference = "modern" | "balanced" | "classic";
 
+export type RecommendationMode = "exactYoutubeOrder" | "adaptiveTasteMix";
+
 export interface TastePreferences {
   preferredLanguages: string[];
   eraPreference: EraPreference;
   lockAutoplayLanguage: boolean;
   autoFollowSessionLanguage: boolean;
+  homeRecommendationMode?: RecommendationMode;
+  radioRecommendationMode?: RecommendationMode;
 }
 
 export interface TasteProfile {
@@ -324,6 +328,7 @@ export interface PlaybackStateEvent {
 
 export const PLAYBACK_EVENT_NAME = "sanjevibe://playback-state";
 export const AUTH_EVENT_NAME = "sanjevibe://auth-updated";
+export const HOME_UPDATED_EVENT_NAME = "sanjevibe://home-updated";
 export const DOWNLOAD_PROGRESS_EVENT_NAME = "sanjevibe://download-progress";
 
 export const ISO_EQ_FREQUENCIES = [
@@ -388,10 +393,15 @@ export const sanjeVibeApi = {
   openGoogleSignIn: () => call<void>("open_google_signin"),
   completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
   desktopGoogleSignIn: () => call<string>("desktop_google_sign_in"),
-  importYtmusicSession: (rawInput: string, accountLabel?: string) =>
+  importYtmusicSession: (
+    rawInput: string,
+    accountLabel?: string,
+    authUser?: string
+  ) =>
     call<HomeSyncPayload>("import_ytmusic_session", {
       rawInput,
       accountLabel: accountLabel ?? null,
+      authUser: authUser ?? null,
     }),
 
   // Lyrics
@@ -532,6 +542,17 @@ export const sanjeVibeApi = {
       return () => {};
     }
     return listen<LocalAuthState>(AUTH_EVENT_NAME, (event) => {
+      handler(event.payload);
+    });
+  },
+
+  onHomeUpdated: async (
+    handler: (payload: HomeSyncPayload) => void
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<HomeSyncPayload>(HOME_UPDATED_EVENT_NAME, (event) => {
       handler(event.payload);
     });
   },

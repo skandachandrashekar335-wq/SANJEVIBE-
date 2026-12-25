@@ -367,7 +367,9 @@ export function MobilePrivacy({
             YouTube Music / Google Sign-In
           </p>
           <p className="text-[12px] text-[#94A3B8]">
-            {authDiagnostics?.sessionValid ? "Connected" : "Not linked (Guest mode)"}
+            {authDiagnostics?.sessionValid
+              ? "YouTube Music connected"
+              : "YouTube Music not linked (Guest mode)"}
           </p>
         </div>
         <span className="text-[12px] font-semibold text-[#3B82F6]">Manage</span>

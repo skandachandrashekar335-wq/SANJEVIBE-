@@ -70,12 +70,18 @@ export function AuthModal({
                 id="auth-dialog-title"
                 className="font-display text-base font-semibold text-[#F1F2F5]"
               >
-                {firebaseUser ? "SanjeVibe Account" : "Sign in to SanjeVibe"}
+                {ytMusicSignedIn
+                  ? "SanjeVibe Account"
+                  : firebaseUser
+                    ? "Connect YouTube Music"
+                    : "Sign in to SanjeVibe"}
               </h2>
               <p className="text-xs text-[#9299A6]">
-                {firebaseUser
-                  ? "Cross-device sync active"
-                  : "Sync your likes, playlists & taste"}
+                {ytMusicSignedIn
+                  ? "YouTube Music library & recommendations synced"
+                  : firebaseUser
+                    ? "Preferences backup active · YouTube Music not linked"
+                    : "Sync your likes, history & recommendations"}
               </p>
             </div>
           </div>
@@ -92,10 +98,9 @@ export function AuthModal({
         <div className="mt-4 flex items-start gap-2.5 rounded-[10px] border border-[#22C55E]/25 bg-[#22C55E]/5 px-3 py-2.5 text-[12px] leading-relaxed text-[#D1D5DB]">
           <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#22C55E]" />
           <p className="text-[#9299A6]">
-            Firebase syncs only your SanjeVibe library &amp; Taste Profile
-            (likes, playlists, listening history, skips, language/era settings,
-            and EQ presets) across macOS, Windows, and Android. InnerTube powers
-            catalog &amp; audio streams directly.
+            Your YouTube Music session stays strictly on-device (OS Keychain /
+            app-private storage). Optional cloud sync backs up only EQ presets,
+            language/era preferences, and SanjeVibe library metadata.
           </p>
         </div>
 
@@ -133,92 +138,105 @@ export function AuthModal({
                 >
                   {ytMusicSigningIn
                     ? "Waiting for YouTube Music login…"
-                    : "Sign in with YouTube Music"}
+                    : "Connect YouTube Music"}
                 </button>
               )}
               <p className="mt-2 text-[11px] leading-relaxed text-[#626B79]">
-                Sign in once via Google&apos;s own login page to sync your real
-                YouTube Music history, likes, playlists &amp; Up Next mix. Stored
-                only in OS Keychain / app-private storage.
+                Sync your Likes, History &amp; YouTube recommendations via
+                Google&apos;s own sign-in page. Stored only in OS Keychain /
+                app-private storage.
               </p>
             </div>
           )}
 
-          {firebaseUser ? (
-            <>
-              <div className="flex items-center gap-3 rounded-[10px] border border-[#272D38] bg-[#0C0E13] p-3">
-                {firebaseUser.photoURL ? (
-                  <img
-                    src={firebaseUser.photoURL}
-                    alt={firebaseUser.displayName ?? "Account"}
-                    className="h-10 w-10 rounded-full object-cover"
-                  />
-                ) : (
-                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[#15242B] text-sm font-semibold text-[#22C55E]">
-                    {(firebaseUser.displayName || firebaseUser.email || "U")
-                      .slice(0, 1)
-                      .toUpperCase()}
-                  </span>
-                )}
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold text-[#F1F2F5]">
-                    {firebaseUser.displayName ?? "Google Account"}
-                  </p>
-                  <p className="truncate text-xs text-[#9299A6]">
-                    {firebaseUser.email}
-                  </p>
-                  {lastTasteSyncAt && (
-                    <p className="mt-0.5 flex items-center gap-1 text-[11px] text-[#22C55E]">
-                      <CheckCircle2 className="h-3 w-3" />
-                      Synced {new Date(lastTasteSyncAt).toLocaleTimeString()}
-                    </p>
+          {/* Secondary: Optional Cloud Preferences Sync (Firebase) */}
+          <div className="rounded-[10px] border border-[#272D38]/70 bg-[#0C0E13]/60 p-3">
+            <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#9299A6]">
+              Cloud Preferences Sync (Optional)
+            </p>
+            <p className="mb-2.5 text-[11px] leading-relaxed text-[#626B79]">
+              Does not sync YouTube Music library or history — backs up EQ
+              presets and taste preferences across devices.
+            </p>
+
+            {firebaseUser ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-3 rounded-[8px] border border-[#272D38] bg-[#12151C] p-2.5">
+                  {firebaseUser.photoURL ? (
+                    <img
+                      src={firebaseUser.photoURL}
+                      alt={firebaseUser.displayName ?? "Account"}
+                      className="h-9 w-9 rounded-full object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#191E28] text-xs font-semibold text-[#9299A6]">
+                      {(firebaseUser.displayName || firebaseUser.email || "U")
+                        .slice(0, 1)
+                        .toUpperCase()}
+                    </span>
                   )}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-[#F1F2F5]">
+                      {firebaseUser.displayName ?? "Google Account"}
+                    </p>
+                    <p className="truncate text-[11px] text-[#9299A6]">
+                      {firebaseUser.email}
+                    </p>
+                    {lastTasteSyncAt && (
+                      <p className="mt-0.5 text-[10px] text-[#9299A6]">
+                        Preferences backed up{" "}
+                        {new Date(lastTasteSyncAt).toLocaleTimeString()}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={tasteSyncing || !isTauri}
+                    onClick={onSyncNow}
+                    className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-[8px] border border-[#272D38] bg-[#191E28] px-3 text-xs font-medium text-[#F1F2F5] hover:border-[#269FD6]/50 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${tasteSyncing ? "animate-spin" : ""}`}
+                    />
+                    {tasteSyncing ? "Syncing…" : "Sync Now"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-[8px] border border-[#272D38] bg-[#191E28] px-3 text-xs font-medium text-[#F1F2F5] hover:border-[#EF4444]/50"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    Sign Out
+                  </button>
                 </div>
               </div>
-
-              <div className="flex gap-2">
+            ) : (
+              <div className="space-y-2">
                 <button
                   type="button"
-                  disabled={tasteSyncing || !isTauri}
-                  onClick={onSyncNow}
-                  className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-[8px] bg-[#269FD6] px-4 text-xs font-semibold text-[#07080B] hover:opacity-90 disabled:opacity-50"
+                  disabled={firebaseSigningIn}
+                  onClick={onSignInGoogle}
+                  className="flex min-h-[40px] w-full items-center justify-center gap-2.5 rounded-[8px] border border-[#272D38] bg-[#191E28] px-4 text-xs font-semibold text-[#F4F6F9] transition-colors hover:border-[#3B82F6]/50 disabled:opacity-60"
                 >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${tasteSyncing ? "animate-spin" : ""}`}
-                  />
-                  {tasteSyncing ? "Syncing…" : "Sync Now"}
+                  {firebaseSigningIn
+                    ? "Waiting for Google…"
+                    : "Continue with Google (Preferences)"}
                 </button>
-                <button
-                  type="button"
-                  onClick={onSignOut}
-                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-[8px] border border-[#272D38] bg-[#191E28] px-4 text-xs font-medium text-[#F1F2F5] hover:border-[#EF4444]/50"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  Sign Out
-                </button>
+                {firebaseSigningIn && (
+                  <button
+                    type="button"
+                    onClick={onCancelSignIn}
+                    className="min-h-[34px] w-full rounded-[8px] border border-[#272D38] text-xs text-[#9299A6] hover:text-[#F1F2F5]"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
-            </>
-          ) : (
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                disabled={firebaseSigningIn}
-                onClick={onSignInGoogle}
-                className="flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-[10px] bg-[#F4F6F9] px-4 text-sm font-semibold text-[#0B0F14] transition-opacity hover:opacity-90 disabled:opacity-60"
-              >
-                {firebaseSigningIn ? "Waiting for Google…" : "Continue with Google"}
-              </button>
-              {firebaseSigningIn && (
-                <button
-                  type="button"
-                  onClick={onCancelSignIn}
-                  className="min-h-[38px] w-full rounded-[8px] border border-[#272D38] text-xs text-[#9299A6] hover:text-[#F1F2F5]"
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-          )}
+            )}
+          </div>
 
           {authError && (
             <div className="rounded-[8px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-xs text-[#FCA5A5]">

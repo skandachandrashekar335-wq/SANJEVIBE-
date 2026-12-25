@@ -37,6 +37,8 @@ const DEFAULT_TASTE_PREFS: TastePreferences = {
   eraPreference: "modern",
   lockAutoplayLanguage: true,
   autoFollowSessionLanguage: true,
+  homeRecommendationMode: "adaptiveTasteMix",
+  radioRecommendationMode: "exactYoutubeOrder",
 };
 
 interface MobileToolsProps {
@@ -325,6 +327,50 @@ export function MobileTools({
             />
           </span>
         </button>
+
+        {/* Recommendation Mode (Home & Track Radio) */}
+        <div className="space-y-2 rounded-[10px] bg-[#161E29] px-3 py-2.5">
+          <div>
+            <p className="text-[13px] font-medium text-[#F4F6F9]">
+              Recommendation Mode
+            </p>
+            <p className="text-[11px] text-[#8896AA]">
+              Home blends recency-weighted taste; Radio defaults to YouTube order
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                ["adaptiveTasteMix", "Adaptive Taste Mix"],
+                ["exactYoutubeOrder", "Exact YouTube Order"],
+              ] as const
+            ).map(([mode, label]) => {
+              const active =
+                (tastePrefs.homeRecommendationMode ?? "adaptiveTasteMix") ===
+                mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() =>
+                    updateTastePrefs({
+                      ...tastePrefs,
+                      homeRecommendationMode: mode,
+                      radioRecommendationMode: mode,
+                    })
+                  }
+                  className={`min-h-[34px] rounded-[8px] px-2 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? "bg-[#3B82F6] text-white"
+                      : "bg-[#10151D] text-[#94A3B8] hover:text-[#F4F6F9]"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Google Takeout watch-history.json importer */}
         <button

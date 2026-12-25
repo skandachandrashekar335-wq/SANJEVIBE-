@@ -11,19 +11,19 @@ on:
       version_code:
         description: "Android versionCode"
         required: false
-        default: 9
+        default: 14
         type: number
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.4.0)"
+        description: "Release tag (e.g. v1.5.0)"
         required: true
-        default: "v1.4.1"
+        default: "v1.5.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 9
+        default: 14
         type: number
 
 permissions:
@@ -97,7 +97,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          VERSION_CODE="${{ inputs.version_code || 10 }}"
+          VERSION_CODE="${{ inputs.version_code || 14 }}"
           python3 scripts/configure-android-release.py --version-code "$VERSION_CODE" --version-name "$VERSION"
       - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash

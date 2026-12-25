@@ -1,3 +1,11 @@
+pub mod adaptive;
+
+pub use adaptive::{
+    apply_radio_parity_ranking, blended_recency_decay, build_adaptive_recent_shelf,
+    compute_adaptive_snapshot, score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode,
+    TasteEvent, TasteSignalKind, MAX_TASTE_EVENTS,
+};
+
 use crate::models::{
     ArtistWeight, BrowseItem, BrowseSection, ExploreSyncPayload, FeaturedSelection, FeaturedSource,
     PageRef, RefKind, Song, TasteProfile, TrackRecord,
@@ -63,6 +71,18 @@ pub struct TastePreferences {
     pub era_preference: EraPreference,
     pub lock_autoplay_language: bool,
     pub auto_follow_session_language: bool,
+    #[serde(default = "default_home_recommendation_mode")]
+    pub home_recommendation_mode: RecommendationMode,
+    #[serde(default = "default_radio_recommendation_mode")]
+    pub radio_recommendation_mode: RecommendationMode,
+}
+
+fn default_home_recommendation_mode() -> RecommendationMode {
+    RecommendationMode::AdaptiveTasteMix
+}
+
+fn default_radio_recommendation_mode() -> RecommendationMode {
+    RecommendationMode::ExactYoutubeOrder
 }
 
 impl Default for TastePreferences {
@@ -72,6 +92,8 @@ impl Default for TastePreferences {
             era_preference: EraPreference::Modern,
             lock_autoplay_language: true,
             auto_follow_session_language: true,
+            home_recommendation_mode: RecommendationMode::AdaptiveTasteMix,
+            radio_recommendation_mode: RecommendationMode::ExactYoutubeOrder,
         }
     }
 }

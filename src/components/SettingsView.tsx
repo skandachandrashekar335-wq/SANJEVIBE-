@@ -10,7 +10,13 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import type { FirebaseTasteUser } from "../lib/firebase";
-import type { AuthDiagnostics, LocalAuthState } from "../lib/sanjevibe-api";
+import {
+  sanjeVibeApi,
+  type AuthDiagnostics,
+  type LocalAuthState,
+  type RecommendationMode,
+  type TastePreferences,
+} from "../lib/sanjevibe-api";
 
 interface SettingsViewProps {
   authState: LocalAuthState;
@@ -51,9 +57,34 @@ export const SettingsView = memo(function SettingsView({
   const [pageIdDraft, setPageIdDraft] = useState(
     authDiagnostics?.pageId ?? authState.pageId ?? ""
   );
+  const [tastePrefs, setTastePrefs] = useState<TastePreferences>({
+    preferredLanguages: [],
+    eraPreference: "modern",
+    lockAutoplayLanguage: true,
+    autoFollowSessionLanguage: true,
+    homeRecommendationMode: "adaptiveTasteMix",
+    radioRecommendationMode: "exactYoutubeOrder",
+  });
   useEffect(() => {
     setPageIdDraft(authDiagnostics?.pageId ?? authState.pageId ?? "");
   }, [authDiagnostics?.pageId, authState.pageId]);
+  useEffect(() => {
+    void sanjeVibeApi
+      .getTastePreferences()
+      .then((prefs) => {
+        if (prefs) setTastePrefs(prefs);
+      })
+      .catch(() => {});
+  }, []);
+  const setRecMode = (mode: RecommendationMode) => {
+    const next: TastePreferences = {
+      ...tastePrefs,
+      homeRecommendationMode: mode,
+      radioRecommendationMode: mode,
+    };
+    setTastePrefs(next);
+    void sanjeVibeApi.setTastePreferences(next).catch(() => {});
+  };
   return (
     <div className="mx-auto max-w-[960px] space-y-6">
       <div className="flex items-center gap-4 border-b border-[#272D38] pb-5">
@@ -109,6 +140,43 @@ export const SettingsView = memo(function SettingsView({
             />
           </button>
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-[10px] border border-[#272D38] bg-[#12151C] p-4">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-sm font-medium text-[#F1F2F5]">
+              Recommendation Mode
+            </h3>
+            <p className="mt-0.5 text-xs leading-relaxed text-[#9299A6]">
+              Adaptive Taste Mix weights recent listens on Home while keeping track radio focused; Exact YouTube Order uses YouTube&apos;s raw ordering.
+            </p>
+          </div>
+          <div className="flex gap-1.5 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-1">
+            {(
+              [
+                ["adaptiveTasteMix", "Adaptive Taste Mix"],
+                ["exactYoutubeOrder", "Exact YouTube Order"],
+              ] as const
+            ).map(([mode, label]) => {
+              const active =
+                (tastePrefs.homeRecommendationMode ?? "adaptiveTasteMix") ===
+                mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setRecMode(mode)}
+                  className={`rounded-[6px] px-3 py-1.5 text-xs font-medium transition-colors ${
+                    active
+                      ? "bg-[#269FD6] text-[#07080B]"
+                      : "text-[#9299A6] hover:text-[#F1F2F5]"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </section>
 
       <section className="space-y-3">
@@ -145,8 +213,8 @@ export const SettingsView = memo(function SettingsView({
               authDiagnostics?.isSignedIn && authDiagnostics.sessionValid
                 ? `YT Music Connected as ${authDiagnostics.accountLabel ?? authState.accountName ?? "Account"} · ${authDiagnostics.historyCount} history, ${authDiagnostics.likedSongsCount} likes, ${authDiagnostics.likedPlaylistsCount} playlists pulled.`
                 : firebaseUser
-                ? `Guest Mode — Not Synced to YouTube Music. (Cloud taste backup active for ${firebaseUser.email ?? "Gmail"}.)`
-                : "Guest Mode — Not Synced. Import your YouTube Music session (Cookie header or Netscape cookies.txt) stored strictly in OS Keychain."
+                ? `Preferences backup active for ${firebaseUser.email ?? "Gmail"} · YouTube Music not linked.`
+                : "Not connected. Sign in with YouTube Music to sync likes, history, and personalized recommendations (stored strictly in OS Keychain)."
             }
             actionLabel={
               authDiagnostics?.isSignedIn && authDiagnostics.sessionValid

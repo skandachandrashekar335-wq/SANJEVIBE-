@@ -331,11 +331,12 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "          webViewClient = object : WebViewClient() {\n"
                 "            override fun onPageFinished(view: WebView, url: String) {\n"
                 '              if (settled || !url.startsWith("https://music.youtube.com")) return\n'
-                '              val ytCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
+                '              val ytMusicCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
+                '              val ytCookie = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""\n'
                 '              val gCookie = CookieManager.getInstance().getCookie("https://www.google.com") ?: ""\n'
                 '              val aCookie = CookieManager.getInstance().getCookie("https://accounts.google.com") ?: ""\n'
                 '              val cookieMap = linkedMapOf<String, String>()\n'
-                '              for (part in listOf(ytCookie, gCookie, aCookie)) {\n'
+                '              for (part in listOf(ytMusicCookie, ytCookie, gCookie, aCookie)) {\n'
                 '                for (kv in part.split(";")) {\n'
                 '                  val idxEq = kv.indexOf("=")\n'
                 '                  if (idxEq > 0) {\n'
@@ -351,8 +352,10 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "                settled = true\n"
                 "                CookieManager.getInstance().flush()\n"
                 '                val merged = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }\n'
-                "                val quoted = JSONObject.quote(merged)\n"
-                '                wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted})", null) }\n'
+                '                val quoted = JSONObject.quote(merged)\n'
+                '                val authUserParam = try { android.net.Uri.parse(url).getQueryParameter("authuser") } catch (_: Exception) { null }\n'
+                '                val authUser = if (!authUserParam.isNullOrBlank()) JSONObject.quote(authUserParam) else "null"\n'
+                '                wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted,authUser:$authUser})", null) }\n'
                 "                dialog.dismiss()\n"
                 "              }\n"
                 "            }\n"
@@ -476,7 +479,9 @@ android {
         assert 'getCookie("https://accounts.google.com")' in kt_out
         assert 'getCookie("https://www.google.com")' in kt_out
         assert "linkedMapOf<String, String>()" in kt_out
-        assert "listOf(ytCookie, gCookie, aCookie)" in kt_out
+        assert "listOf(ytMusicCookie, ytCookie, gCookie, aCookie)" in kt_out
+        assert "https://www.youtube.com" in kt_out
+        assert "authUser" in kt_out
         assert "!cookieMap.containsKey(k)" in kt_out
         # SAPISID/SID presence is judged on the merged cookie set (YouTube Music alone only
         # carries third-party variants), never on a single domain's jar.

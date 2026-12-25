@@ -31,10 +31,11 @@ use crate::models::{
     RefKind, SearchFilter, SearchPage, Song, StudioPreset, TasteProfile, TrackRecord,
 };
 use crate::taste::{
+    apply_radio_parity_ranking, build_adaptive_recent_shelf, build_language_safe_fallback_query,
     build_personalized_explore, build_personalized_home_sections, build_taste_profile,
-    filter_and_rank_autoplay_candidates,
-    build_language_safe_fallback_query, resolve_featured_selection, select_seed_song,
-    TastePreferences,
+    compute_adaptive_snapshot, filter_and_rank_autoplay_candidates, resolve_featured_selection,
+    select_seed_song, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
+    MAX_TASTE_EVENTS,
 };
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
@@ -338,8 +339,22 @@ impl SanjeVibeCore {
         raw_input: &str,
         account_label: Option<String>,
     ) -> Result<HomeSyncPayload> {
+        self.import_ytmusic_session_with_user(raw_input, account_label, None)
+            .await
+    }
+
+    pub async fn import_ytmusic_session_with_user(
+        &self,
+        raw_input: &str,
+        account_label: Option<String>,
+        auth_user: Option<String>,
+    ) -> Result<HomeSyncPayload> {
         let cookie = parse_ytmusic_cookie_input(raw_input)
             .map_err(crate::error::CoreError::InvalidState)?;
+        let normalized_user = auth_user
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| "0".to_string());
         let auth = LocalAuthState {
             cookie: Some(cookie),
             visitor_data: None,
@@ -350,7 +365,7 @@ impl SanjeVibeCore {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "YouTube Music".to_string()),
             ),
-            auth_user: Some("0".to_string()),
+            auth_user: Some(normalized_user),
             page_id: None,
         };
         let storage_mode = match save_auth_to_keychain(&auth) {
@@ -618,9 +633,26 @@ impl SanjeVibeCore {
             }
         }
 
+        let prefs = self.get_taste_preferences();
+        let adaptive_events = self
+            .cache
+            .db
+            .list_taste_events(MAX_TASTE_EVENTS)
+            .unwrap_or_default();
+        let adaptive_snapshot =
+            compute_adaptive_snapshot(&adaptive_events, Utc::now().timestamp());
+        let discovery_tracks: Vec<Song> = if hero_radio_tracks.is_empty() {
+            artist_radio_shelves
+                .iter()
+                .flat_map(|(_, ts)| ts.iter().cloned())
+                .collect()
+        } else {
+            hero_radio_tracks.clone()
+        };
+
         let featured =
             resolve_featured_selection(&profile, &home_sections, hero_radio_tracks, seed_song);
-        let sections = build_personalized_home_sections(
+        let mut sections = build_personalized_home_sections(
             &profile,
             &remote_history,
             &liked_songs,
@@ -628,6 +660,27 @@ impl SanjeVibeCore {
             &home_sections,
             artist_radio_shelves,
         );
+        if prefs.home_recommendation_mode == RecommendationMode::AdaptiveTasteMix {
+            let excl_tracks_set: HashSet<String> =
+                profile.excluded_track_ids.iter().cloned().collect();
+            let excl_artists_set: HashSet<String> = profile
+                .excluded_artist_names
+                .iter()
+                .map(|a| a.to_lowercase())
+                .collect();
+            if let Some(adaptive_shelf) = build_adaptive_recent_shelf(
+                &profile.recent_tracks,
+                &remote_history,
+                &liked_songs,
+                &discovery_tracks,
+                &adaptive_snapshot,
+                &excl_tracks_set,
+                &excl_artists_set,
+                12,
+            ) {
+                sections.insert(0, adaptive_shelf);
+            }
+        }
 
         *self.featured_selection.lock().await = Some(featured.clone());
         *self.home_sections_cache.lock().await = Some(sections.clone());
@@ -824,6 +877,25 @@ impl SanjeVibeCore {
 
     // --- Playback Queue & Two-Deck AutoMix Transport ---
 
+    fn record_taste_signal(&self, song: &Song, signal: TasteSignalKind) {
+        let now = Utc::now().timestamp();
+        let _ = self
+            .cache
+            .db
+            .record_taste_event(&TasteEvent::new(song, signal, None, now));
+    }
+
+    fn flush_previous_track_signal(&self, prev: Option<(Song, f64)>) {
+        let Some((prev_song, listened_sec)) = prev else {
+            return;
+        };
+        if let Some(sig) =
+            TasteSignalKind::from_playback_progress(listened_sec, prev_song.duration)
+        {
+            self.record_taste_signal(&prev_song, sig);
+        }
+    }
+
     pub async fn play_queue(&self, songs: Vec<Song>, start_index: usize) -> Result<PlaybackStateEvent> {
         if songs.is_empty() {
             return Ok(self.snapshot().await);
@@ -831,13 +903,14 @@ impl SanjeVibeCore {
         let idx = start_index.min(songs.len() - 1);
         let gen = self.abort_all_and_bump_gen().await;
         self.audio.stop();
-        {
+        let prev = {
             let mut q = self.queue.lock().await;
+            let prev = q.current_track().cloned().map(|s| (s, q.listened_accum_sec));
             if let Some(cur) = songs.get(idx) {
                 push_recent_played(&mut q.recent_played_ids, &cur.id);
             }
             q.items = songs.clone();
-            q.original_items = songs;
+            q.original_items = songs.clone();
             q.active_manual_track = None;
             q.index = idx;
             q.current_prepared = None;
@@ -847,6 +920,17 @@ impl SanjeVibeCore {
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
+            prev
+        };
+        self.flush_previous_track_signal(prev);
+        if let Some(cur) = songs.get(idx) {
+            if self
+                .cache
+                .db
+                .has_positive_event_within(&cur.id, 24, Utc::now().timestamp())
+            {
+                self.record_taste_signal(cur, TasteSignalKind::Replay24h);
+            }
         }
         let seed_for_autoplay = {
             let q = self.queue.lock().await;
@@ -870,8 +954,9 @@ impl SanjeVibeCore {
     pub async fn play_song(&self, song: Song) -> Result<PlaybackStateEvent> {
         let gen = self.abort_all_and_bump_gen().await;
         self.audio.stop();
-        {
+        let prev = {
             let mut q = self.queue.lock().await;
+            let prev = q.current_track().cloned().map(|s| (s, q.listened_accum_sec));
             push_recent_played(&mut q.recent_played_ids, &song.id);
             q.items = vec![song.clone()];
             q.original_items = vec![song.clone()];
@@ -884,6 +969,15 @@ impl SanjeVibeCore {
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
+            prev
+        };
+        self.flush_previous_track_signal(prev);
+        if self
+            .cache
+            .db
+            .has_positive_event_within(&song.id, 24, Utc::now().timestamp())
+        {
+            self.record_taste_signal(&song, TasteSignalKind::Replay24h);
         }
         self.spawn_load_current_and_prefetch(gen).await;
         let should_prefetch_radio = self.autoplay_similar_songs.load(Ordering::SeqCst)
@@ -896,6 +990,7 @@ impl SanjeVibeCore {
 
     /// Inserts a track at the FRONT of the manual priority queue (`Next in queue`).
     pub async fn play_next(&self, song: Song) -> PlaybackStateEvent {
+        self.record_taste_signal(&song, TasteSignalKind::QueueAdd);
         let gen = self.playback_gen.load(Ordering::SeqCst);
         let should_prefetch = {
             let mut q = self.queue.lock().await;
@@ -911,6 +1006,7 @@ impl SanjeVibeCore {
 
     /// Appends a track to the END of the manual priority queue (`Next in queue`).
     pub async fn add_to_queue(&self, song: Song) -> PlaybackStateEvent {
+        self.record_taste_signal(&song, TasteSignalKind::QueueAdd);
         let gen = self.playback_gen.load(Ordering::SeqCst);
         let should_prefetch = {
             let mut q = self.queue.lock().await;
@@ -1334,11 +1430,19 @@ impl SanjeVibeCore {
     // --- Library, Playlists, Offline Downloads, Presets & Backup ---
 
     pub fn toggle_like(&self, song: &Song) -> Result<bool> {
-        self.cache.db.toggle_like(song)
+        let liked = self.cache.db.toggle_like(song)?;
+        if liked {
+            self.record_taste_signal(song, TasteSignalKind::Like);
+        }
+        Ok(liked)
     }
 
     pub fn set_disliked(&self, song: &Song, disliked: bool) -> Result<()> {
-        self.cache.db.set_disliked(song, disliked)
+        self.cache.db.set_disliked(song, disliked)?;
+        if disliked {
+            self.record_taste_signal(song, TasteSignalKind::Dislike);
+        }
+        Ok(())
     }
 
     pub fn is_disliked(&self, video_id: &str) -> bool {
@@ -1375,9 +1479,12 @@ impl SanjeVibeCore {
     }
 
     pub async fn download_offline(&self, song: &Song) -> Result<PathBuf> {
-        self.cache
+        let path = self
+            .cache
             .download_offline(song, &self.innertube, &self.data_dir)
-            .await
+            .await?;
+        self.record_taste_signal(song, TasteSignalKind::Download);
+        Ok(path)
     }
 
     pub async fn download_track_with_progress(
@@ -1385,9 +1492,12 @@ impl SanjeVibeCore {
         song: &Song,
         on_event: Option<Arc<dyn Fn(DownloadProgressEvent) + Send + Sync>>,
     ) -> Result<DownloadRecord> {
-        self.cache
+        let rec = self
+            .cache
             .download_offline_with_progress(song, &self.innertube, &self.data_dir, on_event)
-            .await
+            .await?;
+        self.record_taste_signal(song, TasteSignalKind::Download);
+        Ok(rec)
     }
 
     pub fn create_playlist(&self, name: &str, songs: &[Song]) -> Result<PlaylistRecord> {
@@ -1617,6 +1727,17 @@ impl SanjeVibeCore {
                     &excluded_track_ids,
                     &excluded_artists,
                     20,
+                );
+                let adaptive_events = cache
+                    .db
+                    .list_taste_events(MAX_TASTE_EVENTS)
+                    .unwrap_or_default();
+                let adaptive_snap =
+                    compute_adaptive_snapshot(&adaptive_events, Utc::now().timestamp());
+                let filtered = apply_radio_parity_ranking(
+                    filtered,
+                    prefs.radio_recommendation_mode,
+                    &adaptive_snap,
                 );
                 let count = filtered.len();
                 for s in filtered {

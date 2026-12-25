@@ -142,12 +142,12 @@ export function MobileShell(props: MobileShellProps) {
     return props.tracks.some((t) => t.song.id === id && t.liked);
   }, [props.playback.track?.id, props.tracks]);
 
-  const isAuthenticated = Boolean(
-    props.authDiagnostics?.sessionValid || props.firebaseUser
-  );
+  const ytMusicConnected = Boolean(props.authDiagnostics?.sessionValid);
+  const firebaseConnected = Boolean(props.firebaseUser);
+  const hasAnyAccount = ytMusicConnected || firebaseConnected;
 
   const userInitials = useMemo(() => {
-    if (!isAuthenticated) return null;
+    if (!hasAnyAccount) return null;
     const label =
       props.firebaseUser?.displayName ||
       props.authDiagnostics?.accountLabel ||
@@ -160,7 +160,7 @@ export function MobileShell(props: MobileShellProps) {
       .map((s) => s[0]?.toUpperCase() ?? "")
       .join("");
     return chars || "YT";
-  }, [isAuthenticated, props.firebaseUser, props.authDiagnostics?.accountLabel]);
+  }, [hasAnyAccount, props.firebaseUser, props.authDiagnostics?.accountLabel]);
 
   const showMiniPlayer = Boolean(props.playback.track) && !keyboardOpen;
 
@@ -198,19 +198,29 @@ export function MobileShell(props: MobileShellProps) {
           <button
             type="button"
             aria-label={
-              isAuthenticated
-                ? "YouTube Music synced — Account & Settings"
-                : "Sign in to sync YouTube Music"
+              ytMusicConnected
+                ? "YouTube Music connected — Account & Settings"
+                : firebaseConnected
+                  ? "Preferences backed up · YouTube Music not connected"
+                  : "Connect YouTube Music"
             }
             onClick={props.onOpenAuthModal}
             className="relative flex h-10 w-10 items-center justify-center rounded-full"
           >
-            {isAuthenticated && userInitials ? (
+            {hasAnyAccount && userInitials ? (
               <>
-                <span className="flex h-8 w-8 items-center justify-center rounded-full border border-[#22C55E]/40 bg-[#15242B] text-[12px] font-semibold text-[#F4F6F9]">
+                <span
+                  className={`flex h-8 w-8 items-center justify-center rounded-full border text-[12px] font-semibold text-[#F4F6F9] ${
+                    ytMusicConnected
+                      ? "border-[#22C55E]/40 bg-[#15242B]"
+                      : "border-white/[0.16] bg-[#161E29]"
+                  }`}
+                >
                   {userInitials}
                 </span>
-                <span className="absolute bottom-1 right-1 h-2.5 w-2.5 rounded-full border-2 border-[#0B0F14] bg-[#22C55E]" />
+                {ytMusicConnected && (
+                  <span className="absolute bottom-1 right-1 h-2.5 w-2.5 rounded-full border-2 border-[#0B0F14] bg-[#22C55E]" />
+                )}
               </>
             ) : (
               <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#161E29] text-[#94A3B8]">

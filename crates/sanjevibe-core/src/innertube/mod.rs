@@ -248,19 +248,31 @@ impl InnerTubeClient {
         Ok(parse_browse_page(&json).sections)
     }
 
-    /// Authenticated Liked Songs (`VLML` / `LM`). Returns empty when signed out.
+    /// Authenticated Liked Songs (`VLLM`, with `LM` and `FEmusic_liked_videos` fallbacks).
+    /// Returns empty when signed out.
     pub async fn liked_songs(&self) -> Result<Vec<Song>> {
-        let body = serde_json::json!({
-            "context": self.build_context(&WEB_REMIX, true, None, None).await,
-            "browseId": "VLLM",
-        });
-        let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
-            .await?;
-        if is_innertube_response_logged_out(&json) {
-            return Ok(Vec::new());
+        for browse_id in ["VLLM", "LM", "FEmusic_liked_videos"] {
+            let body = serde_json::json!({
+                "context": self.build_context(&WEB_REMIX, true, None, None).await,
+                "browseId": browse_id,
+            });
+            let json = match self
+                .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+                .await
+            {
+                Ok(v) => v,
+                Err(_) if browse_id != "VLLM" => continue,
+                Err(e) => return Err(e),
+            };
+            if is_innertube_response_logged_out(&json) {
+                return Ok(Vec::new());
+            }
+            let songs = parse_songs(&json);
+            if !songs.is_empty() {
+                return Ok(songs);
+            }
         }
-        Ok(parse_songs(&json))
+        Ok(Vec::new())
     }
 
     /// Session canary check: YouTube returns HTTP 200 with a logged-out `messageRenderer` on

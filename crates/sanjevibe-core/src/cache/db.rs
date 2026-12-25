@@ -4,6 +4,7 @@ use crate::models::{
     EqBandFilterType, ImportSummary, LibraryBackupFile, LocalAuthState, MixerConfig,
     PlaylistRecord, SavedNormalProfile, Song, StudioPreset, TasteProfile, TrackRecord,
 };
+use crate::taste::{split_artists, TasteEvent, TasteSignalKind, MAX_TASTE_EVENTS};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -126,6 +127,28 @@ impl LibraryDb {
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS taste_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                genre_tag TEXT,
+                signal TEXT NOT NULL,
+                weight REAL NOT NULL,
+                created_at_epoch INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_taste_events_created_at
+                ON taste_events(created_at_epoch DESC);
+
+            CREATE TABLE IF NOT EXISTS taste_weights (
+                entity_type TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                score REAL NOT NULL DEFAULT 0.0,
+                updated_at_epoch INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_key)
             );
             ",
         )?;
@@ -755,6 +778,121 @@ impl LibraryDb {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Inserts an adaptive taste event, increments artist/track/genre weights,
+    /// and prunes history to the latest `MAX_TASTE_EVENTS` (500) rows.
+    pub fn record_taste_event(&self, event: &TasteEvent) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO taste_events (video_id, title, artist, genre_tag, signal, weight, created_at_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.video_id,
+                event.title,
+                event.artist,
+                event.genre_tag,
+                event.signal.as_str(),
+                event.weight,
+                event.created_at_epoch,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
+             VALUES ('track', ?1, ?2, ?3)
+             ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+               score = score + excluded.score,
+               updated_at_epoch = excluded.updated_at_epoch",
+            params![event.video_id, event.weight, event.created_at_epoch],
+        )?;
+        for artist in split_artists(&event.artist) {
+            let key = artist.trim().to_lowercase();
+            if key.len() >= 2 {
+                conn.execute(
+                    "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
+                     VALUES ('artist', ?1, ?2, ?3)
+                     ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+                       score = score + excluded.score,
+                       updated_at_epoch = excluded.updated_at_epoch",
+                    params![key, event.weight, event.created_at_epoch],
+                )?;
+            }
+        }
+        if let Some(ref g) = event.genre_tag {
+            let key = g.trim().to_lowercase();
+            if !key.is_empty() {
+                conn.execute(
+                    "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
+                     VALUES ('genre', ?1, ?2, ?3)
+                     ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+                       score = score + excluded.score,
+                       updated_at_epoch = excluded.updated_at_epoch",
+                    params![key, event.weight, event.created_at_epoch],
+                )?;
+            }
+        }
+        conn.execute(
+            "DELETE FROM taste_events WHERE id NOT IN (
+                SELECT id FROM taste_events ORDER BY created_at_epoch DESC, id DESC LIMIT ?1
+            )",
+            params![MAX_TASTE_EVENTS as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_taste_events(&self, limit: usize) -> Result<Vec<TasteEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, title, artist, genre_tag, signal, weight, created_at_epoch
+             FROM taste_events
+             ORDER BY created_at_epoch DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let sig_str: String = r.get(4)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    sig_str,
+                    r.get::<_, f64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .filter_map(|(video_id, title, artist, genre_tag, sig_str, weight, created_at_epoch)| {
+                let signal = TasteSignalKind::from_db_str(&sig_str)?;
+                Some(TasteEvent {
+                    video_id,
+                    title,
+                    artist,
+                    genre_tag,
+                    signal,
+                    weight,
+                    created_at_epoch,
+                })
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    /// Returns true if `video_id` already has a positive listen/replay event within `hours`.
+    pub fn has_positive_event_within(&self, video_id: &str, hours: i64, now_epoch: i64) -> bool {
+        let cutoff = now_epoch - hours * 3600;
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM taste_events
+             WHERE video_id = ?1 AND weight > 0 AND created_at_epoch >= ?2
+             LIMIT 1",
+            params![video_id, cutoff],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
     }
 
     // --- Taste Profile & Recommendation Exclusions ---
@@ -1520,5 +1658,38 @@ mod tests {
         assert_eq!(db.record_remote_history(&history, 6).unwrap(), 0);
         assert_eq!(db.get_track("histNew").unwrap().expect("row").play_count, 1);
         assert_eq!(db.get_track("histOld").unwrap().expect("row").play_count, 1);
+    }
+
+    #[test]
+    fn taste_events_persist_update_weights_and_cap_retention() {
+        let db = LibraryDb::open_in_memory().expect("open db");
+        let s = song("trk1", "Airplane", "Artist Z", 190);
+        let now = 1_760_000_000i64;
+        db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::Like, None, now))
+            .unwrap();
+        db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::QueueAdd, None, now + 1))
+            .unwrap();
+
+        let events = db.list_taste_events(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].signal, TasteSignalKind::QueueAdd);
+        assert_eq!(events[1].signal, TasteSignalKind::Like);
+
+        assert!(db.has_positive_event_within("trk1", 24, now + 60));
+        assert!(!db.has_positive_event_within("other", 24, now + 60));
+
+        // Verify bounded retention at MAX_TASTE_EVENTS (500)
+        for i in 0..(MAX_TASTE_EVENTS + 15) {
+            let extra = song(&format!("e{i}"), "Song", "Artist", 180);
+            db.record_taste_event(&TasteEvent::new(
+                &extra,
+                TasteSignalKind::CompleteHigh,
+                None,
+                now + 10 + i as i64,
+            ))
+            .unwrap();
+        }
+        let all = db.list_taste_events(MAX_TASTE_EVENTS + 50).unwrap();
+        assert_eq!(all.len(), MAX_TASTE_EVENTS);
     }
 }
