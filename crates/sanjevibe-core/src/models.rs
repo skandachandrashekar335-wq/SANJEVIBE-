@@ -46,38 +46,6 @@ impl Song {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn artwork_url_upgrades_google_and_ytimg_hosts() {
-        let s1 = Song {
-            id: "abc".into(),
-            title: "Test".into(),
-            artist: "Artist".into(),
-            thumbnail: Some("https://lh3.googleusercontent.com/xyz=w120-h120-l90-rj".into()),
-            duration: 180,
-        };
-        assert_eq!(
-            s1.artwork_url(1200),
-            "https://lh3.googleusercontent.com/xyz=w1200-h1200-l90-rj"
-        );
-
-        let s2 = Song {
-            id: "jR3rWCBeO6M".into(),
-            title: "Radhimaa".into(),
-            artist: "Sai".into(),
-            thumbnail: Some("https://i.ytimg.com/vi/jR3rWCBeO6M/hqdefault.jpg".into()),
-            duration: 348,
-        };
-        assert_eq!(
-            s2.artwork_url(1200),
-            "https://i.ytimg.com/vi/jR3rWCBeO6M/maxresdefault.jpg"
-        );
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RefKind {
@@ -833,4 +801,36 @@ pub struct FeaturedSelection {
     pub tracks: Vec<Song>,
     pub session_valid: bool,
     pub last_synced_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artwork_url_upgrades_google_and_ytimg_hosts() {
+        let s1 = Song {
+            id: "abc".into(),
+            title: "Test".into(),
+            artist: "Artist".into(),
+            thumbnail: Some("https://lh3.googleusercontent.com/xyz=w120-h120-l90-rj".into()),
+            duration: 180,
+        };
+        assert_eq!(
+            s1.artwork_url(1200),
+            "https://lh3.googleusercontent.com/xyz=w1200-h1200-l90-rj"
+        );
+
+        let s2 = Song {
+            id: "jR3rWCBeO6M".into(),
+            title: "Radhimaa".into(),
+            artist: "Sai".into(),
+            thumbnail: Some("https://i.ytimg.com/vi/jR3rWCBeO6M/hqdefault.jpg".into()),
+            duration: 348,
+        };
+        assert_eq!(
+            s2.artwork_url(1200),
+            "https://i.ytimg.com/vi/jR3rWCBeO6M/maxresdefault.jpg"
+        );
+    }
 }
