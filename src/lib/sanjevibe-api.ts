@@ -238,6 +238,39 @@ export interface AutoPlayDiagnostics {
   finalCount: number;
 }
 
+export interface EqCurvePoint {
+  freqHz: number;
+  db: number;
+}
+
+export interface EqCurveExtras {
+  vocalHpfHz?: number;
+  bassShelfDb?: number;
+  vocalPresenceDb?: number;
+  spatialAirDb?: number;
+}
+
+export interface EqCurveSvg {
+  linePath: string;
+  fillPath: string;
+  width: number;
+  height: number;
+  points: EqCurvePoint[];
+}
+
+export interface LibrarySummary {
+  totalTracks: number;
+  likedCount: number;
+  downloadedCount: number;
+  playlistCount: number;
+  totalListenedLabel: string;
+}
+
+export type RefreshDecision =
+  | "retryWithForcedRefresh"
+  | "revokeSession"
+  | "rethrowWithoutClearing";
+
 export interface HomeSyncPayload {
   featured: FeaturedSelection;
   sections: BrowseSection[];
@@ -549,6 +582,31 @@ export const sanjeVibeApi = {
   syncHomeTaste: () => call<HomeSyncPayload>("sync_home_taste"),
   getSyncStatus: () => call<SyncState>("get_sync_status"),
   getAutoplayDiagnostics: () => call<AutoPlayDiagnostics>("get_autoplay_diagnostics"),
+  computeEqCurveSvg: (args: {
+    eqBands: number[];
+    eqQ?: number[];
+    preampDb: number;
+    extras?: EqCurveExtras;
+    width: number;
+    height: number;
+    rangeDb: number;
+    numPoints?: number;
+    sampleRate?: number;
+  }) => call<EqCurveSvg>("compute_eq_curve_svg", args),
+  parseSpotifyCsv: (csvText: string) =>
+    call<Array<{ title: string; artist: string; album?: string }>>("parse_spotify_csv", { csvText }),
+  parseGithubReleases: (raw: unknown) =>
+    call<Array<{ tag: string; name: string; publishedAt: string; url: string; highlights: string[]; assetCount: number }>>("parse_github_releases", { raw }),
+  classifyAuthError: (args: {
+    status?: number;
+    code?: string;
+    message?: string;
+    alreadyRetried?: boolean;
+  }) => call<RefreshDecision>("classify_auth_error", args),
+  buildLibrarySummary: (tracks: TrackRecord[], playlists: PlaylistRecord[]) =>
+    call<LibrarySummary>("build_library_summary", { tracks, playlists }),
+  computeFeedCacheKey: (mode: string, accountScope: string | null, sessionValid: boolean) =>
+    call<string>("compute_feed_cache_key", { mode, accountScope, sessionValid }),
   moreLikeThis: (song: Song) => call<void>("more_like_this", { song }),
   resetTasteProfile: () => call<void>("reset_taste_profile"),
   getAuthDiagnostics: () => call<AuthDiagnostics>("get_auth_diagnostics"),

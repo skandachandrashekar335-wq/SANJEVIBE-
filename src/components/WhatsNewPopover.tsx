@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { Bell, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { isTauriRuntime, sanjeVibeApi } from "../lib/sanjevibe-api";
 import { parseGithubReleases, type ReleaseSummary } from "../lib/v11-helpers";
 
 const RELEASES_URL =
@@ -31,7 +32,11 @@ export const WhatsNewPopover = memo(function WhatsNewPopover({
         throw new Error(`GitHub returned HTTP ${res.status}`);
       }
       const data: unknown = await res.json();
-      setReleases(parseGithubReleases(data));
+      setReleases(
+        isTauriRuntime()
+          ? await sanjeVibeApi.parseGithubReleases(data)
+          : parseGithubReleases(data)
+      );
       setFetchedOnce(true);
     } catch (e) {
       setError(

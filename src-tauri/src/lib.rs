@@ -985,6 +985,89 @@ async fn get_autoplay_diagnostics(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn compute_eq_curve_svg(
+    eq_bands: [f64; 10],
+    eq_q: Option<[f64; 10]>,
+    preamp_db: f64,
+    extras: Option<sanjevibe_core::eq_curve::EqCurveExtras>,
+    width: f64,
+    height: f64,
+    range_db: f64,
+    num_points: Option<usize>,
+    sample_rate: Option<f64>,
+) -> sanjevibe_core::eq_curve::EqCurveSvg {
+    let bands = sanjevibe_core::eq_curve::build_eq_bands_from_arrays(&eq_bands, eq_q.as_ref());
+    sanjevibe_core::eq_curve::compute_eq_curve_svg(
+        &bands,
+        sample_rate.unwrap_or(48_000.0),
+        num_points.unwrap_or(128),
+        preamp_db,
+        extras,
+        width,
+        height,
+        range_db,
+    )
+}
+
+#[tauri::command]
+fn parse_spotify_csv(csv_text: String) -> Vec<sanjevibe_core::view_models::CsvImportEntry> {
+    sanjevibe_core::view_models::parse_spotify_csv(&csv_text)
+}
+
+#[tauri::command]
+fn parse_github_releases(raw: serde_json::Value) -> Vec<sanjevibe_core::view_models::ReleaseSummary> {
+    sanjevibe_core::view_models::parse_github_releases(&raw)
+}
+
+#[tauri::command]
+fn merge_taste_preferences(
+    local: sanjevibe_core::taste::TastePreferences,
+    remote: Option<sanjevibe_core::taste::TastePreferences>,
+    local_updated_at: Option<String>,
+    remote_updated_at: Option<String>,
+) -> sanjevibe_core::taste::TastePreferences {
+    sanjevibe_core::view_models::merge_taste_preferences(
+        &local,
+        remote.as_ref(),
+        local_updated_at.as_deref(),
+        remote_updated_at.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn classify_auth_error(
+    status: Option<u16>,
+    code: Option<String>,
+    message: Option<String>,
+    already_retried: Option<bool>,
+) -> sanjevibe_core::auth_policy::RefreshDecision {
+    sanjevibe_core::auth_policy::decide_refresh_action(
+        status,
+        code.as_deref(),
+        message.as_deref(),
+        already_retried.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn build_library_summary(
+    tracks: Vec<TrackRecord>,
+    playlists: Vec<PlaylistRecord>,
+) -> sanjevibe_core::view_models::LibrarySummary {
+    sanjevibe_core::view_models::build_library_summary(&tracks, &playlists)
+}
+
+#[tauri::command]
+fn compute_feed_cache_key(
+    mode: String,
+    account_scope: Option<String>,
+    session_valid: bool,
+) -> String {
+    sanjevibe_core::feed_cache::feed_cache_key(&mode, account_scope.as_deref(), session_valid)
+}
+
+#[tauri::command]
 async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String> {
     Ok(state.core.get_sync_status().await)
 }
@@ -1362,6 +1445,13 @@ pub fn run() {
             sync_home_taste,
             get_tiered_artwork,
             get_autoplay_diagnostics,
+            compute_eq_curve_svg,
+            parse_spotify_csv,
+            parse_github_releases,
+            merge_taste_preferences,
+            classify_auth_error,
+            build_library_summary,
+            compute_feed_cache_key,
             get_sync_status,
             more_like_this,
             reset_taste_profile,

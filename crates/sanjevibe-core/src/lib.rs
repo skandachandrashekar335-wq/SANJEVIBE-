@@ -4,14 +4,18 @@
 pub mod analysis;
 pub mod artwork;
 pub mod audio;
+pub mod auth_policy;
 pub mod cache;
 pub mod dsp;
+pub mod eq_curve;
 pub mod error;
+pub mod feed_cache;
 pub mod innertube;
 pub mod lyrics;
 pub mod models;
 pub mod pipeline;
 pub mod taste;
+pub mod view_models;
 
 use crate::analysis::plan_transition_with_crossfade;
 use crate::audio::{AudioEngine, EngineTickEvent};

@@ -8,11 +8,13 @@ import {
   Undo2,
   Wrench,
 } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { createDefaultMixerConfig } from "../lib/defaults";
-import { computeEqCurve, formatFreq } from "../lib/eq-curve";
+import { formatFreq } from "../lib/eq-curve";
 import {
+  isTauriRuntime,
   ISO_EQ_FREQUENCIES,
+  sanjeVibeApi,
   type AudioMode,
   type EngineerParams,
   type MixerConfig,
@@ -95,23 +97,35 @@ export const MixerPanel = memo(function MixerPanel({
 }: MixerPanelProps) {
   const [presetDraft, setPresetDraft] = useState(config.presetName);
 
-  const curvePath = useMemo(() => {
-    const pts = computeEqCurve(config.bands, 48_000, 120, config.preampDb);
-    const w = 680;
-    const h = 150;
-    const logMin = Math.log10(20);
-    const logMax = Math.log10(20_000);
-    const toX = (f: number) =>
-      ((Math.log10(f) - logMin) / (logMax - logMin)) * w;
-    const toY = (db: number) => h * 0.5 - (db / 14) * (h * 0.44);
-    const d = pts
-      .map(
-        (p, i) =>
-          `${i === 0 ? "M" : "L"}${toX(p.freqHz).toFixed(1)},${toY(p.db).toFixed(1)}`
-      )
-      .join(" ");
-    const fill = `${d} L${w},${h * 0.5} L0,${h * 0.5} Z`;
-    return { d, fill, w, h };
+  const [curvePath, setCurvePath] = useState({
+    d: "M0,75 L680,75",
+    fill: "M0,75 L680,75 L680,75 L0,75 Z",
+    w: 680,
+    h: 150,
+  });
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    sanjeVibeApi
+      .computeEqCurveSvg({
+        eqBands: config.bands.map((b) => (b.enabled ? b.gainDb : 0)),
+        eqQ: config.bands.map((b) => b.q),
+        preampDb: config.preampDb,
+        width: 680,
+        height: 150,
+        rangeDb: 14,
+        numPoints: 120,
+      })
+      .then((svg) => {
+        if (active) {
+          setCurvePath({ d: svg.linePath, fill: svg.fillPath, w: svg.width, h: svg.height });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [config.bands, config.preampDb]);
 
   const setBandGain = (idx: number, gainDb: number) => {

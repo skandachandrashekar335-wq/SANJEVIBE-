@@ -13,18 +13,16 @@ import {
   Waves,
   X,
 } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   createDefaultDjControls,
   createDefaultEngineerParams,
 } from "../lib/defaults";
-import {
-  buildEqBandsFromArrays,
-  computeEqCurve,
-  formatFreq,
-} from "../lib/eq-curve";
+import { formatFreq } from "../lib/eq-curve";
 import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
+  isTauriRuntime,
+  sanjeVibeApi,
   type DjDeckControls,
   type EngineerParams,
   type PlaybackStateEvent,
@@ -87,29 +85,41 @@ export const EngineerModeView = memo(function EngineerModeView({
   const activePreset =
     studioPresets.find((p) => p.id === activePresetId) ?? null;
 
-  const curveSvg = useMemo(() => {
-    const bands = buildEqBandsFromArrays(params.eqBands, params.eqQ);
-    const pts = computeEqCurve(bands, 48_000, 140, params.preampDb, {
-      vocalHpfHz: params.vocalHpfHz,
-      bassShelfDb: params.bassShelfDb,
-      vocalPresenceDb: params.vocalPresenceDb,
-      spatialAirDb: params.spatialAirDb,
-    });
-    const w = 820;
-    const h = 190;
-    const logMin = Math.log10(20);
-    const logMax = Math.log10(20_000);
-    const toX = (f: number) =>
-      ((Math.log10(f) - logMin) / (logMax - logMin)) * w;
-    const toY = (db: number) => h * 0.5 - (db / 16) * (h * 0.44);
-    const d = pts
-      .map(
-        (p, i) =>
-          `${i === 0 ? "M" : "L"}${toX(p.freqHz).toFixed(1)},${toY(p.db).toFixed(1)}`
-      )
-      .join(" ");
-    const fill = `${d} L${w},${h * 0.5} L0,${h * 0.5} Z`;
-    return { d, fill, w, h };
+  const [curveSvg, setCurveSvg] = useState({
+    d: "M0,95 L820,95",
+    fill: "M0,95 L820,95 L820,95 L0,95 Z",
+    w: 820,
+    h: 190,
+  });
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    sanjeVibeApi
+      .computeEqCurveSvg({
+        eqBands: params.eqBands,
+        eqQ: params.eqQ,
+        preampDb: params.preampDb,
+        extras: {
+          vocalHpfHz: params.vocalHpfHz,
+          bassShelfDb: params.bassShelfDb,
+          vocalPresenceDb: params.vocalPresenceDb,
+          spatialAirDb: params.spatialAirDb,
+        },
+        width: 820,
+        height: 190,
+        rangeDb: 16,
+        numPoints: 140,
+      })
+      .then((svg) => {
+        if (active) {
+          setCurveSvg({ d: svg.linePath, fill: svg.fillPath, w: svg.width, h: svg.height });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [params]);
 
   const setBand = (idx: number, gain: number, q: number) => {

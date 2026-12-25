@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { CheckCircle2, FileSpreadsheet, Loader2, Upload, X } from "lucide-react";
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   isTauriRuntime,
   sanjeVibeApi,
@@ -31,7 +31,31 @@ export const CsvImportModal = memo(function CsvImportModal({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const parsedEntries = useMemo(() => parseSpotifyCsv(csvText), [csvText]);
+  const [parsedEntries, setParsedEntries] = useState<
+    Array<{ title: string; artist: string; album?: string }>
+  >([]);
+
+  useEffect(() => {
+    if (!csvText.trim()) {
+      setParsedEntries([]);
+      return;
+    }
+    if (isTauriRuntime()) {
+      let active = true;
+      sanjeVibeApi
+        .parseSpotifyCsv(csvText)
+        .then((rows) => {
+          if (active) setParsedEntries(rows);
+        })
+        .catch(() => {
+          if (active) setParsedEntries(parseSpotifyCsv(csvText));
+        });
+      return () => {
+        active = false;
+      };
+    }
+    setParsedEntries(parseSpotifyCsv(csvText));
+  }, [csvText]);
 
   if (!open) return null;
 
