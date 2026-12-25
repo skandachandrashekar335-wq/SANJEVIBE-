@@ -16,10 +16,10 @@
       "tintColor": "269FD6",
       "versions": [
         {
-          "version": "1.6.0",
+          "version": "1.7.0",
           "date": "2026-12-25",
-          "localizedDescription": "v1.6.0: Fixed stale guest visitorData & unscoped Home cache races across platforms, added account-scoped home_epoch sync, bounded continuation pagination, Windows-safe atomic auth writes, Reels-style 60/20/20 adaptive feed (Made for Your Vibe, Because You Played, Jump Back In, Liked Songs, Fresh Discoveries), Day-1 seeding, 3-way Recommendation Mode, Reset Taste Profile, and automated native Windows/macOS --self-check CI gates.",
-          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.6.0/SanjeVibe-v1.6.0-ios-unsigned.ipa",
+          "localizedDescription": "v1.7.0: Faster cold start and first-play latency (DNS/TLS pre-warm, 256 KB initial range burst, 6 s per-client timeouts, search LRU cache), DPR-tiered high-res low-RAM artwork in Rust with 64 px ambient backdrop and 120x90 placeholder rejection, Smart AutoPlay fusion (RDAMVM + Related + transitions, junk filter, canonical dedupe, language coherence guard, instant skip-pivot reranker, More like this / Not interested controls), and expanded sanjevibe-core Rust modules (eq_curve, auth_policy, feed_cache, view_models).",
+          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.7.0/SanjeVibe-v1.7.0-ios-unsigned.ipa",
           "size": 7535049
         }
       ]

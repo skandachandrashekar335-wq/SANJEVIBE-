@@ -2,6 +2,18 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.7.0] - 2026-12-25
+
+### Performance
+- **Faster Cold Start & First-Play Pipeline:** Added pooled HTTP keep-alive clients (`connect_timeout 4 s`, `tcp_nodelay`, `pool_idle_timeout 90 s`, `pool_max_idle_per_host 6`), startup DNS/TLS + `VISIONOS` `visitorData` `prewarm()`, a 25-entry 5-minute TTL search LRU cache, `6 s` per-client timeout caps in `resolve_stream_excluding()`, and faster sequential download bursts (`FIRST_CHUNK_BYTES = 256 KiB`, `CHUNK_BYTES = 512 KiB`, `15 ms` pace) with `play_latency` timing logs.
+- **DPR-Tiered High-Res Low-RAM Artwork (`crates/sanjevibe-core/src/artwork.rs`):** Moved URL upgrading and fallback chain generation into Rust across four tiers (`Bg = 64 px`, `Sm = 180 px`, `Md = 544 px`, `Hero = 1000 px`) exposed via `get_tiered_artwork`. Upgraded `MobileNowPlaying` (`1000 px` eager hero + `64 px` ambient blurred backdrop), `MobileHome` grid cards (`544 px`), and `LyricsDrawer` (`1000 px` eager hero), and added automatic `120×90` YouTube placeholder rejection in `ArtworkImage.tsx`.
+
+### Added
+- **Smart AutoPlay Fusion & Live Skip-Pivot (`crates/sanjevibe-core/src/taste/filter.rs`, `ranker.rs`):** Added surgical non-music junk filtering (1-hour loops, reactions, reviews, podcasts, sped-up/slowed+reverb, karaoke, nightcore, `<60 s` / `>12 m` tracks), canonical title+artist deduplication, `/next` `RDAMVM` + `"Related"` tab + local transition fusion, 30-day local dislike overrides, language coherence protection inside the 1-per-4 artist diversity pass (preventing cross-language promotion), instant Tier 2 re-ranking on early skips without disturbing Tier 1 `manual_queue`, and `get_autoplay_diagnostics`.
+- **Track Recommendation Controls:** Wired **More like this** and **Not interested** actions on both Desktop (`SearchBrowseView.tsx`) and Mobile (`MobileNowPlaying.tsx`).
+- **Rust Logic Consolidation (`sanjevibe-core`):** Moved analytic EQ curve + SVG generation (`eq_curve.rs`, removing duplicate biquad formulas from `src/lib/eq-curve.ts`), auth error classification & retry policy (`auth_policy.rs`), account-scoped feed cache keys + epoch guards (`feed_cache.rs`), and CSV/GitHub release parsing, library filtering/sorting, taste preference merging, and formatters (`view_models.rs`). Added `tests/perf_bench.rs` and `tests/perf_latency.rs` (101/101 Rust tests, 17/17 JS tests).
+- Bumped Android `versionCode` to `16` and version manifests to `1.7.0`.
+
 ## [1.6.0] - 2026-12-25
 
 ### Fixed

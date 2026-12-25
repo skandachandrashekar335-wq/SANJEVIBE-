@@ -6,24 +6,24 @@ on:
       tag:
         description: "Release tag (e.g. v1.2.1)"
         required: false
-        default: "v1.6.0"
+        default: "v1.7.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 15
+        default: 16
         type: number
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.6.0)"
+        description: "Release tag (e.g. v1.7.0)"
         required: true
-        default: "v1.6.0"
+        default: "v1.7.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 15
+        default: 16
         type: number
 
 permissions:
@@ -97,7 +97,7 @@ jobs:
           EOF
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          VERSION_CODE="${{ inputs.version_code || 15 }}"
+          VERSION_CODE="${{ inputs.version_code || 16 }}"
           python3 scripts/configure-android-release.py --version-code "$VERSION_CODE" --version-name "$VERSION"
       - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash

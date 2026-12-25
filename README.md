@@ -12,13 +12,13 @@ Cross-platform, ad-free YouTube Music client built on a single shared Rust core 
 
 ## Features
 
-- **Shared Rust engine (`sanjevibe-core`):** InnerTube API client, chunked range downloader with `VISIONOS`-first stream resolution (`own_visitor_id`), LRU disk cache, offline downloads, SQLite library, lyrics client, beat/silence analysis, and lock-free dual-deck audio (`symphonia`, `cpal`, `ringbuf`).
+- **Shared Rust engine (`sanjevibe-core`):** InnerTube API client with startup DNS/TLS + `VISIONOS` `visitorData` pre-warming, 25-entry search LRU cache, `6 s` per-client stream timeouts, sequential range downloader (`256 KiB` first burst, `512 KiB` chunks), LRU disk cache, offline downloads, SQLite library, DPR-tiered artwork pipeline (`artwork.rs`), analytic EQ curve + SVG generator (`eq_curve.rs`), auth error policy (`auth_policy.rs`), feed cache epoch guards (`feed_cache.rs`), CSV/release/view-model helpers (`view_models.rs`), lyrics client, beat/silence analysis, and lock-free dual-deck audio (`symphonia`, `cpal`, `ringbuf`).
 - **One-tap YouTube Music sign-in:** Embedded native WebView login hands session cookies directly to OS Keychain (desktop) or `0600` app-private storage (Android), harvests across `music.youtube.com`, `www.youtube.com`, `youtube.com`, `www.google.com`, and `accounts.google.com`, passes `authuser`, clears stale guest `visitorData`, partitions caches by `account_scope_key`, guards updates with monotonic `home_epoch`, and emits live `sanjevibe://home-updated` refresh events.
-- **Adaptive recency-weighted taste engine:** Tracks listening signals (`complete`, `early/instant skip`, `double-skip cooldown`, `replay 1h/24h`, `queue add`, `playlist add`, `download`, `more like this`, `like`, `dislike`) in bounded SQLite storage (`taste_events` ≤ 2,000, `taste_weights` ≤ 500, `taste_transitions` ≤ 1,000). Blends a 6-hour instant session vibe vector, 7-day momentum, and 30-day core affinity with Day-1 seeding from synced YouTube Music Likes & History to build **Made for Your Vibe**, **Because You Played**, **Jump Back In**, **Your Liked Songs & Favorites**, and **Fresh Discoveries** (~60/20/20 blend). Switch between **Adaptive Feed**, **Balanced Mix**, and **Exact YouTube Order** via **Recommendation Mode**, or clear behavioral weights via **Reset Taste Profile** without signing out.
+- **Adaptive taste engine & Smart AutoPlay:** Tracks listening signals (`complete`, `early/instant skip`, `double-skip cooldown`, `replay 1h/24h`, `queue add`, `playlist add`, `download`, `more like this`, `like`, `dislike`) in bounded SQLite storage (`taste_events` ≤ 2,000, `taste_weights` ≤ 500, `taste_transitions` ≤ 1,000). AutoPlay fuses `/next` `RDAMVM` radio, the `"Related"` tab, and local transitions with junk filtering, canonical deduplication, language coherence protection, 1-per-4 artist diversity, and instant Tier 2 early-skip re-ranking that preserves Tier 1 `manual_queue`. Wired **More like this** and **Not interested** on both Desktop and Mobile. Switch between **Adaptive Feed**, **Balanced Mix**, and **Exact YouTube Order** via **Recommendation Mode**, or clear behavioral weights via **Reset Taste Profile** without signing out.
 - **Real-time f64 DSP pipeline:** 10-band parametric EQ, AutoMix dual-deck crossfade with LR4 bass swap, Audio Modes (`Standard`, `VocalFocus`, `BassMode`, `NightMode`, `Spatial`, `Engineer`), 6 built-in Studio Presets, and a tucked-away Sound Engineer / DJ Tuner (`Cmd/Ctrl+Shift+E`).
 - **Two-tier queue:** Manual priority queue (`Play Next` / `Add to Queue`) plays strictly ahead of AutoPlay radio.
 - **Word-synced lyrics & Vinyl Mode:** LyricsPlus primary + LRCLIB fallback with non-Latin transliteration (Tamil, Hindi, Telugu, Korean, etc.) and external display fullscreen vinyl view.
-- **Lean memory footprint:** Bounded 6-minute analysis buffer, capped SQLite pragmas (`cache_size = -2048`, `mmap_size = 0`), size-gated artwork resolution, and release LTO + symbol stripping (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
+- **Lean memory footprint & crisp artwork:** Bounded 6-minute mono analysis buffer (`MAX_ANALYSIS_MONO_SECS = 360`), capped SQLite pragmas (`cache_size = -2048`, `mmap_size = 0`), DPR-tiered Rust artwork (`64 px` ambient backdrop, `180 px` thumbs, `544 px` grids, `1000 px` hero covers with `120×90` placeholder rejection), and release LTO + symbol stripping (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
 - **Optional Firebase preference backup:** Separate from YouTube Music session cookies—backs up only EQ presets, language/era preferences, and SanjeVibe metadata across devices.
 
 ---
@@ -27,9 +27,9 @@ Cross-platform, ad-free YouTube Music client built on a single shared Rust core 
 
 Download the latest binaries from [GitHub Releases (`Latest`)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest).
 
-### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 15`)
+### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 16`)
 
-1. Download `SanjeVibe-v1.6.0-android.apk` from Releases.
+1. Download `SanjeVibe-v1.7.0-android.apk` from Releases.
 2. Open the downloaded file and allow **Install unknown apps** (`Allow from this source`) for your browser or file manager.
 3. If Google Play Protect prompts on sideload, tap **More details → Install anyway** (or **Install without scanning**).
 4. Releases are signed with the same persistent 2048-bit RSA release keystore so future updates install in place without uninstalling.
@@ -38,7 +38,7 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### macOS (Apple Silicon `arm64` `.dmg`)
 
-1. Download `SanjeVibe_1.6.0_aarch64.dmg` and verify its SHA-256 hash below.
+1. Download `SanjeVibe_1.7.0_aarch64.dmg` and verify its SHA-256 hash below.
 2. Open the `.dmg` and drag **SanjeVibe.app** into `/Applications`.
 3. Current free-tier releases are ad-hoc signed rather than Apple Developer ID notarized. On first launch, either:
    - Open **System Settings › Privacy & Security** and click **Open Anyway**, or
@@ -50,13 +50,13 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### Windows (`x64` `.msi` / `.exe`)
 
-1. Download `SanjeVibe_1.6.0_x64-setup.exe` (NSIS) or `SanjeVibe_1.6.0_x64_en-US.msi`.
+1. Download `SanjeVibe_1.7.0_x64-setup.exe` (NSIS) or `SanjeVibe_1.7.0_x64_en-US.msi`.
 2. If Windows SmartScreen appears on an unsigned installer, click **More info → Run anyway**.
 3. Windows installers are built and verified natively on `windows-latest` CI via `cargo test --workspace` and headless `sanjevibe-desktop.exe --self-check`.
 
 ### iOS (unsigned `.ipa`, experimental)
 
-1. Sideload `SanjeVibe-v1.6.0-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
+1. Sideload `SanjeVibe-v1.7.0-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
 2. See [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) for platform caveats.
 
 ### Verify Downloads (SHA-256)
@@ -68,7 +68,7 @@ Download `SHA256SUMS.txt` alongside your installer into the same folder, then ve
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 # Windows (PowerShell)
-Get-FileHash .\SanjeVibe_1.6.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\SanjeVibe_1.7.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
@@ -83,6 +83,12 @@ SanjeVibe keeps both account layers strictly separate so the UI never implies Yo
 | **Cloud Preferences Sync (Optional)** | Backs up EQ presets, language/era preferences, and SanjeVibe metadata across devices via Firebase Auth + Firestore (`users/{uid}/taste/*`). | Google Firebase (scoped strictly to your UID; does not read Gmail, Drive, or Contacts). | Initials, muted ring (no green dot unless YT Music is also connected) |
 
 No manual cookie copying is required in normal usage. The app also runs completely signed out in Guest mode for search, playback, playlists, DSP, and offline downloads.
+
+---
+
+## Why Rust Drives SanjeVibe
+
+All core streaming, caching, DSP, artwork, taste scoring, AutoPlay fusion, auth classification, EQ curve evaluation, and CSV/release parsing live in `crates/sanjevibe-core`, leaving React/TypeScript strictly as a thin view layer over Tauri v2 IPC. Across tracked source files (excluding docs, images, lockfiles, and manifests), the codebase split is **Rust 55.5% (816,774 B) / TypeScript 39.8% (585,760 B) / Other 2.4% / Python 1.9% / CSS+Shell+HTML 0.4%**.
 
 ---
 

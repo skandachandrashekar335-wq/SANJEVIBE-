@@ -418,7 +418,7 @@ export function MobileAbout({ onBack }: { onBack: () => void }) {
         </span>
         <h3 className="text-[20px] font-bold text-[#F4F6F9]">SanjeVibe</h3>
         <p className="mt-1 text-[12px] tabular-nums text-[#94A3B8]">
-          Version 1.6.0 · Mobile
+          Version 1.7.0 · Mobile
         </p>
       </div>
 
