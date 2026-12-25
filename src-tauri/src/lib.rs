@@ -970,6 +970,14 @@ async fn sync_home_taste(state: State<'_, AppState>) -> Result<HomeSyncPayload, 
 }
 
 #[tauri::command]
+fn get_tiered_artwork(
+    url: Option<String>,
+    video_id: Option<String>,
+) -> sanjevibe_core::artwork::TieredArtwork {
+    sanjevibe_core::artwork::build_tiered_artwork(url.as_deref(), video_id.as_deref())
+}
+
+#[tauri::command]
 async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String> {
     Ok(state.core.get_sync_status().await)
 }
@@ -1345,6 +1353,7 @@ pub fn run() {
             get_monitor_count,
             sync_taste_now,
             sync_home_taste,
+            get_tiered_artwork,
             get_sync_status,
             more_like_this,
             reset_taste_profile,

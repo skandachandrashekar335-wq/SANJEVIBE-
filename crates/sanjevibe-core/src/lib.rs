@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
 
 pub mod analysis;
+pub mod artwork;
 pub mod audio;
 pub mod cache;
 pub mod dsp;

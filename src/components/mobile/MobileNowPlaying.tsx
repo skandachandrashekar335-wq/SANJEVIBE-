@@ -143,14 +143,25 @@ export function MobileNowPlaying({
             )}
           </div>
         ) : (
-          <div className="aspect-square w-full max-w-[330px] overflow-hidden rounded-[16px] border border-white/[0.08] bg-[#131922] shadow-2xl">
+          <div className="relative flex w-full items-center justify-center">
+            {/* 64px ambient blurred backdrop (~16 KB decoded vs ~15 MB for a 4K blur) */}
             <ArtworkImage
               src={playback.artworkUrl ?? track?.thumbnail}
               videoId={track?.id}
-              alt={track?.title ?? "Album art"}
-              size={544}
-              className="h-full w-full object-cover"
+              alt=""
+              size={64}
+              className="pointer-events-none absolute h-[280px] w-[280px] scale-110 rounded-full object-cover opacity-35 blur-2xl"
             />
+            <div className="relative aspect-square w-full max-w-[330px] overflow-hidden rounded-[16px] border border-white/[0.08] bg-[#131922] shadow-2xl">
+              <ArtworkImage
+                src={playback.artworkUrl ?? track?.thumbnail}
+                videoId={track?.id}
+                alt={track?.title ?? "Album art"}
+                size={1000}
+                eager
+                className="h-full w-full object-cover"
+              />
+            </div>
           </div>
         )}
       </div>

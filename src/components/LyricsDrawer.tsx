@@ -317,7 +317,8 @@ export const LyricsDrawer = memo(function LyricsDrawer({
                 <ArtworkImage
                   src={song.thumbnail}
                   videoId={song.id}
-                  size={544}
+                  size={1000}
+                  eager
                   alt={song.title}
                   className="aspect-square w-full object-cover"
                 />

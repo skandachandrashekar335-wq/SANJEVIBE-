@@ -13,36 +13,10 @@ pub struct Song {
 }
 
 impl Song {
-    /// Returns a sized YouTube artwork URL or upgraded high-res fallback thumbnail URL.
+    /// Returns a sized YouTube artwork URL or upgraded high-res fallback thumbnail URL
+    /// backed by the single canonical `crate::artwork` pipeline.
     pub fn artwork_url(&self, px: u32) -> String {
-        let size = px.max(64);
-        if let Some(ref thumb) = self.thumbnail {
-            if thumb.contains("lh3.googleusercontent.com") || thumb.contains("yt3.ggpht.com") {
-                if let Some((prefix, _)) = thumb.rsplit_once('=') {
-                    return format!("{prefix}=w{size}-h{size}-l90-rj");
-                }
-                return format!("{thumb}=w{size}-h{size}-l90-rj");
-            }
-            if thumb.contains("i.ytimg.com/vi/") {
-                let variant = if size >= 800 {
-                    "maxresdefault.jpg"
-                } else if size >= 480 {
-                    "sddefault.jpg"
-                } else {
-                    "hqdefault.jpg"
-                };
-                return format!("https://i.ytimg.com/vi/{}/{variant}", self.id);
-            }
-            return thumb.clone();
-        }
-        let variant = if size >= 800 {
-            "maxresdefault.jpg"
-        } else if size >= 480 {
-            "sddefault.jpg"
-        } else {
-            "hqdefault.jpg"
-        };
-        format!("https://i.ytimg.com/vi/{}/{variant}", self.id)
+        crate::artwork::upgrade_artwork_url(self.thumbnail.as_deref(), Some(&self.id), px)
     }
 }
 
