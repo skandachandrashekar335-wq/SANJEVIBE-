@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-const CHUNK_BYTES: u64 = 1 << 20; // 1 MiB sequential chunks avoid googlevideo single-stream throttling
+pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024; // 256 KiB fast initial burst for quick first PCM
+pub const CHUNK_BYTES: u64 = 512 * 1024; // 512 KiB sequential chunks (well under 4 MB RAM cap)
 const MAX_CONCURRENT_CHUNKS: usize = 1; // Sequential paced requests prevent CDN burst 403s
-const CHUNK_PACE_MS: u64 = 35;
+const CHUNK_PACE_MS: u64 = 15;
 
 /// Downloads a remote audio stream using default headers (kept for compatibility).
 pub async fn download_range_parallel(
@@ -48,7 +49,15 @@ pub async fn download_with_headers(
     let part_path = dest.with_extension("part");
     let _ = tokio::fs::remove_file(&part_path).await;
 
-    let first_res = fetch_chunk_with_fallback(http, url, user_agent, origin, 0, CHUNK_BYTES - 1).await;
+    let first_res = fetch_chunk_with_fallback(
+        http,
+        url,
+        user_agent,
+        origin,
+        0,
+        FIRST_CHUNK_BYTES - 1,
+    )
+    .await;
 
     let (first_bytes, total_opt) = match first_res {
         Ok(res) => res,

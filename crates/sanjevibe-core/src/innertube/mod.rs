@@ -94,6 +94,8 @@ pub struct InnerTubeClient {
     last_visitor_data: RwLock<Option<String>>,
     own_visitors: RwLock<HashMap<String, String>>,
     stream_cache: RwLock<HashMap<String, CachedStream>>,
+    /// Bounded LRU search cache (25 queries, 5-min TTL) for instant Search -> tap -> play.
+    search_cache: RwLock<HashMap<String, (Instant, SearchPage)>>,
     /// Optional base URL override strictly for deterministic loopback mock tests.
     api_base_override: RwLock<Option<String>>,
 }
@@ -101,8 +103,11 @@ pub struct InnerTubeClient {
 impl InnerTubeClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(6)
+            .tcp_nodelay(true)
             .gzip(true)
             .deflate(true)
             .build()?;
@@ -117,8 +122,21 @@ impl InnerTubeClient {
             last_visitor_data: RwLock::new(None),
             own_visitors: RwLock::new(HashMap::new()),
             stream_cache: RwLock::new(HashMap::new()),
+            search_cache: RwLock::new(HashMap::new()),
             api_base_override: RwLock::new(None),
         })
+    }
+
+    /// Background startup pre-warm: warms DNS/TLS to `music.youtube.com` and mints the
+    /// `VISIONOS` `visitorData` token so cold first-play avoids 2–5s of handshake overhead.
+    pub async fn prewarm(&self) {
+        let t0 = Instant::now();
+        let _ = self.mint_visitor_id(&VISIONOS).await;
+        tracing::info!(
+            "innertube prewarm completed in {} ms (visionos_visitor_ready={})",
+            t0.elapsed().as_millis(),
+            self.own_visitors.read().await.contains_key(VISIONOS.client_name)
+        );
     }
 
     /// Overrides the YouTube Music InnerTube base URL (e.g. `http://127.0.0.1:PORT/youtubei/v1`)
@@ -171,6 +189,20 @@ impl InnerTubeClient {
         filter: SearchFilter,
         custom_params: Option<&str>,
     ) -> Result<SearchPage> {
+        let cache_key = format!(
+            "{}|{:?}|{}",
+            query.trim().to_lowercase(),
+            filter,
+            custom_params.unwrap_or("")
+        );
+        {
+            let guard = self.search_cache.read().await;
+            if let Some((cached_at, page)) = guard.get(&cache_key) {
+                if cached_at.elapsed() < Duration::from_secs(5 * 60) {
+                    return Ok(page.clone());
+                }
+            }
+        }
         let params = custom_params.or_else(|| filter.innertube_params());
         let mut body = serde_json::json!({
             "context": self.build_context(&WEB_REMIX, false, None, None).await,
@@ -179,11 +211,25 @@ impl InnerTubeClient {
         if let Some(p) = params {
             body["params"] = serde_json::Value::String(p.to_string());
         }
+        let api_base = self.ytmusic_api_base().await;
         let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/search"), body, true)
+            .post_innertube(&WEB_REMIX, &format!("{api_base}/search"), body, true)
             .await?;
         let mut page = parse_search_page(&json);
         page.items = rank_items_for_short_query(page.items, query);
+        {
+            let mut guard = self.search_cache.write().await;
+            if guard.len() >= 25 {
+                if let Some(oldest_k) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_k);
+                }
+            }
+            guard.insert(cache_key, (Instant::now(), page.clone()));
+        }
         Ok(page)
     }
 
@@ -641,20 +687,29 @@ impl InnerTubeClient {
                 "racyCheckOk": true,
             });
             let url = format!("{}/youtubei/v1/player", profile.api_origin);
-            let json = match self
-                .post_innertube_with_visitor(
+            let json = match tokio::time::timeout(
+                Duration::from_secs(6),
+                self.post_innertube_with_visitor(
                     profile,
                     &url,
                     body,
                     profile.login_supported,
                     visitor.as_deref(),
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(j) => j,
-                Err(e) => {
+                Ok(Ok(j)) => j,
+                Ok(Err(e)) => {
                     tracing::warn!(
                         "InnerTube player request failed for video={video_id} client={}: {e}",
+                        profile.client_name
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "InnerTube player request timed out (>6s) for video={video_id} client={}",
                         profile.client_name
                     );
                     continue;

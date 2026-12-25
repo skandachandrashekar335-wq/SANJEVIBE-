@@ -39,8 +39,11 @@ impl CacheManager {
         let db = Arc::new(LibraryDb::open(root.join("sanjevibe.sqlite"))?);
         let lru = CacheLru::new(root.join("cache"), cache_limit_bytes)?;
         let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(45))
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(6)
+            .tcp_nodelay(true)
             .build()?;
         Ok(Self {
             data_dir: root.to_path_buf(),
@@ -60,15 +63,19 @@ impl CacheManager {
         innertube: &InnerTubeClient,
         pinned_ids: &HashSet<String>,
     ) -> Result<PreparedAudio> {
+        let t0 = std::time::Instant::now();
         self.db.upsert_song(song)?;
 
         let local_existing = self.resolve_offline_file(&song.id);
+        let mut is_cold = true;
 
         let audio_path = if let Some(offline_path) = local_existing {
+            is_cold = false;
             offline_path
         } else {
             let existing = self.lru.existing_audio_path(&song.id);
             let resolved_path = if let Some(p) = existing {
+                is_cold = false;
                 p
             } else {
                 let notify = {
@@ -107,6 +114,14 @@ impl CacheManager {
             let _ = self.lru.enforce_limit(pinned_ids);
             resolved_path
         };
+
+        tracing::info!(
+            "play_latency track={} cold={} total_ms={} range_first_kb={}",
+            song.id,
+            is_cold,
+            t0.elapsed().as_millis(),
+            downloader::FIRST_CHUNK_BYTES / 1024
+        );
 
         // Load cached analysis instantly if valid; otherwise return duration hint stub so audio starts now
         let analysis_path = self.lru.analysis_path(&song.id);
