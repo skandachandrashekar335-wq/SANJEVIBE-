@@ -33,6 +33,54 @@ pub struct StreamCandidate {
     pub duration_secs: Option<u32>,
 }
 
+/// Extracts the first continuation token from a YouTube Music browse response
+/// (supporting both `nextContinuationData.continuation` and
+/// `continuationItemRenderer.continuationEndpoint.continuationCommand.token`).
+pub fn extract_continuation_token(json: &Value) -> Option<String> {
+    if let Some(tok) = find_continuation_recursive(json) {
+        if !tok.trim().is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn find_continuation_recursive(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("nextContinuationData")
+                .and_then(|d| d.get("continuation"))
+                .and_then(|c| c.as_str())
+            {
+                return Some(tok.to_string());
+            }
+            if let Some(tok) = map
+                .get("continuationItemRenderer")
+                .and_then(|r| r.pointer("/continuationEndpoint/continuationCommand/token"))
+                .and_then(|t| t.as_str())
+            {
+                return Some(tok.to_string());
+            }
+            for child in map.values() {
+                if let Some(tok) = find_continuation_recursive(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(tok) = find_continuation_recursive(item) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_songs(json: &Value) -> Vec<Song> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();

@@ -17,9 +17,10 @@ use crate::audio::{AudioEngine, EngineTickEvent};
 use crate::cache::{CacheManager, PreparedAudio, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::error::Result;
 use crate::innertube::auth::{
-    clear_auth_from_keychain, clear_auth_from_private_file, cookie_key_names, extract_sapisid,
-    load_auth_from_keychain, load_auth_from_private_file, parse_takeout_watch_history,
-    parse_ytmusic_cookie_input, save_auth_to_keychain, save_auth_to_private_file,
+    account_scope_key, clear_auth_from_keychain, clear_auth_from_private_file, cookie_key_names,
+    extract_sapisid, load_auth_from_keychain, load_auth_from_private_file,
+    parse_takeout_watch_history, parse_ytmusic_cookie_input, save_auth_to_keychain,
+    save_auth_to_private_file,
 };
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::LyricsClient;
@@ -28,7 +29,7 @@ use crate::models::{
     AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
     DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
     ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
-    RefKind, SearchFilter, SearchPage, Song, StudioPreset, TasteProfile, TrackRecord,
+    RefKind, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile, TrackRecord,
 };
 use crate::taste::{
     apply_radio_parity_ranking, build_adaptive_recent_shelf, build_language_safe_fallback_query,
@@ -117,6 +118,8 @@ fn fetch_status<T>(res: &Result<T>) -> String {
 }
 
 /// High-level shared SanjeVibe core orchestrator used identically across desktop & mobile platforms.
+type ScopedHomeCache = Option<(String, Vec<BrowseSection>)>;
+
 pub struct SanjeVibeCore {
     pub data_dir: PathBuf,
     pub innertube: Arc<InnerTubeClient>,
@@ -132,13 +135,18 @@ pub struct SanjeVibeCore {
     mix_abort: Arc<Mutex<Option<AbortHandle>>>,
     last_coarse_sig: Arc<Mutex<Option<CoarseStateSig>>>,
     featured_selection: Arc<Mutex<Option<FeaturedSelection>>>,
-    home_sections_cache: Arc<Mutex<Option<Vec<BrowseSection>>>>,
+        /// Account-scoped `(account_scope_key, sections)` cache so guest & accounts never leak.
+    home_sections_cache: Arc<Mutex<ScopedHomeCache>>,
+    /// Monotonic epoch bumped on every login/logout/sync so slow guest responses never win.
+    home_epoch: Arc<AtomicU64>,
     last_auth_error: Arc<Mutex<Option<String>>>,
     keychain_status: Arc<Mutex<String>>,
     autoplay_similar_songs: Arc<AtomicBool>,
     history_count: Arc<AtomicUsize>,
     liked_songs_count: Arc<AtomicUsize>,
     liked_playlists_count: Arc<AtomicUsize>,
+    last_sync_ms: Arc<Mutex<Option<i64>>>,
+    is_syncing: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,12 +248,15 @@ impl SanjeVibeCore {
             last_coarse_sig: Arc::new(Mutex::new(None)),
             featured_selection: Arc::new(Mutex::new(None)),
             home_sections_cache: Arc::new(Mutex::new(None)),
+            home_epoch: Arc::new(AtomicU64::new(0)),
             last_auth_error: Arc::new(Mutex::new(None)),
             keychain_status: Arc::new(Mutex::new("uninitialized".to_string())),
             autoplay_similar_songs: Arc::new(AtomicBool::new(autoplay)),
             history_count: Arc::new(AtomicUsize::new(0)),
             liked_songs_count: Arc::new(AtomicUsize::new(0)),
             liked_playlists_count: Arc::new(AtomicUsize::new(0)),
+            last_sync_ms: Arc::new(Mutex::new(None)),
+            is_syncing: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -289,8 +300,9 @@ impl SanjeVibeCore {
         self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
         self.innertube.set_auth(state.clone()).await;
         if state.cookie.is_some() {
-            // Drop any cached pre-auth (guest/seasonal) Home feed & hero so a stale guest
-            // response can never mask the first authenticated sync.
+            // Bump epoch & drop any cached pre-auth (guest/seasonal) Home feed & hero so a stale
+            // guest response can never mask the first authenticated sync.
+            self.home_epoch.fetch_add(1, Ordering::SeqCst);
             *self.home_sections_cache.lock().await = None;
             *self.featured_selection.lock().await = None;
         }
@@ -317,6 +329,7 @@ impl SanjeVibeCore {
     }
 
     pub async fn clear_auth(&self) -> Result<()> {
+        self.home_epoch.fetch_add(1, Ordering::SeqCst);
         self.innertube.set_auth(LocalAuthState::default()).await;
         clear_auth_from_keychain();
         clear_auth_from_private_file(&self.cache.data_dir);
@@ -324,6 +337,7 @@ impl SanjeVibeCore {
         *self.featured_selection.lock().await = None;
         *self.home_sections_cache.lock().await = None;
         *self.last_auth_error.lock().await = None;
+        *self.last_sync_ms.lock().await = None;
         *self.keychain_status.lock().await = "ready".to_string();
         self.history_count.store(0, Ordering::Relaxed);
         self.liked_songs_count.store(0, Ordering::Relaxed);
@@ -382,8 +396,9 @@ impl SanjeVibeCore {
         let _ = self.cache.db.clear_auth_state();
         *self.keychain_status.lock().await = storage_mode;
         *self.last_auth_error.lock().await = None;
-        // Drop any stale guest/seasonal Home feed cached before this login so the first
-        // authenticated sync cannot be masked by pre-sign-in content.
+        // Bump epoch and drop any stale guest/seasonal Home feed cached before this login so
+        // an in-flight guest fetch can never overwrite this authenticated sync.
+        self.home_epoch.fetch_add(1, Ordering::SeqCst);
         *self.home_sections_cache.lock().await = None;
         *self.featured_selection.lock().await = None;
         self.innertube.set_auth(auth).await;
@@ -473,10 +488,51 @@ impl SanjeVibeCore {
         self.innertube.is_session_valid().await
     }
 
+    pub async fn get_sync_status(&self) -> SyncState {
+        let diag = self.get_auth_diagnostics().await;
+        if !diag.is_signed_in {
+            return SyncState::SignedOutGuest;
+        }
+        if self.is_syncing.load(Ordering::Relaxed) {
+            return SyncState::ConnectedSyncing;
+        }
+        if !diag.session_valid {
+            return SyncState::NeedsReconnect {
+                reason: diag
+                    .last_error
+                    .unwrap_or_else(|| "Session requires reconnect.".to_string()),
+            };
+        }
+        let home_sections = self
+            .home_sections_cache
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, s)| s.len())
+            .unwrap_or(0);
+        SyncState::ConnectedSynced {
+            last_sync_ms: self.last_sync_ms.lock().await.unwrap_or(0),
+            liked_count: diag.liked_songs_count,
+            history_count: diag.history_count,
+            playlists_count: diag.liked_playlists_count,
+            home_sections,
+            account_label: diag.account_label,
+            auth_user: diag.auth_user.unwrap_or_else(|| "0".to_string()),
+        }
+    }
+
+    pub async fn current_home_epoch(&self) -> u64 {
+        self.home_epoch.load(Ordering::SeqCst)
+    }
+
     /// Refreshes the full taste-synced Home experience: hero card + ranked personalized shelves +
-    /// safe auth diagnostics (cookie key names only).
+    /// safe auth diagnostics (cookie key names only). Guarded by monotonic `home_epoch` and
+    /// `account_scope_key` so stale guest responses can never overwrite authenticated views.
     pub async fn sync_home_taste(&self) -> Result<HomeSyncPayload> {
+        let epoch = self.home_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.is_syncing.store(true, Ordering::Relaxed);
         let auth = self.innertube.auth_state().await;
+        let scope_key = account_scope_key(&auth);
         let has_cookie = auth.cookie.is_some();
         let has_sapisid = auth.cookie.as_deref().and_then(extract_sapisid).is_some();
         let has_sid = auth.cookie.as_deref().map(|c| {
@@ -682,14 +738,21 @@ impl SanjeVibeCore {
             }
         }
 
-        *self.featured_selection.lock().await = Some(featured.clone());
-        *self.home_sections_cache.lock().await = Some(sections.clone());
+        let current_epoch = self.home_epoch.load(Ordering::SeqCst);
         let diagnostics = self.get_auth_diagnostics().await;
+        if current_epoch == epoch {
+            *self.featured_selection.lock().await = Some(featured.clone());
+            *self.home_sections_cache.lock().await = Some((scope_key.clone(), sections.clone()));
+            *self.last_sync_ms.lock().await = Some(Utc::now().timestamp_millis());
+        }
+        self.is_syncing.store(false, Ordering::Relaxed);
 
         Ok(HomeSyncPayload {
             featured,
             sections,
             diagnostics,
+            epoch,
+            account_scope: scope_key,
         })
     }
 
@@ -698,8 +761,11 @@ impl SanjeVibeCore {
     }
 
     pub async fn get_home_sections_cached(&self) -> Vec<BrowseSection> {
-        if let Some(cached) = self.home_sections_cache.lock().await.clone() {
-            return cached;
+        let active_scope = account_scope_key(&self.innertube.auth_state().await);
+        if let Some((cached_scope, cached)) = self.home_sections_cache.lock().await.clone() {
+            if cached_scope == active_scope {
+                return cached;
+            }
         }
         let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
         let excluded_artists = self.cache.db.list_excluded_artists().unwrap_or_default();

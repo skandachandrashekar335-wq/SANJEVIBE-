@@ -289,10 +289,12 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   const suppressSuggestionsRef = useRef(false);
   const liveSearchTimerRef = useRef<number | null>(null);
 
+  const cacheKey = `${_authDiagnostics?.sessionValid ? _authDiagnostics.accountLabel || "auth" : "guest"}:${mode}`;
+
   // Reflect live full-Home taste sync updates immediately without waiting for TTL cache
   useEffect(() => {
     if (homeSectionsSynced && homeSectionsSynced.length > 0) {
-      feedCache.set("home", {
+      feedCache.set(cacheKey, {
         sections: homeSectionsSynced,
         fetchedAt: Date.now(),
       });
@@ -301,7 +303,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
         setLoading(false);
       }
     }
-  }, [homeSectionsSynced, mode]);
+  }, [homeSectionsSynced, mode, cacheKey]);
 
   useEffect(() => {
     setOpenPage(null);
@@ -318,7 +320,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     }
 
     let cancelled = false;
-    const cached = feedCache.get(mode);
+    const cached = feedCache.get(cacheKey);
     const isFresh = cached && Date.now() - cached.fetchedAt < FEED_CACHE_TTL_MS;
     if (cached) {
       setSections(cached.sections);
@@ -339,7 +341,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .explorePersonalized()
         .then((res) => {
-          feedCache.set("explore", {
+          feedCache.set(cacheKey, {
             sections: res.sections,
             categories: res.categories,
             globalSections: res.globalSections,
@@ -365,8 +367,10 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .homeFeed()
         .then((res) => {
-          feedCache.set("home", { sections: res, fetchedAt: Date.now() });
-          if (!cancelled) setSections(res);
+          feedCache.set(cacheKey, { sections: res, fetchedAt: Date.now() });
+          if (!cancelled && (!homeSectionsSynced || homeSectionsSynced.length === 0)) {
+            setSections(res);
+          }
         })
         .catch((e: unknown) => {
           if (!cancelled && !cached) {

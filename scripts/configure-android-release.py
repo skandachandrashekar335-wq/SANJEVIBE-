@@ -332,11 +332,12 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "            override fun onPageFinished(view: WebView, url: String) {\n"
                 '              if (settled || !url.startsWith("https://music.youtube.com")) return\n'
                 '              val ytMusicCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
-                '              val ytCookie = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""\n'
+                '              val ytWwwCookie = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""\n'
+                '              val ytBareCookie = CookieManager.getInstance().getCookie("https://youtube.com") ?: ""\n'
                 '              val gCookie = CookieManager.getInstance().getCookie("https://www.google.com") ?: ""\n'
                 '              val aCookie = CookieManager.getInstance().getCookie("https://accounts.google.com") ?: ""\n'
                 '              val cookieMap = linkedMapOf<String, String>()\n'
-                '              for (part in listOf(ytMusicCookie, ytCookie, gCookie, aCookie)) {\n'
+                '              for (part in listOf(ytMusicCookie, ytWwwCookie, ytBareCookie, gCookie, aCookie)) {\n'
                 '                for (kv in part.split(";")) {\n'
                 '                  val idxEq = kv.indexOf("=")\n'
                 '                  if (idxEq > 0) {\n'
@@ -479,8 +480,9 @@ android {
         assert 'getCookie("https://accounts.google.com")' in kt_out
         assert 'getCookie("https://www.google.com")' in kt_out
         assert "linkedMapOf<String, String>()" in kt_out
-        assert "listOf(ytMusicCookie, ytCookie, gCookie, aCookie)" in kt_out
+        assert "listOf(ytMusicCookie, ytWwwCookie, ytBareCookie, gCookie, aCookie)" in kt_out
         assert "https://www.youtube.com" in kt_out
+        assert "https://youtube.com" in kt_out
         assert "authUser" in kt_out
         assert "!cookieMap.containsKey(k)" in kt_out
         # SAPISID/SID presence is judged on the merged cookie set (YouTube Music alone only

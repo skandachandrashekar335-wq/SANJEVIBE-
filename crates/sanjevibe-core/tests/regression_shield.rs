@@ -22,12 +22,12 @@ fn test_song(id: &str, title: &str, artist: &str) -> Song {
 #[test]
 fn client_isolation_keeps_visionos_first_with_own_visitor_id() {
     assert_eq!(VISIONOS.client_name, "VISIONOS");
-    assert!(VISIONOS.own_visitor_id);
-    assert!(ANDROID_VR.own_visitor_id);
-    assert!(IOS.own_visitor_id);
+    const { assert!(VISIONOS.own_visitor_id) };
+    const { assert!(ANDROID_VR.own_visitor_id) };
+    const { assert!(IOS.own_visitor_id) };
     // Browse client stays strictly WEB_REMIX and login-capable
     assert_eq!(WEB_REMIX.client_name, "WEB_REMIX");
-    assert!(WEB_REMIX.login_supported);
+    const { assert!(WEB_REMIX.login_supported) };
     assert!(!WEB_REMIX.is_native_app());
 }
 

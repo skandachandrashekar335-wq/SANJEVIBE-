@@ -60,6 +60,7 @@ import {
   type DjDeckControls,
   type EngineerParams,
   type FeaturedSelection,
+  type HomeSyncPayload,
   type LocalAuthState,
   type MixerConfig,
   type PlaybackStateEvent,
@@ -194,6 +195,23 @@ export default function App() {
   const [lastTasteSyncAt, setLastTasteSyncAt] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const authCancelRef = useRef(0);
+  const homeEpochRef = useRef(0);
+  const applyHomePayload = useCallback(
+    (payload: HomeSyncPayload) => {
+      const incomingEpoch = payload.epoch ?? 0;
+      if (incomingEpoch > 0 && incomingEpoch < homeEpochRef.current) {
+        return false;
+      }
+      if (incomingEpoch > homeEpochRef.current) {
+        homeEpochRef.current = incomingEpoch;
+      }
+      setFeaturedSelection(payload.featured);
+      setHomeSectionsSynced(payload.sections);
+      setAuthDiagnostics(payload.diagnostics);
+      return true;
+    },
+    []
+  );
   const [featuredSelection, setFeaturedSelection] =
     useState<FeaturedSelection | null>(null);
   const [tasteProfile, setTasteProfile] = useState<TasteProfile | null>(null);
@@ -359,9 +377,7 @@ export default function App() {
           sanjeVibeApi.syncHomeTaste(),
           sanjeVibeApi.getTasteProfile().catch(() => null),
         ]);
-        setFeaturedSelection(payload.featured);
-        setHomeSectionsSynced(payload.sections);
-        setAuthDiagnostics(payload.diagnostics);
+        applyHomePayload(payload);
         if (prof) setTasteProfile(prof);
         // Remote likes/history are persisted into SQLite during sync — reload the library so
         // Favorites and Recently played reflect the signed-in YouTube Music account.
@@ -498,10 +514,9 @@ export default function App() {
         });
       void sanjeVibeApi
         .onHomeUpdated((payload) => {
-          setFeaturedSelection(payload.featured);
-          setHomeSectionsSynced(payload.sections);
-          setAuthDiagnostics(payload.diagnostics);
-          void refreshLibrary();
+          if (applyHomePayload(payload)) {
+            void refreshLibrary();
+          }
         })
         .then((fn) => {
           unlistenHome = fn;
@@ -533,6 +548,7 @@ export default function App() {
     refreshLibrary,
     refreshOfflineDownloads,
     applyPlaybackSnapshot,
+    applyHomePayload,
     refreshTasteSelection,
   ]);
 

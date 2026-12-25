@@ -13,7 +13,7 @@ use crate::innertube::client::{
     TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
 };
 use crate::innertube::parser::{
-    parse_browse_page, parse_google_suggestions, parse_hls_manifest_url,
+    extract_continuation_token, parse_browse_page, parse_google_suggestions, parse_hls_manifest_url,
     parse_innertube_suggestions, parse_search_page, parse_songs, parse_stream_candidates,
     rank_items_for_short_query,
 };
@@ -94,6 +94,8 @@ pub struct InnerTubeClient {
     last_visitor_data: RwLock<Option<String>>,
     own_visitors: RwLock<HashMap<String, String>>,
     stream_cache: RwLock<HashMap<String, CachedStream>>,
+    /// Optional base URL override strictly for deterministic loopback mock tests.
+    api_base_override: RwLock<Option<String>>,
 }
 
 impl InnerTubeClient {
@@ -115,7 +117,22 @@ impl InnerTubeClient {
             last_visitor_data: RwLock::new(None),
             own_visitors: RwLock::new(HashMap::new()),
             stream_cache: RwLock::new(HashMap::new()),
+            api_base_override: RwLock::new(None),
         })
+    }
+
+    /// Overrides the YouTube Music InnerTube base URL (e.g. `http://127.0.0.1:PORT/youtubei/v1`)
+    /// strictly for automated loopback integration tests.
+    pub async fn set_api_base_url_for_tests(&self, base_url: Option<String>) {
+        *self.api_base_override.write().await = base_url;
+    }
+
+    async fn ytmusic_api_base(&self) -> String {
+        self.api_base_override
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| API_URL_YOUTUBE_MUSIC.to_string())
     }
 
     pub fn set_app_dir_sync(&self, dir: PathBuf) {
@@ -132,7 +149,13 @@ impl InnerTubeClient {
     }
 
     pub async fn set_auth(&self, state: LocalAuthState) {
-        *self.auth.write().await = normalize_auth_state(state);
+        let normalized = normalize_auth_state(state);
+        *self.auth.write().await = normalized;
+        // Drop any stale guest/previous-account WEB_REMIX visitorData so browse calls mint a
+        // fresh auth-bound visitorData WITH cookies. Keep VISIONOS/ANDROID_VR/IOS untouched so
+        // stream playback isolation is strictly preserved!
+        *self.last_visitor_data.write().await = None;
+        self.own_visitors.write().await.remove("WEB_REMIX");
         self.cookie_backoff.lock().await.record_success();
     }
 
@@ -218,61 +241,148 @@ impl InnerTubeClient {
         Ok(page.sections)
     }
 
-    /// Authenticated listening history (`FEmusic_history`). Returns empty when signed out.
+    /// Authenticated listening history (`FEmusic_history`, up to 100 tracks via bounded
+    /// continuations). Returns empty when signed out.
     pub async fn history(&self) -> Result<Vec<Song>> {
-        let body = serde_json::json!({
-            "context": self.build_context(&WEB_REMIX, true, None, None).await,
-            "browseId": "FEmusic_history",
-        });
-        let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
-            .await?;
-        if is_innertube_response_logged_out(&json) {
-            return Ok(Vec::new());
-        }
-        Ok(parse_songs(&json))
+        self.fetch_songs_paginated("FEmusic_history", 100, 3).await
     }
 
-    /// Authenticated liked playlists (`FEmusic_liked_playlists`). Returns empty when signed out.
+    /// Authenticated liked playlists (`FEmusic_liked_playlists`, up to 50 items via bounded
+    /// continuations). Returns empty when signed out.
     pub async fn liked_playlists(&self) -> Result<Vec<BrowseSection>> {
+        let api_base = self.ytmusic_api_base().await;
+        let url = format!("{api_base}/browse");
         let body = serde_json::json!({
             "context": self.build_context(&WEB_REMIX, true, None, None).await,
             "browseId": "FEmusic_liked_playlists",
         });
-        let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
-            .await?;
+        let json = self.post_innertube(&WEB_REMIX, &url, body, true).await?;
         if is_innertube_response_logged_out(&json) {
             return Ok(Vec::new());
         }
-        Ok(parse_browse_page(&json).sections)
+        let mut sections = parse_browse_page(&json).sections;
+        let mut next_tok = extract_continuation_token(&json);
+        let mut pages = 1usize;
+        let mut total_items: usize = sections.iter().map(|s| s.items.len()).sum();
+        while let Some(tok) = next_tok {
+            if pages >= 3 || total_items >= 50 {
+                break;
+            }
+            let cont_body = serde_json::json!({
+                "context": self.build_context(&WEB_REMIX, true, None, None).await,
+                "continuation": tok,
+            });
+            let Ok(cont_json) = self.post_innertube(&WEB_REMIX, &url, cont_body, true).await else {
+                break;
+            };
+            if is_innertube_response_logged_out(&cont_json) {
+                break;
+            }
+            let extra = parse_browse_page(&cont_json).sections;
+            let added: usize = extra.iter().map(|s| s.items.len()).sum();
+            if added == 0 {
+                break;
+            }
+            total_items += added;
+            sections.extend(extra);
+            next_tok = extract_continuation_token(&cont_json);
+            pages += 1;
+        }
+        Ok(sections)
     }
 
-    /// Authenticated Liked Songs (`VLLM`, with `LM` and `FEmusic_liked_videos` fallbacks).
-    /// Returns empty when signed out.
+    /// Authenticated Liked Songs (`VLLM`, with `LM` and `FEmusic_liked_videos` fallbacks,
+    /// fetching up to 200 tracks via bounded continuations). Returns empty when signed out.
     pub async fn liked_songs(&self) -> Result<Vec<Song>> {
         for browse_id in ["VLLM", "LM", "FEmusic_liked_videos"] {
-            let body = serde_json::json!({
-                "context": self.build_context(&WEB_REMIX, true, None, None).await,
-                "browseId": browse_id,
-            });
-            let json = match self
-                .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
-                .await
-            {
-                Ok(v) => v,
+            match self.fetch_songs_paginated(browse_id, 200, 4).await {
+                Ok(songs) if !songs.is_empty() => return Ok(songs),
+                Ok(_) => continue,
                 Err(_) if browse_id != "VLLM" => continue,
                 Err(e) => return Err(e),
-            };
-            if is_innertube_response_logged_out(&json) {
-                return Ok(Vec::new());
-            }
-            let songs = parse_songs(&json);
-            if !songs.is_empty() {
-                return Ok(songs);
             }
         }
         Ok(Vec::new())
+    }
+
+    async fn fetch_songs_paginated(
+        &self,
+        browse_id: &str,
+        max_songs: usize,
+        max_pages: usize,
+    ) -> Result<Vec<Song>> {
+        let api_base = self.ytmusic_api_base().await;
+        let url = format!("{api_base}/browse");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+            "browseId": browse_id,
+        });
+        let json = self.post_innertube(&WEB_REMIX, &url, body, true).await?;
+        if is_innertube_response_logged_out(&json) {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Song> = Vec::new();
+        for s in parse_songs(&json) {
+            if seen.insert(s.id.clone()) {
+                out.push(s);
+            }
+            if out.len() >= max_songs {
+                return Ok(out);
+            }
+        }
+        let mut next_tok = extract_continuation_token(&json);
+        let mut pages = 1usize;
+        while let Some(tok) = next_tok {
+            if pages >= max_pages || out.len() >= max_songs {
+                break;
+            }
+            let cont_body = serde_json::json!({
+                "context": self.build_context(&WEB_REMIX, true, None, None).await,
+                "continuation": tok,
+            });
+            let Ok(cont_json) = self.post_innertube(&WEB_REMIX, &url, cont_body, true).await else {
+                break;
+            };
+            if is_innertube_response_logged_out(&cont_json) {
+                break;
+            }
+            let mut added = 0usize;
+            for s in parse_songs(&cont_json) {
+                if seen.insert(s.id.clone()) {
+                    out.push(s);
+                    added += 1;
+                }
+                if out.len() >= max_songs {
+                    break;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            next_tok = extract_continuation_token(&cont_json);
+            pages += 1;
+        }
+        Ok(out)
+    }
+
+    /// Reads the signed-in account display name from `account/account_menu` (returns `None`
+    /// if logged out or missing). Never logs account cookies.
+    pub async fn fetch_account_label(&self) -> Option<String> {
+        let api_base = self.ytmusic_api_base().await;
+        let url = format!("{api_base}/account/account_menu");
+        let body = serde_json::json!({
+            "context": self.build_context(&WEB_REMIX, true, None, None).await,
+        });
+        let json = self.post_innertube(&WEB_REMIX, &url, body, true).await.ok()?;
+        if is_innertube_response_logged_out(&json) {
+            return None;
+        }
+        json.pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountName/runs/0/text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Session canary check: YouTube returns HTTP 200 with a logged-out `messageRenderer` on
@@ -288,10 +398,11 @@ impl InnerTubeClient {
         let body = serde_json::json!({
             "context": self.build_context(&WEB_REMIX, true, None, None).await,
         });
+        let api_base = self.ytmusic_api_base().await;
         if let Ok(json) = self
             .post_innertube(
                 &WEB_REMIX,
-                &format!("{API_URL_YOUTUBE_MUSIC}/account/account_menu"),
+                &format!("{api_base}/account/account_menu"),
                 body,
                 true,
             )
@@ -307,7 +418,7 @@ impl InnerTubeClient {
         match self
             .post_innertube(
                 &WEB_REMIX,
-                &format!("{API_URL_YOUTUBE_MUSIC}/browse"),
+                &format!("{api_base}/browse"),
                 home_body,
                 true,
             )
@@ -383,8 +494,9 @@ impl InnerTubeClient {
             "context": self.build_context(&WEB_REMIX, true, None, None).await,
             "playlistId": clean_id,
         });
+        let api_base = self.ytmusic_api_base().await;
         let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .post_innertube(&WEB_REMIX, &format!("{api_base}/next"), body, true)
             .await?;
         Ok(parse_songs(&json))
     }
@@ -399,8 +511,9 @@ impl InnerTubeClient {
             "videoId": video_id,
             "playlistId": radio_id,
         });
+        let api_base = self.ytmusic_api_base().await;
         if let Ok(json) = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
+            .post_innertube(&WEB_REMIX, &format!("{api_base}/next"), body, true)
             .await
         {
             let songs: Vec<Song> = parse_songs(&json)
@@ -651,8 +764,9 @@ impl InnerTubeClient {
         if let Some(p) = params {
             body["params"] = serde_json::Value::String(p.to_string());
         }
+        let api_base = self.ytmusic_api_base().await;
         let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/browse"), body, true)
+            .post_innertube(&WEB_REMIX, &format!("{api_base}/browse"), body, true)
             .await?;
         Ok(parse_browse_page(&json))
     }
@@ -667,7 +781,12 @@ impl InnerTubeClient {
         let body = serde_json::json!({
             "context": self.build_context(profile, false, None, None).await,
         });
-        let url = format!("{}/youtubei/v1/visitor_id", profile.api_origin);
+        let url = if profile.client_name == "WEB_REMIX" {
+            let api_base = self.ytmusic_api_base().await;
+            format!("{api_base}/visitor_id")
+        } else {
+            format!("{}/youtubei/v1/visitor_id", profile.api_origin)
+        };
         let json = self
             .post_innertube_with_visitor(profile, &url, body, false, None)
             .await?;

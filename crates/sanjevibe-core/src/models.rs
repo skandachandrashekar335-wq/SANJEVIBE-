@@ -724,6 +724,31 @@ pub struct HomeSyncPayload {
     pub featured: FeaturedSelection,
     pub sections: Vec<BrowseSection>,
     pub diagnostics: AuthDiagnostics,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub account_scope: String,
+}
+
+/// Explicit single-source-of-truth sync state machine for UI truthfulness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SyncState {
+    SignedOutGuest,
+    SigningIn,
+    ConnectedSyncing,
+    ConnectedSynced {
+        last_sync_ms: i64,
+        liked_count: usize,
+        history_count: usize,
+        playlists_count: usize,
+        home_sections: usize,
+        account_label: Option<String>,
+        auth_user: String,
+    },
+    NeedsReconnect {
+        reason: String,
+    },
 }
 
 /// Offline download metadata stored in SQLite `downloads` table.

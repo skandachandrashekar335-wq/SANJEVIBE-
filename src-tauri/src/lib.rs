@@ -9,7 +9,8 @@ use sanjevibe_core::models::{
     AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
     DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
     ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
-    RefKind, RepeatMode, SearchFilter, SearchPage, Song, StudioPreset, TasteProfile, TrackRecord,
+    RefKind, RepeatMode, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile,
+    TrackRecord,
 };
 use sanjevibe_core::SanjeVibeCore;
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 pub const PLAYBACK_EVENT_NAME: &str = "sanjevibe://playback-state";
 pub const AUTH_EVENT_NAME: &str = "sanjevibe://auth-updated";
 pub const HOME_EVENT_NAME: &str = "sanjevibe://home-updated";
+pub const TASTE_EVENT_NAME: &str = "sanjevibe://taste-updated";
 pub const DOWNLOAD_PROGRESS_EVENT_NAME: &str = "sanjevibe://download-progress";
 
 struct AppState {
@@ -277,6 +279,7 @@ fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
         "https://google.com",
         "https://www.google.com",
         "https://accounts.google.com",
+        "https://youtube.com",
         "https://www.youtube.com",
         "https://music.youtube.com",
     ] {
@@ -967,6 +970,11 @@ async fn sync_home_taste(state: State<'_, AppState>) -> Result<HomeSyncPayload, 
 }
 
 #[tauri::command]
+async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String> {
+    Ok(state.core.get_sync_status().await)
+}
+
+#[tauri::command]
 async fn get_auth_diagnostics(state: State<'_, AppState>) -> Result<AuthDiagnostics, String> {
     Ok(state.core.get_auth_diagnostics().await)
 }
@@ -1188,6 +1196,7 @@ pub fn run() {
             get_monitor_count,
             sync_taste_now,
             sync_home_taste,
+            get_sync_status,
             get_auth_diagnostics,
             get_featured_selection,
             get_taste_profile,

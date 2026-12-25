@@ -232,7 +232,25 @@ export interface HomeSyncPayload {
   featured: FeaturedSelection;
   sections: BrowseSection[];
   diagnostics: AuthDiagnostics;
+  epoch?: number;
+  accountScope?: string;
 }
+
+export type SyncState =
+  | { state: "signedOutGuest" }
+  | { state: "signingIn" }
+  | { state: "connectedSyncing" }
+  | {
+      state: "connectedSynced";
+      lastSyncMs: number;
+      likedCount: number;
+      historyCount: number;
+      playlistsCount: number;
+      homeSections: number;
+      accountLabel: string | null;
+      authUser: string;
+    }
+  | { state: "needsReconnect"; reason: string };
 
 export type DownloadStatus = "queued" | "downloading" | "completed" | "failed";
 
@@ -329,6 +347,7 @@ export interface PlaybackStateEvent {
 export const PLAYBACK_EVENT_NAME = "sanjevibe://playback-state";
 export const AUTH_EVENT_NAME = "sanjevibe://auth-updated";
 export const HOME_UPDATED_EVENT_NAME = "sanjevibe://home-updated";
+export const TASTE_UPDATED_EVENT_NAME = "sanjevibe://taste-updated";
 export const DOWNLOAD_PROGRESS_EVENT_NAME = "sanjevibe://download-progress";
 
 export const ISO_EQ_FREQUENCIES = [
@@ -515,6 +534,7 @@ export const sanjeVibeApi = {
   // Taste-Synced Featured Selection, Full Home Feed & Session Diagnostics
   syncTasteNow: () => call<FeaturedSelection>("sync_taste_now"),
   syncHomeTaste: () => call<HomeSyncPayload>("sync_home_taste"),
+  getSyncStatus: () => call<SyncState>("get_sync_status"),
   getAuthDiagnostics: () => call<AuthDiagnostics>("get_auth_diagnostics"),
   getFeaturedSelection: () =>
     call<FeaturedSelection>("get_featured_selection"),
@@ -554,6 +574,15 @@ export const sanjeVibeApi = {
     }
     return listen<HomeSyncPayload>(HOME_UPDATED_EVENT_NAME, (event) => {
       handler(event.payload);
+    });
+  },
+
+  onTasteUpdated: async (handler: () => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen(TASTE_UPDATED_EVENT_NAME, () => {
+      handler();
     });
   },
 

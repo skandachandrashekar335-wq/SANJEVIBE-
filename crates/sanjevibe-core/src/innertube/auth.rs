@@ -199,24 +199,84 @@ pub fn merge_set_cookie_headers(existing_cookie: &str, set_cookie_headers: &[Str
     )
 }
 
+/// Derives a non-secret, deterministic cache partition key for SQLite/memory Home caches.
+/// Returns `"guest"` when signed out, or `"acct_<12-hex>"` derived from SHA-1 so cookies
+/// are never stored inside SQLite cache keys and accounts never bleed into each other.
+pub fn account_scope_key(state: &LocalAuthState) -> String {
+    use sha1::{Digest, Sha1};
+    let Some(ref cookie) = state.cookie else {
+        return "guest".to_string();
+    };
+    let Some(sapisid) = extract_sapisid(cookie) else {
+        return "guest".to_string();
+    };
+    let auth_user = state.auth_user.as_deref().unwrap_or("0").trim();
+    let page_id = state.page_id.as_deref().unwrap_or("").trim();
+    let mut hasher = Sha1::new();
+    hasher.update(auth_user.as_bytes());
+    hasher.update(b":");
+    hasher.update(page_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(sapisid.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("acct_{hex}")
+}
+
 /// Persists `LocalAuthState` in an app-private `0600` file for platforms without a desktop
-/// `keyring` daemon (e.g., Android app sandbox). Never logs secret values.
+/// `keyring` daemon (e.g., Android app sandbox). Uses same-directory temp file + `sync_all()` +
+/// cross-platform atomic replace (with Windows overwrite/sharing-violation handling).
+/// Never logs secret values.
 pub fn save_auth_to_private_file(
     app_dir: &std::path::Path,
     state: &LocalAuthState,
 ) -> std::result::Result<(), String> {
+    use std::io::Write;
     std::fs::create_dir_all(app_dir)
         .map_err(|e| format!("Failed to create app-private auth directory: {e}"))?;
     let path = app_dir.join(".ytmusic_session.json");
     let json = serde_json::to_string(state).map_err(|e| format!("Auth serialize failed: {e}"))?;
     let tmp = app_dir.join(".ytmusic_session.json.tmp");
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("Auth write failed: {e}"))?;
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Auth temp file create failed: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Auth write failed: {e}"))?;
+        let _ = f.sync_all();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, &path).map_err(|e| format!("Auth commit failed: {e}"))?;
+    if let Err(first_err) = std::fs::rename(&tmp, &path) {
+        // Windows `rename` can fail if destination exists or is momentarily held by AV/indexer.
+        #[cfg(windows)]
+        {
+            let mut last_err = first_err;
+            for attempt in 0..3 {
+                let _ = std::fs::remove_file(&path);
+                match std::fs::rename(&tmp, &path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = e;
+                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Auth commit failed: {last_err}"));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Auth commit failed: {first_err}"));
+        }
+    }
     Ok(())
 }
 
