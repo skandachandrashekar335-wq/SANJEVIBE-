@@ -279,7 +279,10 @@ export interface ArtistWeight {
 
 export type EraPreference = "modern" | "balanced" | "classic";
 
-export type RecommendationMode = "exactYoutubeOrder" | "adaptiveTasteMix";
+export type RecommendationMode =
+  | "exactYoutubeOrder"
+  | "balancedMix"
+  | "adaptiveTasteMix";
 
 export interface TastePreferences {
   preferredLanguages: string[];
@@ -535,6 +538,8 @@ export const sanjeVibeApi = {
   syncTasteNow: () => call<FeaturedSelection>("sync_taste_now"),
   syncHomeTaste: () => call<HomeSyncPayload>("sync_home_taste"),
   getSyncStatus: () => call<SyncState>("get_sync_status"),
+  moreLikeThis: (song: Song) => call<void>("more_like_this", { song }),
+  resetTasteProfile: () => call<void>("reset_taste_profile"),
   getAuthDiagnostics: () => call<AuthDiagnostics>("get_auth_diagnostics"),
   getFeaturedSelection: () =>
     call<FeaturedSelection>("get_featured_selection"),

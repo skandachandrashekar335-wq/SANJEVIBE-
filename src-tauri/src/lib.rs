@@ -975,6 +975,27 @@ async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String
 }
 
 #[tauri::command]
+async fn more_like_this(app: AppHandle, state: State<'_, AppState>, song: Song) -> Result<(), String> {
+    state.core.more_like_this(&song);
+    let _ = app.emit(TASTE_EVENT_NAME, ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn reset_taste_profile(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.core.reset_taste_profile().await.map_err(map_err)?;
+    let _ = app.emit(TASTE_EVENT_NAME, ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_compact_taste(
+    state: State<'_, AppState>,
+) -> Result<sanjevibe_core::taste::CompactTasteExport, String> {
+    Ok(state.core.export_compact_taste())
+}
+
+#[tauri::command]
 async fn get_auth_diagnostics(state: State<'_, AppState>) -> Result<AuthDiagnostics, String> {
     Ok(state.core.get_auth_diagnostics().await)
 }
@@ -1197,6 +1218,9 @@ pub fn run() {
             sync_taste_now,
             sync_home_taste,
             get_sync_status,
+            more_like_this,
+            reset_taste_profile,
+            export_compact_taste,
             get_auth_diagnostics,
             get_featured_selection,
             get_taste_profile,

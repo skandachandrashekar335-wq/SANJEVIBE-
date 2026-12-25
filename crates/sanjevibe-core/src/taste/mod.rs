@@ -1,9 +1,11 @@
 pub mod adaptive;
 
 pub use adaptive::{
-    apply_radio_parity_ranking, blended_recency_decay, build_adaptive_recent_shelf,
-    compute_adaptive_snapshot, score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode,
-    TasteEvent, TasteSignalKind, MAX_TASTE_EVENTS,
+    apply_radio_parity_ranking, apply_transition_boosts, blended_recency_decay,
+    build_adaptive_recent_shelf, build_reels_home_shelves, build_seed_events_from_remote,
+    compute_adaptive_snapshot, extract_track_clusters, merge_compact_taste, score_song_affinity,
+    AdaptiveTasteSnapshot, CompactTasteExport, RecommendationMode, TasteEvent, TasteSignalKind,
+    TimeBucket, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
 };
 
 use crate::models::{

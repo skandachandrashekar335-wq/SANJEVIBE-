@@ -32,10 +32,11 @@ use crate::models::{
     RefKind, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile, TrackRecord,
 };
 use crate::taste::{
-    apply_radio_parity_ranking, build_adaptive_recent_shelf, build_language_safe_fallback_query,
-    build_personalized_explore, build_personalized_home_sections, build_taste_profile,
-    compute_adaptive_snapshot, filter_and_rank_autoplay_candidates, resolve_featured_selection,
-    select_seed_song, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
+    apply_radio_parity_ranking, apply_transition_boosts, build_language_safe_fallback_query,
+    build_personalized_explore, build_personalized_home_sections, build_reels_home_shelves,
+    build_seed_events_from_remote, build_taste_profile, compute_adaptive_snapshot,
+    filter_and_rank_autoplay_candidates, resolve_featured_selection, select_seed_song,
+    CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
     MAX_TASTE_EVENTS,
 };
 use chrono::Utc;
@@ -690,25 +691,42 @@ impl SanjeVibeCore {
         }
 
         let prefs = self.get_taste_preferences();
-        let adaptive_events = self
+        let now_epoch = Utc::now().timestamp();
+        let mut adaptive_events = self
             .cache
             .db
             .list_taste_events(MAX_TASTE_EVENTS)
             .unwrap_or_default();
-        let adaptive_snapshot =
-            compute_adaptive_snapshot(&adaptive_events, Utc::now().timestamp());
-        let discovery_tracks: Vec<Song> = if hero_radio_tracks.is_empty() {
-            artist_radio_shelves
-                .iter()
-                .flat_map(|(_, ts)| ts.iter().cloned())
-                .collect()
-        } else {
-            hero_radio_tracks.clone()
-        };
+
+        // Day-1 cold-start seeding: immediately populate taste weights from real synced
+        // YouTube Music likes & history so Home transforms before any in-app playback.
+        if adaptive_events.is_empty() && (!liked_songs.is_empty() || !remote_history.is_empty()) {
+            let seeded = build_seed_events_from_remote(&liked_songs, &remote_history, now_epoch);
+            for ev in &seeded {
+                let _ = self.cache.db.record_taste_event(ev);
+            }
+            adaptive_events = seeded;
+        }
+
+        let mut adaptive_snapshot = compute_adaptive_snapshot(&adaptive_events, now_epoch);
+        if let Some(ref seed) = adaptive_snapshot.dominant_seed.clone() {
+            let trans = self.cache.db.list_transitions_from(&seed.id, 12);
+            apply_transition_boosts(&mut adaptive_snapshot, &trans);
+        }
+
+        // Real candidate generation: blend hero radio mix + artist radio shelves + transitions
+        let mut discovery_tracks: Vec<Song> = hero_radio_tracks.clone();
+        for (_, ts) in &artist_radio_shelves {
+            for s in ts {
+                if !discovery_tracks.iter().any(|d| d.id == s.id) {
+                    discovery_tracks.push(s.clone());
+                }
+            }
+        }
 
         let featured =
             resolve_featured_selection(&profile, &home_sections, hero_radio_tracks, seed_song);
-        let mut sections = build_personalized_home_sections(
+        let base_sections = build_personalized_home_sections(
             &profile,
             &remote_history,
             &liked_songs,
@@ -716,7 +734,7 @@ impl SanjeVibeCore {
             &home_sections,
             artist_radio_shelves,
         );
-        if prefs.home_recommendation_mode == RecommendationMode::AdaptiveTasteMix {
+        let sections = if prefs.home_recommendation_mode != RecommendationMode::ExactYoutubeOrder {
             let excl_tracks_set: HashSet<String> =
                 profile.excluded_track_ids.iter().cloned().collect();
             let excl_artists_set: HashSet<String> = profile
@@ -724,7 +742,7 @@ impl SanjeVibeCore {
                 .iter()
                 .map(|a| a.to_lowercase())
                 .collect();
-            if let Some(adaptive_shelf) = build_adaptive_recent_shelf(
+            let mut reels_shelves = build_reels_home_shelves(
                 &profile.recent_tracks,
                 &remote_history,
                 &liked_songs,
@@ -732,11 +750,25 @@ impl SanjeVibeCore {
                 &adaptive_snapshot,
                 &excl_tracks_set,
                 &excl_artists_set,
-                12,
-            ) {
-                sections.insert(0, adaptive_shelf);
+                prefs.home_recommendation_mode,
+            );
+            // Append user's real saved playlists / personalized YouTube Home shelves below
+            // without re-introducing duplicate generic guest shelves when authenticated.
+            for sec in base_sections {
+                if !reels_shelves.iter().any(|r| r.title == sec.title)
+                    && sec.title != "Quick Picks · Listen Again"
+                {
+                    reels_shelves.push(sec);
+                }
             }
-        }
+            if reels_shelves.is_empty() {
+                home_sections.clone()
+            } else {
+                reels_shelves
+            }
+        } else {
+            base_sections
+        };
 
         let current_epoch = self.home_epoch.load(Ordering::SeqCst);
         let diagnostics = self.get_auth_diagnostics().await;
@@ -951,6 +983,31 @@ impl SanjeVibeCore {
             .record_taste_event(&TasteEvent::new(song, signal, None, now));
     }
 
+    /// Boosts a track and adds it to the active session seed vector ("More like this").
+    pub fn more_like_this(&self, song: &Song) {
+        self.record_taste_signal(song, TasteSignalKind::MoreLikeThis);
+    }
+
+    /// Resets ONLY behavioral taste events, weights, transitions, and cooldowns.
+    /// Leaves YouTube Music login, playlists, likes, and offline downloads untouched.
+    pub async fn reset_taste_profile(&self) -> Result<()> {
+        self.cache.db.reset_taste_profile()?;
+        self.home_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.featured_selection.lock().await = None;
+        *self.home_sections_cache.lock().await = None;
+        Ok(())
+    }
+
+    /// Exports a compact, secret-free taste summary (top 50 weights + mode + timestamp).
+    pub fn export_compact_taste(&self) -> CompactTasteExport {
+        let prefs = self.get_taste_preferences();
+        CompactTasteExport {
+            weights: self.cache.db.export_compact_taste_weights(50),
+            recommendation_mode: prefs.home_recommendation_mode,
+            updated_at_ms: Utc::now().timestamp_millis(),
+        }
+    }
+
     fn flush_previous_track_signal(&self, prev: Option<(Song, f64)>) {
         let Some((prev_song, listened_sec)) = prev else {
             return;
@@ -959,6 +1016,17 @@ impl SanjeVibeCore {
             TasteSignalKind::from_playback_progress(listened_sec, prev_song.duration)
         {
             self.record_taste_signal(&prev_song, sig);
+        }
+    }
+
+    fn record_track_transition(&self, prev: &Option<(Song, f64)>, next: &Song) {
+        if let Some((prev_song, listened_sec)) = prev {
+            if *listened_sec >= 25.0 {
+                let _ = self
+                    .cache
+                    .db
+                    .record_transition(&prev_song.id, &next.id, Utc::now().timestamp());
+            }
         }
     }
 
@@ -988,13 +1056,15 @@ impl SanjeVibeCore {
             q.play_recorded_for_current = false;
             prev
         };
+        if let Some(cur) = songs.get(idx) {
+            self.record_track_transition(&prev, cur);
+        }
         self.flush_previous_track_signal(prev);
         if let Some(cur) = songs.get(idx) {
-            if self
-                .cache
-                .db
-                .has_positive_event_within(&cur.id, 24, Utc::now().timestamp())
-            {
+            let now_ts = Utc::now().timestamp();
+            if self.cache.db.has_positive_event_within(&cur.id, 1, now_ts) {
+                self.record_taste_signal(cur, TasteSignalKind::Replay1h);
+            } else if self.cache.db.has_positive_event_within(&cur.id, 24, now_ts) {
                 self.record_taste_signal(cur, TasteSignalKind::Replay24h);
             }
         }
@@ -1037,12 +1107,12 @@ impl SanjeVibeCore {
             q.play_recorded_for_current = false;
             prev
         };
+        self.record_track_transition(&prev, &song);
         self.flush_previous_track_signal(prev);
-        if self
-            .cache
-            .db
-            .has_positive_event_within(&song.id, 24, Utc::now().timestamp())
-        {
+        let now_ts = Utc::now().timestamp();
+        if self.cache.db.has_positive_event_within(&song.id, 1, now_ts) {
+            self.record_taste_signal(&song, TasteSignalKind::Replay1h);
+        } else if self.cache.db.has_positive_event_within(&song.id, 24, now_ts) {
             self.record_taste_signal(&song, TasteSignalKind::Replay24h);
         }
         self.spawn_load_current_and_prefetch(gen).await;

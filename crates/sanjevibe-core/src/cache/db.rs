@@ -4,7 +4,10 @@ use crate::models::{
     EqBandFilterType, ImportSummary, LibraryBackupFile, LocalAuthState, MixerConfig,
     PlaylistRecord, SavedNormalProfile, Song, StudioPreset, TasteProfile, TrackRecord,
 };
-use crate::taste::{split_artists, TasteEvent, TasteSignalKind, MAX_TASTE_EVENTS};
+use crate::taste::{
+    split_artists, TasteEvent, TasteSignalKind, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS,
+    MAX_TASTE_WEIGHTS,
+};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -150,6 +153,17 @@ impl LibraryDb {
                 updated_at_epoch INTEGER NOT NULL,
                 PRIMARY KEY (entity_type, entity_key)
             );
+
+            CREATE TABLE IF NOT EXISTS taste_transitions (
+                prev_video_id TEXT NOT NULL,
+                next_video_id TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1,
+                updated_at_epoch INTEGER NOT NULL,
+                PRIMARY KEY (prev_video_id, next_video_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_taste_transitions_prev
+                ON taste_transitions(prev_video_id, count DESC);
             ",
         )?;
         Ok(())
@@ -847,7 +861,101 @@ impl LibraryDb {
             )",
             params![MAX_TASTE_EVENTS as i64],
         )?;
+        conn.execute(
+            "DELETE FROM taste_weights WHERE rowid NOT IN (
+                SELECT rowid FROM taste_weights ORDER BY ABS(score) DESC, updated_at_epoch DESC LIMIT ?1
+            )",
+            params![MAX_TASTE_WEIGHTS as i64],
+        )?;
         Ok(())
+    }
+
+    /// Records a track-to-track co-occurrence transition (`prev -> next`), capped at
+    /// `MAX_TASTE_TRANSITIONS` (1,000) rows.
+    pub fn record_transition(
+        &self,
+        prev_video_id: &str,
+        next_video_id: &str,
+        now_epoch: i64,
+    ) -> Result<()> {
+        if prev_video_id.is_empty() || next_video_id.is_empty() || prev_video_id == next_video_id {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO taste_transitions (prev_video_id, next_video_id, count, updated_at_epoch)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(prev_video_id, next_video_id) DO UPDATE SET
+               count = count + 1,
+               updated_at_epoch = excluded.updated_at_epoch",
+            params![prev_video_id, next_video_id, now_epoch],
+        )?;
+        conn.execute(
+            "DELETE FROM taste_transitions WHERE rowid NOT IN (
+                SELECT rowid FROM taste_transitions ORDER BY updated_at_epoch DESC, count DESC LIMIT ?1
+            )",
+            params![MAX_TASTE_TRANSITIONS as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_transitions_from(&self, prev_video_id: &str, limit: usize) -> Vec<(String, u32)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT next_video_id, count FROM taste_transitions
+             WHERE prev_video_id = ?1
+             ORDER BY count DESC, updated_at_epoch DESC
+             LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![prev_video_id, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// Clears ONLY behavioral taste data (`taste_events`, `taste_weights`, `taste_transitions`,
+    /// `taste_profile`). Leaves YouTube Music auth, playlists, likes, and downloads untouched.
+    pub fn reset_taste_profile(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM taste_events;
+             DELETE FROM taste_weights;
+             DELETE FROM taste_transitions;
+             DELETE FROM taste_profile;",
+        )?;
+        Ok(())
+    }
+
+    /// Exports top `limit` artist/genre weights for optional non-secret cloud sync.
+    pub fn export_compact_taste_weights(
+        &self,
+        limit: usize,
+    ) -> std::collections::HashMap<String, f64> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT entity_type, entity_key, score FROM taste_weights
+             WHERE entity_type IN ('artist', 'genre')
+             ORDER BY ABS(score) DESC
+             LIMIT ?1",
+        ) else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        }) else {
+            return std::collections::HashMap::new();
+        };
+        rows.filter_map(|r| r.ok())
+            .map(|(t, k, s)| (format!("{t}:{k}"), s))
+            .collect()
     }
 
     pub fn list_taste_events(&self, limit: usize) -> Result<Vec<TasteEvent>> {

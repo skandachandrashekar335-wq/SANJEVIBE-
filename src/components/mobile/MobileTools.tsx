@@ -338,11 +338,12 @@ export function MobileTools({
               Home blends recency-weighted taste; Radio defaults to YouTube order
             </p>
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-3 gap-1.5">
             {(
               [
-                ["adaptiveTasteMix", "Adaptive Taste Mix"],
-                ["exactYoutubeOrder", "Exact YouTube Order"],
+                ["adaptiveTasteMix", "Adaptive Feed"],
+                ["balancedMix", "Balanced Mix"],
+                ["exactYoutubeOrder", "Exact YT"],
               ] as const
             ).map(([mode, label]) => {
               const active =
@@ -359,7 +360,7 @@ export function MobileTools({
                       radioRecommendationMode: mode,
                     })
                   }
-                  className={`min-h-[34px] rounded-[8px] px-2 text-[11px] font-semibold transition-colors ${
+                  className={`min-h-[34px] rounded-[8px] px-1.5 text-[10px] font-semibold transition-colors ${
                     active
                       ? "bg-[#3B82F6] text-white"
                       : "bg-[#10151D] text-[#94A3B8] hover:text-[#F4F6F9]"
@@ -370,6 +371,21 @@ export function MobileTools({
               );
             })}
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (
+                window.confirm(
+                  "Reset behavioral taste profile? Your YouTube Music login, playlists, and likes will stay intact."
+                )
+              ) {
+                void sanjeVibeApi.resetTasteProfile().catch(() => {});
+              }
+            }}
+            className="mt-1 min-h-[34px] w-full rounded-[8px] border border-white/[0.08] bg-[#10151D] text-[11px] font-medium text-[#94A3B8] hover:text-[#F4F6F9]"
+          >
+            Reset Taste Profile
+          </button>
         </div>
 
         {/* Google Takeout watch-history.json importer */}

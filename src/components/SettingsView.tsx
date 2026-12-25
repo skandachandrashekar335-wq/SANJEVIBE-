@@ -150,10 +150,11 @@ export const SettingsView = memo(function SettingsView({
               Adaptive Taste Mix weights recent listens on Home while keeping track radio focused; Exact YouTube Order uses YouTube&apos;s raw ordering.
             </p>
           </div>
-          <div className="flex gap-1.5 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-1">
+          <div className="flex flex-wrap gap-1.5 rounded-[8px] border border-[#272D38] bg-[#0C0E13] p-1">
             {(
               [
-                ["adaptiveTasteMix", "Adaptive Taste Mix"],
+                ["adaptiveTasteMix", "Adaptive Feed"],
+                ["balancedMix", "Balanced Mix"],
                 ["exactYoutubeOrder", "Exact YouTube Order"],
               ] as const
             ).map(([mode, label]) => {
