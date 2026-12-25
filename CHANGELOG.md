@@ -2,6 +2,19 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.6.0] - 2026-12-25
+
+### Fixed
+- **Stale Guest `visitorData` & Unscoped Home Cache Races:** `InnerTubeClient::set_auth()` now clears stale guest `last_visitor_data` and `own_visitors["WEB_REMIX"]` while leaving `VISIONOS`, `ANDROID_VR`, and `IOS` stream clients strictly isolated. Added monotonic `home_epoch` guards and `account_scope_key` cache partitioning across Rust (`sanjevibe-core`) and React (`App.tsx`, `SearchBrowseView.tsx`) so slow guest responses never overwrite authenticated Home shelves and accounts never leak into one another.
+- **Cross-Platform Atomic Session Writes & Cookie Origins:** Hardened `save_auth_to_private_file()` with `sync_all()` plus Windows overwrite/sharing-violation retry handling, added bare `https://youtube.com` to both desktop and Android cookie harvesting (all 5 origins), and set `bundle.windows.webviewInstallMode = downloadBootstrapper`.
+- **Bounded Continuation Pagination & Account Info:** Added bounded continuation pagination on `VLLM`/`LM`/`FEmusic_liked_videos` (≤ 200 tracks), `FEmusic_history` (≤ 100 tracks), and `FEmusic_liked_playlists` (≤ 50 items), plus `account/account_menu` label fetching and `get_sync_status` (`SyncState`).
+
+### Added
+- **Reels-Style Continuous Adaptive Feed (`crates/sanjevibe-core/src/taste/adaptive.rs`):** Upgraded to 2,000-event bounded SQLite storage with `taste_transitions` (1,000 edges) and `taste_weights` (top 500). Adds Day-1 cold-start seeding from synced YouTube Music Likes & History, instant 6-hour session vibe vector (`lang:` `0.5×`, `artist:`/`kw:` `3.0×`), time-of-day context buckets, 30-day dislike hard-blocks, double-skip artist cooldowns, >3/24h fatigue penalties, and the 60/20/20 dynamic Home builder (`Made for Your Vibe`, `Because You Played <Seed>`, `Jump Back In`, `Your Liked Songs & Favorites`, `Fresh Discoveries`).
+- **3-Way `Recommendation Mode` & Reset Controls:** Added `Adaptive Feed`, `Balanced Mix`, and `Exact YouTube Order` modes plus `Reset Taste Profile` (preserves YouTube Music auth/playlists/likes) on Desktop & Mobile, plus `more_like_this` / `export_compact_taste` IPC commands.
+- **Automated Verification & Windows `--self-check` CI Gate:** Added `tests/regression_shield.rs`, `tests/mock_innertube_e2e.rs` (local loopback mock server), `src/lib/home-sync.test.ts`, and native `--self-check` execution on **both** `windows-latest` and `macos-15` in `.github/workflows/release.yml`.
+- Bumped Android `versionCode` to `15` and version manifests to `1.6.0`.
+
 ## [1.5.0] - 2026-12-25
 
 ### Added

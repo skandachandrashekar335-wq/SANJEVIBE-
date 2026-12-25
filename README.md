@@ -13,8 +13,8 @@ Cross-platform, ad-free YouTube Music client built on a single shared Rust core 
 ## Features
 
 - **Shared Rust engine (`sanjevibe-core`):** InnerTube API client, chunked range downloader with `VISIONOS`-first stream resolution (`own_visitor_id`), LRU disk cache, offline downloads, SQLite library, lyrics client, beat/silence analysis, and lock-free dual-deck audio (`symphonia`, `cpal`, `ringbuf`).
-- **One-tap YouTube Music sign-in:** Embedded native WebView login hands session cookies directly to OS Keychain (desktop) or `0600` app-private storage (Android), harvests across `music.youtube.com`, `www.youtube.com`, `www.google.com`, and `accounts.google.com`, passes `authuser`, and emits live `sanjevibe://home-updated` refresh events.
-- **Adaptive recency-weighted taste engine:** Tracks listening signals (`complete`, `early skip`, `replay`, `queue add`, `download`, `like`, `dislike`) in bounded SQLite storage (`taste_events`, last 500 rows + `taste_weights`). Blends a 7-day half-life with a 30-day half-life and a 10-track session vector to power the **Based on Your Recent Listening** shelf (~80% affinity/history/likes + ~20% fresh discovery) while preserving YouTube `/next` radio relevance. Switch between **Adaptive Taste Mix** and **Exact YouTube Order** via the **Recommendation Mode** toggle in Settings / Tools.
+- **One-tap YouTube Music sign-in:** Embedded native WebView login hands session cookies directly to OS Keychain (desktop) or `0600` app-private storage (Android), harvests across `music.youtube.com`, `www.youtube.com`, `youtube.com`, `www.google.com`, and `accounts.google.com`, passes `authuser`, clears stale guest `visitorData`, partitions caches by `account_scope_key`, guards updates with monotonic `home_epoch`, and emits live `sanjevibe://home-updated` refresh events.
+- **Adaptive recency-weighted taste engine:** Tracks listening signals (`complete`, `early/instant skip`, `double-skip cooldown`, `replay 1h/24h`, `queue add`, `playlist add`, `download`, `more like this`, `like`, `dislike`) in bounded SQLite storage (`taste_events` ≤ 2,000, `taste_weights` ≤ 500, `taste_transitions` ≤ 1,000). Blends a 6-hour instant session vibe vector, 7-day momentum, and 30-day core affinity with Day-1 seeding from synced YouTube Music Likes & History to build **Made for Your Vibe**, **Because You Played**, **Jump Back In**, **Your Liked Songs & Favorites**, and **Fresh Discoveries** (~60/20/20 blend). Switch between **Adaptive Feed**, **Balanced Mix**, and **Exact YouTube Order** via **Recommendation Mode**, or clear behavioral weights via **Reset Taste Profile** without signing out.
 - **Real-time f64 DSP pipeline:** 10-band parametric EQ, AutoMix dual-deck crossfade with LR4 bass swap, Audio Modes (`Standard`, `VocalFocus`, `BassMode`, `NightMode`, `Spatial`, `Engineer`), 6 built-in Studio Presets, and a tucked-away Sound Engineer / DJ Tuner (`Cmd/Ctrl+Shift+E`).
 - **Two-tier queue:** Manual priority queue (`Play Next` / `Add to Queue`) plays strictly ahead of AutoPlay radio.
 - **Word-synced lyrics & Vinyl Mode:** LyricsPlus primary + LRCLIB fallback with non-Latin transliteration (Tamil, Hindi, Telugu, Korean, etc.) and external display fullscreen vinyl view.
@@ -27,9 +27,9 @@ Cross-platform, ad-free YouTube Music client built on a single shared Rust core 
 
 Download the latest binaries from [GitHub Releases (`Latest`)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest).
 
-### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 14`)
+### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 15`)
 
-1. Download `SanjeVibe-v1.5.0-android.apk` from Releases.
+1. Download `SanjeVibe-v1.6.0-android.apk` from Releases.
 2. Open the downloaded file and allow **Install unknown apps** (`Allow from this source`) for your browser or file manager.
 3. If Google Play Protect prompts on sideload, tap **More details → Install anyway** (or **Install without scanning**).
 4. Releases are signed with the same persistent 2048-bit RSA release keystore so future updates install in place without uninstalling.
@@ -38,7 +38,7 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### macOS (Apple Silicon `arm64` `.dmg`)
 
-1. Download `SanjeVibe_1.5.0_aarch64.dmg` and verify its SHA-256 hash below.
+1. Download `SanjeVibe_1.6.0_aarch64.dmg` and verify its SHA-256 hash below.
 2. Open the `.dmg` and drag **SanjeVibe.app** into `/Applications`.
 3. Current free-tier releases are ad-hoc signed rather than Apple Developer ID notarized. On first launch, either:
    - Open **System Settings › Privacy & Security** and click **Open Anyway**, or
@@ -50,12 +50,13 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### Windows (`x64` `.msi` / `.exe`)
 
-1. Download `SanjeVibe_1.5.0_x64-setup.exe` (NSIS) or `SanjeVibe_1.5.0_x64_en-US.msi`.
+1. Download `SanjeVibe_1.6.0_x64-setup.exe` (NSIS) or `SanjeVibe_1.6.0_x64_en-US.msi`.
 2. If Windows SmartScreen appears on an unsigned installer, click **More info → Run anyway**.
+3. Windows installers are built and verified natively on `windows-latest` CI via `cargo test --workspace` and headless `sanjevibe-desktop.exe --self-check`.
 
 ### iOS (unsigned `.ipa`, experimental)
 
-1. Sideload `SanjeVibe-v1.5.0-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
+1. Sideload `SanjeVibe-v1.6.0-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
 2. See [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) for platform caveats.
 
 ### Verify Downloads (SHA-256)
@@ -67,7 +68,7 @@ Download `SHA256SUMS.txt` alongside your installer into the same folder, then ve
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 # Windows (PowerShell)
-Get-FileHash .\SanjeVibe_1.5.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\SanjeVibe_1.6.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
