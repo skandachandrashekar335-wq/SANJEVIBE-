@@ -20,7 +20,7 @@
           "date": "2026-12-26",
           "localizedDescription": "v1.7.1: Added SSRF-guarded 25 MB LRU disk thumbnail cache (svthumb:// / http://svthumb.localhost) with 120x90 placeholder rejection and Windows-safe atomic writes, capped stream_cache at 20 entries, cut WebKit graphics decode overhead (content-visibility shelves/rows, VinylDisplay 544px, LyricsDrawer 720px, contain layout paint), surfaced AutoPlay diagnostics in Settings, and added queue_vm, search_vm, and settings_schema IPC sanitizers in sanjevibe-core.",
           "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.7.1/SanjeVibe-v1.7.1-ios-unsigned.ipa",
-          "size": 7604828
+          "size": 7638636
         }
       ]
     }
