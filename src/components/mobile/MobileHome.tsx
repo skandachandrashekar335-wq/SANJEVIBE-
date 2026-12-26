@@ -220,7 +220,7 @@ export function MobileHome({
                 <button
                   key={song.id}
                   type="button"
-                  onClick={() => onPlaySong(song, quickPickSongs, quickPickSongs.indexOf(song))}
+                  onClick={() => onPlaySong(song)}
                   className="flex min-h-[52px] min-w-0 items-center gap-2.5 overflow-hidden rounded-[8px] border border-white/[0.06] bg-[#131922] pr-2 text-left active:bg-[#161E29]"
                 >
                   <ArtworkImage
@@ -447,13 +447,13 @@ export function MobileExplore({
     };
   }, [sessionValid]);
 
-  const renderItem = (item: BrowseItem, idx: number, siblings: Song[]) => {
+  const renderItem = (item: BrowseItem, idx: number) => {
     if (item.type === "song") {
       return (
         <button
           key={item.song.id}
           type="button"
-          onClick={() => onPlaySong(item.song, siblings, siblings.indexOf(item.song))}
+          onClick={() => onPlaySong(item.song)}
           className="flex w-full items-center gap-3 rounded-[10px] p-2 text-left active:bg-[#131922]"
         >
           <ArtworkImage
@@ -537,18 +537,17 @@ export function MobileExplore({
         const pageItems = sec.items.filter(
           (i): i is { type: "page"; page: PageRef } => i.type === "page"
         );
-        const songList = songItems.map((i) => i.song);
         return (
           <section key={sec.title} className="sv-offscreen-shelf space-y-2.5">
             <h3 className="text-[17px] font-bold text-[#F4F6F9]">{sec.title}</h3>
             {pageItems.length > 0 && (
               <div className="grid grid-cols-2 gap-3">
-                {pageItems.slice(0, 6).map((item, idx) => renderItem(item, idx, songList))}
+                {pageItems.slice(0, 6).map((item, idx) => renderItem(item, idx))}
               </div>
             )}
             {songItems.length > 0 && (
               <div className="space-y-1">
-                {songItems.slice(0, 8).map((item, idx) => renderItem(item, idx, songList))}
+                {songItems.slice(0, 8).map((item, idx) => renderItem(item, idx))}
               </div>
             )}
           </section>
