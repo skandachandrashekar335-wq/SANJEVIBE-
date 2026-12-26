@@ -463,7 +463,7 @@ export const sanjeVibeApi = {
   // Local-Only Google Auth
   getAuthState: () => call<LocalAuthState>("get_auth_state"),
   setAuthState: (auth: LocalAuthState) => call<void>("set_auth_state", { auth }),
-  clearAuthState: () => call<void>("clear_auth_state"),
+  clearAuthState: () => call<number>("clear_auth_state"),
   openGoogleSignIn: () => call<void>("open_google_signin"),
   completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
   desktopGoogleSignIn: () => call<string>("desktop_google_sign_in"),

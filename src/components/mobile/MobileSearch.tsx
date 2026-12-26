@@ -127,10 +127,6 @@ export function MobileSearch({
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const songResults = results
-    .filter((i): i is { type: "song"; song: Song } => i.type === "song")
-    .map((i) => i.song);
-
   return (
     <div className="space-y-5 px-4 pb-6 pt-3">
       <form
@@ -229,7 +225,7 @@ export function MobileSearch({
           {topItem.type === "song" ? (
             <button
               type="button"
-              onClick={() => onPlaySong(topItem.song, [topItem.song, ...songResults], 0)}
+              onClick={() => onPlaySong(topItem.song)}
               className="flex w-full items-center gap-3.5 rounded-[12px] border border-white/[0.06] bg-[#131922] p-3 text-left active:bg-[#161E29]"
             >
               <ArtworkImage
@@ -292,11 +288,7 @@ export function MobileSearch({
                     <button
                       type="button"
                       onClick={() =>
-                        onPlaySong(
-                          item.song,
-                          songResults,
-                          Math.max(0, songResults.indexOf(item.song))
-                        )
+                        onPlaySong(item.song)
                       }
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
                     >

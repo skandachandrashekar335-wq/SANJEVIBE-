@@ -190,6 +190,7 @@ interface SearchBrowseViewProps {
   onNavigateSearch: () => void;
   onNavigateAutoMix: () => void;
   featuredSelection: FeaturedSelection | null;
+  feedRevision: string;
   homeSectionsSynced: BrowseSection[] | null;
   authDiagnostics: AuthDiagnostics | null;
   homeSyncing: boolean;
@@ -252,6 +253,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   onNavigateSearch,
   onNavigateAutoMix,
   featuredSelection,
+  feedRevision,
   homeSectionsSynced,
   authDiagnostics: _authDiagnostics,
   homeSyncing,
@@ -295,32 +297,29 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   const suppressSuggestionsRef = useRef(false);
   const liveSearchTimerRef = useRef<number | null>(null);
 
-  const cacheKey = `${_authDiagnostics?.sessionValid ? _authDiagnostics.accountLabel || "auth" : "guest"}:${mode}`;
+  const cacheKey = `${feedRevision}:${mode}`;
+  const syncedHome = mode === "home" ? homeSectionsSynced : null;
 
-  // Reflect live full-Home taste sync updates immediately without waiting for TTL cache
   useEffect(() => {
-    if (homeSectionsSynced && homeSectionsSynced.length > 0) {
-      feedCache.set(cacheKey, {
-        sections: homeSectionsSynced,
-        fetchedAt: Date.now(),
-      });
-      if (mode === "home") {
-        setSections(homeSectionsSynced);
-        setLoading(false);
-      }
-    }
-  }, [homeSectionsSynced, mode, cacheKey]);
+    // Retain only the current sync's Home and Explore entries.
+    feedCache.clear();
+  }, [feedRevision]);
 
   useEffect(() => {
     setOpenPage(null);
+    setSections([]);
+    setExploreCategories([]);
+    setExploreGlobalSections([]);
+    setExploreHasPersonalization(false);
+    setShowGlobalExplore(false);
     setError(null);
     if (mode !== "home" && mode !== "explore") {
       setLoading(false);
       return;
     }
 
-    if (mode === "home" && homeSectionsSynced && homeSectionsSynced.length > 0) {
-      setSections(homeSectionsSynced);
+    if (syncedHome?.length) {
+      setSections(syncedHome);
       setLoading(false);
       return;
     }
@@ -347,6 +346,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .explorePersonalized()
         .then((res) => {
+          if (cancelled) return;
           feedCache.set(cacheKey, {
             sections: res.sections,
             categories: res.categories,
@@ -373,10 +373,9 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .homeFeed()
         .then((res) => {
+          if (cancelled) return;
           feedCache.set(cacheKey, { sections: res, fetchedAt: Date.now() });
-          if (!cancelled && (!homeSectionsSynced || homeSectionsSynced.length === 0)) {
-            setSections(res);
-          }
+          setSections(res);
         })
         .catch((e: unknown) => {
           if (!cancelled && !cached) {
@@ -390,7 +389,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     return () => {
       cancelled = true;
     };
-  }, [mode]);
+  }, [mode, cacheKey, syncedHome]);
 
   const recordRecentSearch = (term: string) => {
     const clean = term.trim();
@@ -1361,6 +1360,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
         )}
         {openPage.sections.map((sec, idx) => (
           <StitchSection
+            playAsCollection
             key={`${sec.title}-${idx}`}
             section={sec}
             variant="list"
@@ -1421,11 +1421,11 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                 </h2>
               </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {recentTiles.map((s, idx) => (
+                {recentTiles.map((s) => (
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => onPlaySongs(recentTiles, idx)}
+                    onClick={() => onPlaySongs([s], 0)}
                     className="group flex items-center gap-3 rounded-[8px] border border-[#272D38]/70 bg-[#12151C] p-2.5 text-left transition-colors hover:bg-[#191E28]"
                   >
                     <ArtworkImage
@@ -1857,12 +1857,12 @@ export const SearchBrowseView = memo(function SearchBrowseView({
               </div>
               {tasteProfile.recentTracks.length > 0 && (
                 <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-4">
-                  {tasteProfile.recentTracks.slice(0, 4).map((s, idx) => (
+                  {tasteProfile.recentTracks.slice(0, 4).map((s) => (
                     <button
                       key={s.id}
                       type="button"
                       onClick={() =>
-                        onPlaySongs(tasteProfile.recentTracks.slice(0, 4), idx)
+                        onPlaySongs([s], 0)
                       }
                       className="group flex items-center gap-3 rounded-[8px] border border-[#272D38]/70 bg-[#12151C] p-2.5 text-left transition-colors hover:bg-[#191E28]"
                     >
@@ -2004,7 +2004,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                         song={song}
                         liked={likedIds.has(song.id)}
                         highlight={currentTrackId === song.id}
-                        onPlay={() => onPlaySongs(resultSongs, idx)}
+                        onPlay={() => onPlaySongs([song], 0)}
                         onToggleLike={() => onToggleLike(song)}
                         onDownloadOffline={() => onDownloadOffline(song)}
                         onDislike={() => onDislike(song)}
@@ -2057,7 +2057,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
                           <button
                             key={`${v.id}-${idx}`}
                             type="button"
-                            onClick={() => onPlaySongs(extraVideos, idx)}
+                            onClick={() => onPlaySongs([v], 0)}
                             className="flex w-full items-center gap-3.5 px-4 py-2.5 text-left transition-colors hover:bg-[#191E28]"
                           >
                             <ArtworkImage
@@ -2247,6 +2247,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
 });
 
 function StitchSection({
+  playAsCollection = false,
   section,
   variant,
   ranked = false,
@@ -2258,6 +2259,7 @@ function StitchSection({
   onDislike,
   onAddToPlaylist,
 }: {
+  playAsCollection?: boolean;
   section: BrowseSection;
   variant: "grid" | "list";
   ranked?: boolean;
@@ -2272,6 +2274,13 @@ function StitchSection({
   const sectionSongs = section.items
     .filter((i): i is { type: "song"; song: Song } => i.type === "song")
     .map((i) => i.song);
+
+  // Album and playlist pages retain their track order. Discovery cards seed a Mix.
+  const playItem = (song: Song) => {
+    const index = playAsCollection ? sectionSongs.indexOf(song) : -1;
+    if (index >= 0) onPlaySongs(sectionSongs, index);
+    else onPlaySongs([song], 0);
+  };
 
   if (variant === "grid") {
     return (
@@ -2298,7 +2307,6 @@ function StitchSection({
               );
             }
             const s = item.song;
-            const pos = sectionSongs.findIndex((x) => x.id === s.id);
             return (
               <MediaCard
                 key={`${s.id}-${idx}`}
@@ -2308,12 +2316,7 @@ function StitchSection({
                 videoId={s.id}
                 queueSong={s}
                 badge={ranked ? `#0${idx + 1}` : undefined}
-                onClick={() =>
-                  onPlaySongs(
-                    sectionSongs.length ? sectionSongs : [s],
-                    Math.max(pos, 0)
-                  )
-                }
+                onClick={() => playItem(s)}
               />
             );
           })}
@@ -2362,19 +2365,13 @@ function StitchSection({
             );
           }
           const s = item.song;
-          const pos = sectionSongs.findIndex((x) => x.id === s.id);
           return (
             <TrackRow
               key={`${s.id}-${idx}`}
               song={s}
               liked={likedIds.has(s.id)}
               flat
-              onPlay={() =>
-                onPlaySongs(
-                  sectionSongs.length ? sectionSongs : [s],
-                  Math.max(pos, 0)
-                )
-              }
+              onPlay={() => playItem(s)}
               onToggleLike={() => onToggleLike(s)}
               onDownloadOffline={() => onDownloadOffline(s)}
               onDislike={() => onDislike(s)}

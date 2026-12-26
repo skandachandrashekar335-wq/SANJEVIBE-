@@ -162,7 +162,7 @@ pub struct SanjeVibeCore {
     liked_playlists_count: Arc<AtomicUsize>,
     rdmm_count: Arc<AtomicUsize>,
     last_sync_ms: Arc<Mutex<Option<i64>>>,
-    is_syncing: Arc<AtomicBool>,
+    active_syncs: Arc<AtomicUsize>,
     last_autoplay_diag: Arc<Mutex<AutoPlayDiagnostics>>,
 }
 
@@ -174,7 +174,8 @@ struct CoarseStateSig {
     is_mixing: bool,
     duration_ms: u64,
     bpm_tenths: Option<u32>,
-    queue_len: usize,
+    queue_order: u64,
+    mix_source: Option<String>,
     queue_index: usize,
     repeat_mode: RepeatMode,
     shuffle_enabled: bool,
@@ -183,16 +184,28 @@ struct CoarseStateSig {
     error: Option<String>,
 }
 
+// Compare both tiers without cloning every song on each playback tick.
+fn queue_order(items: &[Song], manual: &[Song]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    items.len().hash(&mut hash);
+    for song in items.iter().chain(manual) {
+        song.id.hash(&mut hash);
+    }
+    hash.finish()
+}
+
 impl CoarseStateSig {
     fn from_snapshot(s: &PlaybackStateEvent) -> Self {
         Self {
             track_id: s.track.as_ref().map(|t| t.id.clone()),
             is_playing: s.is_playing,
-            is_loading: s.is_loading,
+            is_loading: s.is_loading || s.autoplay_finding,
             is_mixing: s.is_mixing,
             duration_ms: (s.duration_sec.max(0.0) * 1000.0) as u64,
             bpm_tenths: s.bpm.map(|b| (b.max(0.0) * 10.0) as u32),
-            queue_len: s.queue.len(),
+            queue_order: queue_order(&s.queue, &s.manual_queue),
+            mix_source: s.mix_source_label.clone(),
             queue_index: s.queue_index,
             repeat_mode: s.repeat_mode,
             shuffle_enabled: s.shuffle_enabled,
@@ -282,7 +295,7 @@ impl SanjeVibeCore {
             liked_playlists_count: Arc::new(AtomicUsize::new(0)),
             rdmm_count: Arc::new(AtomicUsize::new(0)),
             last_sync_ms: Arc::new(Mutex::new(None)),
-            is_syncing: Arc::new(AtomicBool::new(false)),
+            active_syncs: Arc::new(AtomicUsize::new(0)),
             last_autoplay_diag: Arc::new(Mutex::new(AutoPlayDiagnostics::default())),
         })
     }
@@ -529,7 +542,7 @@ impl SanjeVibeCore {
         if !diag.is_signed_in {
             return SyncState::SignedOutGuest;
         }
-        if self.is_syncing.load(Ordering::Relaxed) {
+        if self.active_syncs.load(Ordering::Relaxed) > 0 {
             return SyncState::ConnectedSyncing;
         }
         if !diag.session_valid {
@@ -566,7 +579,22 @@ impl SanjeVibeCore {
     /// `account_scope_key` so stale guest responses can never overwrite authenticated views.
     pub async fn sync_home_taste(&self) -> Result<HomeSyncPayload> {
         let epoch = self.home_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.is_syncing.store(true, Ordering::Relaxed);
+        // Count concurrent requests and release on cancellation or early return.
+        struct SyncGuard<'a>(&'a AtomicUsize);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.active_syncs.fetch_add(1, Ordering::Relaxed);
+        let _guard = SyncGuard(&self.active_syncs);
+        let ensure_current = || {
+            if self.home_epoch.load(Ordering::SeqCst) == epoch {
+                Ok(())
+            } else {
+                Err(crate::error::CoreError::InvalidState("Home sync superseded".into()))
+            }
+        };
         let auth = self.innertube.auth_state().await;
         let scope_key = account_scope_key(&auth);
         let has_cookie = auth.cookie.is_some();
@@ -624,6 +652,7 @@ impl SanjeVibeCore {
             || !liked_songs.is_empty()
             || !liked_playlists.is_empty();
 
+        ensure_current()?;
         // Persist authenticated results into the local library so Favorites and Recently played
         // reflect the real YouTube Music account. Guest/logged-out responses never touch rows.
         let mut persisted_liked = 0usize;
@@ -677,7 +706,9 @@ impl SanjeVibeCore {
                     "YouTube Music answered as signed out (home={home_status}, history={history_status}, liked={liked_status}, playlists={playlists_status}). Reconnect your YouTube Music account to refresh."
                 ))
             };
-            *self.last_auth_error.lock().await = last_error;
+            let mut error = self.last_auth_error.lock().await;
+            ensure_current()?;
+            *error = last_error;
         }
 
         let local_tracks = self.cache.db.list_tracks().unwrap_or_default();
@@ -734,6 +765,7 @@ impl SanjeVibeCore {
         } else {
             Vec::new()
         };
+        ensure_current()?;
         self.rdmm_count.store(rdmm_songs.len(), Ordering::Relaxed);
 
         let prefs = self.get_taste_preferences();
@@ -896,14 +928,16 @@ impl SanjeVibeCore {
             }
         }
 
-        let current_epoch = self.home_epoch.load(Ordering::SeqCst);
         let diagnostics = self.get_auth_diagnostics().await;
-        if current_epoch == epoch {
-            *self.featured_selection.lock().await = Some(featured.clone());
-            *self.home_sections_cache.lock().await = Some((scope_key.clone(), sections.clone()));
-            *self.last_sync_ms.lock().await = Some(Utc::now().timestamp_millis());
+        {
+            let mut selection = self.featured_selection.lock().await;
+            let mut home = self.home_sections_cache.lock().await;
+            let mut last_sync = self.last_sync_ms.lock().await;
+            ensure_current()?;
+            *selection = Some(featured.clone());
+            *home = Some((scope_key.clone(), sections.clone()));
+            *last_sync = Some(Utc::now().timestamp_millis());
         }
-        self.is_syncing.store(false, Ordering::Relaxed);
 
         Ok(HomeSyncPayload {
             featured,
@@ -1179,7 +1213,7 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
-            if songs.len() == 1 && self.autoplay_similar_songs.load(Ordering::SeqCst) {
+            if songs.len() == 1 && q.repeat_mode == RepeatMode::Off && self.autoplay_similar_songs.load(Ordering::SeqCst) {
                 q.mix_title = Some(format!("Mix - {}", songs[0].title));
                 q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
                 q.mix_source_label = Some("Building mix...".to_string());
@@ -1239,7 +1273,7 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
-            if self.autoplay_similar_songs.load(Ordering::SeqCst) {
+            if q.repeat_mode == RepeatMode::Off && self.autoplay_similar_songs.load(Ordering::SeqCst) {
                 q.mix_title = Some(format!("Mix - {}", song.title));
                 q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
                 q.mix_source_label = Some("Building mix...".to_string());
@@ -1662,7 +1696,8 @@ impl SanjeVibeCore {
                 is_mixing,
                 duration_ms: (dur.max(0.0) * 1000.0) as u64,
                 bpm_tenths: analysis.as_ref().map(|a| (a.bpm.max(0.0) * 10.0) as u32),
-                queue_len: q.items.len() + q.manual_queue.len(),
+                queue_order: queue_order(&q.items, &q.manual_queue),
+                mix_source: q.mix_source_label.clone(),
                 queue_index: q.index,
                 repeat_mode: q.repeat_mode,
                 shuffle_enabled: q.shuffle_enabled,
@@ -1984,11 +2019,10 @@ impl SanjeVibeCore {
             if !autoplay_flag.load(Ordering::SeqCst) {
                 return;
             }
-            let Ok((web_rd_mix, radio_mix, related_mix, rdmm_mix)) =
-                innertube.up_next_dual_graph(&seed_song_id).await
-            else {
-                return;
-            };
+            let (web_rd_mix, radio_mix, related_mix, rdmm_mix) = innertube
+                .up_next_dual_graph(&seed_song_id)
+                .await
+                .unwrap_or_default();
             if playback_gen.load(Ordering::SeqCst) != gen {
                 return;
             }
@@ -2012,20 +2046,19 @@ impl SanjeVibeCore {
 
             let added = {
                 let mut q = queue.lock().await;
-                if q.repeat_mode != RepeatMode::Off || !autoplay_flag.load(Ordering::SeqCst) {
+                if playback_gen.load(Ordering::SeqCst) != gen
+                    || q.repeat_mode != RepeatMode::Off
+                    || !autoplay_flag.load(Ordering::SeqCst)
+                {
                     return;
                 }
-                let seed_song = q
-                    .current_track()
-                    .cloned()
-                    .unwrap_or_else(|| Song {
-                        id: seed_song_id.clone(),
-                        title: String::new(),
-                        artist: String::new(),
-                        thumbnail: None,
-                        duration: 0,
-                    });
-                let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
+                // A refill is requested for the tail, which may differ from the playing song.
+                let Some(seed_song) = q.items.iter().chain(q.current_track())
+                    .find(|s| s.id == seed_song_id).cloned() else {
+                    return;
+                };
+                let queue_ids: HashSet<String> = q.items.iter().chain(&q.manual_queue)
+                    .chain(q.current_track()).map(|s| s.id.clone()).collect();
                 let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
                 let mut combined_recent = recent_ids.clone();
                 combined_recent.extend(queue_ids);
@@ -2046,11 +2079,12 @@ impl SanjeVibeCore {
                     .filter_map(|(id, _)| by_id.get(id.as_str()).map(|s| (*s).clone()))
                     .collect();
 
-                // Detect whether the user's real history/RDMM genuinely spans >= 2 languages
-                let mut history_sample: Vec<Song> = rdmm_mix.clone();
-                for t in local_tracks.iter().take(25) {
-                    history_sample.push(t.song.clone());
-                }
+                // Suggested tracks alone are not evidence of listening preferences.
+                let history_sample: Vec<Song> = local_tracks.iter()
+                    .filter(|t| !t.disliked && (t.liked || t.play_count > 0 || t.last_played.is_some()))
+                    .take(40)
+                    .map(|t| t.song.clone())
+                    .collect();
                 let allow_crossover = is_multilanguage_profile(&history_sample);
 
                 let (filtered, diag) = fuse_dual_graph_mix(
@@ -2068,6 +2102,13 @@ impl SanjeVibeCore {
                     allow_crossover,
                     20,
                 );
+                if filtered.is_empty() {
+                    if q.mix_source_label.as_deref() == Some("Building mix...") {
+                        q.mix_source_label = Some("No new recommendations".into());
+                        q.mix_subtitle = Some("Mix unavailable".into());
+                    }
+                    return;
+                }
                 q.mix_source_label = Some(diag.source_label.clone());
                 if q.mix_title.is_none() {
                     q.mix_title = Some(format!("Mix - {}", seed_song.title));
@@ -2839,5 +2880,11 @@ mod tests {
         );
         assert_eq!(snap.manual_queue.len(), 1);
         assert_eq!(snap.manual_queue[0].id, "manual_1");
+
+        let mut changed = snap.clone();
+        changed.mix_source_label = Some("No new recommendations".into());
+        assert_ne!(CoarseStateSig::from_snapshot(&snap), CoarseStateSig::from_snapshot(&changed));
+        assert_ne!(queue_order(&snap.queue, &snap.manual_queue),
+                   queue_order(&snap.manual_queue, &snap.queue));
     }
 }

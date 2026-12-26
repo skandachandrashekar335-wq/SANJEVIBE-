@@ -281,6 +281,7 @@ export function MobileShell(props: MobileShellProps) {
 
         {currentRoute.kind === "explore" && (
           <MobileExplore
+            key={props.feedRevision}
             sessionValid={Boolean(props.authDiagnostics?.sessionValid)}
             onBack={popRoute}
             onPlaySong={props.onPlaySong}

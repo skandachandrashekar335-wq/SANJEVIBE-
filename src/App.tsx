@@ -72,37 +72,7 @@ import {
   type TrackRecord,
 } from "./lib/sanjevibe-api";
 
-function isCoarsePlaybackChanged(
-  prev: PlaybackStateEvent,
-  next: PlaybackStateEvent
-): boolean {
-  return (
-    prev.track?.id !== next.track?.id ||
-    prev.artworkUrl !== next.artworkUrl ||
-    prev.isPlaying !== next.isPlaying ||
-    prev.isLoading !== next.isLoading ||
-    prev.isMixing !== next.isMixing ||
-    Math.round(prev.durationSec * 10) !== Math.round(next.durationSec * 10) ||
-    (prev.bpm === null) !== (next.bpm === null) ||
-    Math.round((prev.bpm ?? 0) * 10) !== Math.round((next.bpm ?? 0) * 10) ||
-    Math.round(prev.beatConfidence * 100) !== Math.round(next.beatConfidence * 100) ||
-    Math.round(prev.volume * 100) !== Math.round(next.volume * 100) ||
-    prev.audioMode !== next.audioMode ||
-    prev.automixEnabled !== next.automixEnabled ||
-    prev.repeatMode !== next.repeatMode ||
-    prev.shuffleEnabled !== next.shuffleEnabled ||
-    prev.autoplaySimilarSongs !== next.autoplaySimilarSongs ||
-    prev.activePresetId !== next.activePresetId ||
-    prev.hasPreviousNormalProfile !== next.hasPreviousNormalProfile ||
-    prev.queue.length !== next.queue.length ||
-    prev.queueIndex !== next.queueIndex ||
-    prev.queue[prev.queueIndex]?.id !== next.queue[next.queueIndex]?.id ||
-    prev.manualQueue.length !== next.manualQueue.length ||
-    prev.manualQueue.some((s, i) => s.id !== next.manualQueue[i]?.id) ||
-    prev.autoplayFinding !== next.autoplayFinding ||
-    prev.error !== next.error
-  );
-}
+import { isCoarsePlaybackChanged } from "./lib/playback-change";
 
 const INITIAL_PLAYBACK: PlaybackStateEvent = {
   track: null,
@@ -196,15 +166,17 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const authCancelRef = useRef(0);
   const homeEpochRef = useRef(0);
+  const [feedRevision, setFeedRevision] = useState("guest:0");
   const applyHomePayload = useCallback(
     (payload: HomeSyncPayload) => {
       const incomingEpoch = payload.epoch ?? 0;
-      if (incomingEpoch > 0 && incomingEpoch < homeEpochRef.current) {
+      if (incomingEpoch < homeEpochRef.current) {
         return false;
       }
       if (incomingEpoch > homeEpochRef.current) {
         homeEpochRef.current = incomingEpoch;
       }
+      setFeedRevision(`${payload.accountScope ?? "guest"}:${incomingEpoch}`);
       setFeaturedSelection(payload.featured);
       setHomeSectionsSynced(payload.sections);
       setAuthDiagnostics(payload.diagnostics);
@@ -373,21 +345,21 @@ export default function App() {
     if (forceSync) setHomeSyncing(true);
     try {
       if (forceSync) {
-        const [payload, prof] = await Promise.all([
-          sanjeVibeApi.syncHomeTaste(),
-          sanjeVibeApi.getTasteProfile().catch(() => null),
-        ]);
-        applyHomePayload(payload);
-        if (prof) setTasteProfile(prof);
+        const payload = await sanjeVibeApi.syncHomeTaste();
+        if (!applyHomePayload(payload)) return;
+        const prof = await sanjeVibeApi.getTasteProfile().catch(() => null);
+        if (prof && payload.epoch === homeEpochRef.current) setTasteProfile(prof);
         // Remote likes/history are persisted into SQLite during sync — reload the library so
         // Favorites and Recently played reflect the signed-in YouTube Music account.
         void refreshLibrary();
       } else {
+        const epoch = homeEpochRef.current;
         const [sel, diag, prof] = await Promise.all([
           sanjeVibeApi.getFeaturedSelection(),
           sanjeVibeApi.getAuthDiagnostics(),
           sanjeVibeApi.getTasteProfile().catch(() => null),
         ]);
+        if (epoch !== homeEpochRef.current) return;
         setFeaturedSelection(sel);
         setAuthDiagnostics(diag);
         if (prof) setTasteProfile(prof);
@@ -505,9 +477,8 @@ export default function App() {
           setAuthState(nextAuth);
           setAuthError(null);
           setAuthModalOpen(false);
-          setStatusMessage("Connected YouTube Music session locally — syncing your Home feed...");
-          void refreshLibrary();
-          void refreshTasteSelection(true);
+          // The native login bridge emits the completed Home payload separately.
+          setStatusMessage("YouTube Music session received.");
         })
         .then((fn) => {
           unlistenAuth = fn;
@@ -515,6 +486,10 @@ export default function App() {
       void sanjeVibeApi
         .onHomeUpdated((payload) => {
           if (applyHomePayload(payload)) {
+            if (payload.diagnostics.sessionValid) setStatusMessage("YouTube Music connected.");
+            void sanjeVibeApi.getTasteProfile().then((profile) => {
+              if (payload.epoch === homeEpochRef.current) setTasteProfile(profile);
+            }).catch(() => {});
             void refreshLibrary();
           }
         })
@@ -539,10 +514,12 @@ export default function App() {
     }
     const handleResumeReconcile = () => {
       if (!isTauriRuntime() || isVinylMode) return;
+      const epoch = homeEpochRef.current;
       void refreshLibrary();
       void sanjeVibeApi
         .getAuthDiagnostics()
         .then((diag) => {
+          if (epoch !== homeEpochRef.current) return;
           setAuthDiagnostics(diag);
           if (diag.sessionValid || homeEpochRef.current === 0) {
             void refreshTasteSelection(true);
@@ -987,9 +964,11 @@ export default function App() {
             undefined,
             authUser ?? undefined
           );
-          setFeaturedSelection(payload.featured);
-          setHomeSectionsSynced(payload.sections);
-          setAuthDiagnostics(payload.diagnostics);
+          if (!applyHomePayload(payload)) return;
+          if (!payload.diagnostics.sessionValid) {
+            setAuthError("YouTube Music could not verify this session. Please reconnect.");
+            return;
+          }
           const refreshed = await sanjeVibeApi.getAuthState();
           setAuthState(refreshed);
           // The sync persisted remote likes/history into SQLite — reload Library/Favorites.
@@ -1022,13 +1001,19 @@ export default function App() {
         );
       })
       .finally(() => setYtMusicSigningIn(false));
-  }, [refreshLibrary]);
+  }, [refreshLibrary, applyHomePayload]);
 
   const handleSignOutYouTubeMusic = useCallback(() => {
     if (!isTauriRuntime()) return;
     void sanjeVibeApi
       .clearAuthState()
-      .then(async () => {
+      .then(async (epoch) => {
+        if (epoch < homeEpochRef.current) return;
+        homeEpochRef.current = epoch;
+        setFeedRevision(`guest:${epoch}`);
+        setHomeSectionsSynced(null);
+        setFeaturedSelection(null);
+        setTasteProfile(null);
         setAuthState({
           cookie: null,
           visitorData: null,
@@ -1038,13 +1023,15 @@ export default function App() {
           pageId: null,
         });
         const diag = await sanjeVibeApi.getAuthDiagnostics();
+        if (epoch !== homeEpochRef.current) return;
         setAuthDiagnostics(diag);
+        void refreshTasteSelection(true);
         setStatusMessage("Disconnected YouTube Music account.");
       })
       .catch((err) => {
         setAuthError(String(err));
       });
-  }, []);
+  }, [refreshTasteSelection]);
 
   const handleClearManualQueue = useCallback(() => {
     if (!isTauriRuntime()) return;
@@ -1310,6 +1297,7 @@ export default function App() {
           playlists={playlists}
           featuredSelection={featuredSelection}
           tasteProfile={tasteProfile}
+          feedRevision={feedRevision}
           homeSections={homeSectionsSynced ?? []}
           homeLoading={homeSyncing}
           onRefreshHomeTaste={() => void refreshTasteSelection(true)}
@@ -1685,6 +1673,7 @@ export default function App() {
               onNavigateSearch={handleNavigateSearch}
               onNavigateAutoMix={handleNavigateAutoMix}
               featuredSelection={featuredSelection}
+              feedRevision={feedRevision}
               homeSectionsSynced={homeSectionsSynced}
               authDiagnostics={authDiagnostics}
               homeSyncing={homeSyncing}
