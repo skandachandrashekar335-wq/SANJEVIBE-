@@ -95,13 +95,13 @@ export const VinylDisplay = memo(function VinylDisplay({
         {/* Neon Rose beat-pulse ring */}
         <div
           ref={beatRingRef}
-          className="pointer-events-none absolute inset-0 rounded-full border will-change-transform"
+          className="pointer-events-none absolute inset-0 rounded-full border"
           style={{ borderColor: "rgba(255, 61, 135, 0.14)" }}
         />
         {/* Cerulean RMS amplitude ring */}
         <div
           ref={rmsRingRef}
-          className="pointer-events-none absolute inset-3 rounded-full border will-change-transform"
+          className="pointer-events-none absolute inset-3 rounded-full border"
           style={{ borderColor: "rgba(38, 159, 214, 0.2)" }}
         />
 
@@ -123,12 +123,12 @@ export const VinylDisplay = memo(function VinylDisplay({
             }}
           />
 
-          {/* Album art center label (high-DPI crisp 1200px artwork) */}
+          {/* Album art center label (crisp 544px artwork for 192px Retina label) */}
           <div className="relative h-36 w-36 overflow-hidden rounded-full border-4 border-[#07080B] bg-[#12151C] shadow-lg sm:h-48 sm:w-48">
             <ArtworkImage
               src={artSrc}
               videoId={track?.id}
-              size={1200}
+              size={544}
               alt={track?.title ?? "SanjeVibe album artwork"}
               className="h-full w-full object-cover"
               style={{ imageRendering: "auto" }}

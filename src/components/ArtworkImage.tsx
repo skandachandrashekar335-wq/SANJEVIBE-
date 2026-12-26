@@ -48,7 +48,7 @@ export function ArtworkImage({
       fetchPriority={eager ? "high" : undefined}
       decoding="async"
       className={className}
-      style={{ imageRendering: "auto", ...style }}
+      style={{ imageRendering: "auto", contain: "layout paint", ...style }}
       onLoad={(e) => {
         const img = e.currentTarget;
         // Reject YouTube's gray 120x90 missing-maxresdefault placeholder automatically.

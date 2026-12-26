@@ -2620,7 +2620,7 @@ function TrackRow({
         e.preventDefault();
         setMenuOpen(true);
       }}
-      className={`group relative flex items-center gap-3.5 px-4 py-2.5 transition-colors ${
+      className={`sv-offscreen-row group relative flex items-center gap-3.5 px-4 py-2.5 transition-colors ${
         flat
           ? "hover:bg-[#191E28]"
           : highlight

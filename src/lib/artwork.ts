@@ -44,6 +44,61 @@ function ytimgVariantForSize(size: number): string {
   return "hqdefault.jpg";
 }
 
+function isAllowedSvthumbHost(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "googleusercontent.com" ||
+      host.endsWith(".googleusercontent.com") ||
+      host === "ggpht.com" ||
+      host.endsWith(".ggpht.com") ||
+      host === "ytimg.com" ||
+      host.endsWith(".ytimg.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function tierForSize(size: number): "bg" | "sm" | "md" | "hero" {
+  if (size <= 96) return "bg";
+  if (size <= 240) return "sm";
+  if (size <= 640) return "md";
+  return "hero";
+}
+
+/**
+ * Builds a platform-safe `svthumb` URL routed through Rust's 25 MB LRU disk cache:
+ * - macOS / Linux / iOS: `svthumb://localhost/img?...`
+ * - Windows WebView2 / Android WebView: `http://svthumb.localhost/img?...`
+ */
+export function buildSvthumbUrl(
+  url: string | null | undefined,
+  videoId?: string | null,
+  size = 544
+): string | null {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return null;
+  }
+  const cleanUrl = url?.trim() || "";
+  const safeUrl = cleanUrl && isAllowedSvthumbHost(cleanUrl) ? cleanUrl : "";
+  const cleanVid =
+    videoId && /^[A-Za-z0-9_-]+$/.test(videoId.trim()) ? videoId.trim() : "";
+  if (!safeUrl && !cleanVid) return null;
+
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const useHttpHost = /Windows|Android/i.test(ua);
+  const origin = useHttpHost
+    ? "http://svthumb.localhost"
+    : "svthumb://localhost";
+  const params = new URLSearchParams({ t: tierForSize(size) });
+  if (safeUrl) params.set("u", safeUrl);
+  if (cleanVid) params.set("v", cleanVid);
+  return `${origin}/img?${params.toString()}`;
+}
+
 export function getArtworkFallbackChain(
   url: string | null | undefined,
   videoId?: string | null,
@@ -56,6 +111,7 @@ export function getArtworkFallbackChain(
     }
   };
 
+  pushUnique(buildSvthumbUrl(url, videoId, size));
   pushUnique(upgradeArtworkUrl(url, videoId, size));
 
   const idFromUrl = url?.match(/i\.ytimg\.com\/vi\/([^/?#]+)\//)?.[1] ?? null;

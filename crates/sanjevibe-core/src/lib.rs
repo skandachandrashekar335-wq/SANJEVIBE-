@@ -15,6 +15,7 @@ pub mod lyrics;
 pub mod models;
 pub mod pipeline;
 pub mod taste;
+pub mod thumb_cache;
 pub mod view_models;
 
 use crate::analysis::plan_transition_with_crossfade;
@@ -130,6 +131,7 @@ pub struct SanjeVibeCore {
     pub data_dir: PathBuf,
     pub innertube: Arc<InnerTubeClient>,
     pub cache: Arc<CacheManager>,
+    pub thumb_cache: Arc<thumb_cache::ThumbCache>,
     pub lyrics: Arc<LyricsClient>,
     pub audio: Arc<AudioEngine>,
     queue: Arc<Mutex<QueueState>>,
@@ -211,6 +213,10 @@ impl SanjeVibeCore {
         let innertube = Arc::new(InnerTubeClient::new()?);
         innertube.set_app_dir_sync(dir.clone());
         let cache = Arc::new(CacheManager::new(&dir, cache_limit_bytes)?);
+        let thumb_cache = Arc::new(thumb_cache::ThumbCache::new(
+            dir.join("thumbs"),
+            thumb_cache::MAX_THUMB_CACHE_BYTES,
+        )?);
         let lyrics = Arc::new(LyricsClient::new()?);
         let audio = if open_audio_device {
             Arc::new(AudioEngine::new())
@@ -228,6 +234,7 @@ impl SanjeVibeCore {
             data_dir: dir,
             innertube,
             cache,
+            thumb_cache,
             lyrics,
             audio,
             queue: Arc::new(Mutex::new(QueueState {

@@ -152,7 +152,7 @@ export function MobileNowPlaying({
               videoId={track?.id}
               alt=""
               size={64}
-              className="pointer-events-none absolute h-[280px] w-[280px] scale-110 rounded-full object-cover opacity-35 blur-2xl"
+              className="pointer-events-none absolute h-[280px] w-[280px] scale-110 rounded-full object-cover opacity-35 blur-xl"
             />
             <div className="relative aspect-square w-full max-w-[330px] overflow-hidden rounded-[16px] border border-white/[0.08] bg-[#131922] shadow-2xl">
               <ArtworkImage

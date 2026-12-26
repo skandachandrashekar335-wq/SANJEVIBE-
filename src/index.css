@@ -144,3 +144,8 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 320px;
 }
+
+.sv-offscreen-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
+}

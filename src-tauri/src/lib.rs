@@ -1247,6 +1247,10 @@ pub fn run_headless_self_check() -> i32 {
             return Err("taste events not cleared on reset".into());
         }
 
+        // 5. Thumbnail cache allowlist, atomic overwrite, and LRU eviction check
+        sanjevibe_core::thumb_cache::run_thumb_cache_self_check(&tmp)
+            .map_err(|e| format!("thumb_cache self-check failed: {e}"))?;
+
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
 
@@ -1257,7 +1261,8 @@ pub fn run_headless_self_check() -> i32 {
             "sqlitePragmas": {"cache_size": cache_size, "mmap_size": mmap_size, "temp_store": temp_store},
             "atomicSessionOverwrite": true,
             "clientIsolation": "VISIONOS/WEB_REMIX",
-            "tasteEngineReset": true
+            "tasteEngineReset": true,
+            "thumbCacheSelfCheck": true
         }))
     })();
 
@@ -1320,13 +1325,53 @@ pub fn run() {
             .try_init();
     });
 
+    let thumb_slot: Arc<std::sync::OnceLock<Arc<sanjevibe_core::thumb_cache::ThumbCache>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let thumb_slot_proto = thumb_slot.clone();
+
     tauri::Builder::default()
-        .setup(|app| {
+        .register_asynchronous_uri_scheme_protocol("svthumb", move |_ctx, req, responder| {
+            let slot = thumb_slot_proto.clone();
+            let query = req.uri().query().unwrap_or("").to_string();
+            tauri::async_runtime::spawn(async move {
+                let not_found = || {
+                    tauri::http::Response::builder()
+                        .status(404)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .body(Vec::new())
+                        .unwrap()
+                };
+                let Some(cache) = slot.get().cloned() else {
+                    responder.respond(not_found());
+                    return;
+                };
+                let (tier, raw_url, video_id) =
+                    sanjevibe_core::thumb_cache::parse_svthumb_query(&query);
+                match cache
+                    .get_or_fetch(raw_url.as_deref(), video_id.as_deref(), tier)
+                    .await
+                {
+                    Ok(thumb) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", thumb.content_type)
+                            .header("Cache-Control", "public, max-age=604800, immutable")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .body(thumb.bytes)
+                            .unwrap_or_else(|_| not_found());
+                        responder.respond(resp);
+                    }
+                    Err(_) => responder.respond(not_found()),
+                }
+            });
+        })
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("sanjevibe"));
             let core = Arc::new(SanjeVibeCore::new(&data_dir)?);
+            let _ = thumb_slot.set(core.thumb_cache.clone());
 
             let restore_core = core.clone();
             tauri::async_runtime::spawn(async move {
