@@ -155,7 +155,32 @@ fn spawn_mock_innertube(
                     (200, json!({}))
                 }
             } else if path.ends_with("/next") {
-                (200, mock_shelf_json("Up Next", "rd1", "Fresh Discovery Song", "New Discovery"))
+                let pl = body.get("playlistId").and_then(|v| v.as_str()).unwrap_or("");
+                if pl == "RDMM" && has_auth && has_cookie {
+                    (
+                        200,
+                        json!({
+                            "contents": {
+                                "twoColumnWatchNextResults": {
+                                    "playlist": {
+                                        "playlist": {
+                                            "contents": [{
+                                                "playlistPanelVideoRenderer": {
+                                                    "videoId": "rdmm0000001",
+                                                    "title": { "simpleText": "My Mix Favorite" },
+                                                    "shortBylineText": { "runs": [{ "text": "Star Artist" }] },
+                                                    "lengthText": { "simpleText": "3:12" }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                } else {
+                    (200, mock_shelf_json("Up Next", "rd1", "Fresh Discovery Song", "New Discovery"))
+                }
             } else {
                 (200, json!({}))
             };
@@ -236,7 +261,10 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
     assert!(payload_a.diagnostics.session_valid);
     assert_eq!(payload_a.diagnostics.liked_songs_count, 2); // page 1 + continuation page 2!
     assert_eq!(payload_a.diagnostics.history_count, 1);
+    assert_eq!(payload_a.diagnostics.rdmm_count, 1);
+    assert!(payload_a.explore_shelves.iter().any(|s| s.title == "Your YouTube My Mix (RDMM)"));
     let titles_a: Vec<&str> = payload_a.sections.iter().map(|s| s.title.as_str()).collect();
+    assert!(titles_a.contains(&"Your YouTube My Mix (RDMM)"), "titles={titles_a:?}");
     assert!(titles_a.contains(&"Made for Your Vibe"), "titles={titles_a:?}");
     assert!(titles_a.contains(&"Your Liked Songs & Favorites"), "titles={titles_a:?}");
     assert!(!titles_a.contains(&"Christmas Hits"), "guest shelf leaked! {titles_a:?}");

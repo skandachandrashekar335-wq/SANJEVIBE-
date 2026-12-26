@@ -43,10 +43,11 @@ use crate::models::{
 use crate::taste::{
     apply_transition_boosts, build_language_safe_fallback_query, build_personalized_explore,
     build_personalized_home_sections, build_reels_home_shelves, build_seed_events_from_remote,
-    build_taste_profile, compute_adaptive_snapshot, filter_and_rank_autoplay_candidates,
-    fuse_and_rank_autoplay, rerank_tier2_on_skip, resolve_featured_selection, select_seed_song,
-    AutoPlayDiagnostics, CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences,
-    TasteSignalKind, MAX_TASTE_EVENTS,
+    build_taste_profile, compute_adaptive_snapshot, detect_track_language,
+    filter_and_rank_autoplay_candidates, fuse_dual_graph_mix, is_multilanguage_profile,
+    rerank_tier2_on_skip, resolve_featured_selection, select_seed_song, AutoPlayDiagnostics,
+    CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
+    TrackLanguage, MAX_TASTE_EVENTS,
 };
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
@@ -75,6 +76,9 @@ struct QueueState {
     next_prepared: Option<PreparedAudio>,
     is_loading: bool,
     autoplay_finding: bool,
+    mix_title: Option<String>,
+    mix_subtitle: Option<String>,
+    mix_source_label: Option<String>,
     last_error: Option<String>,
     listened_accum_sec: f64,
     play_recorded_for_current: bool,
@@ -109,7 +113,7 @@ pub fn should_trigger_autoplay(
 ) -> bool {
     autoplay_enabled
         && repeat_mode == RepeatMode::Off
-        && remaining_after_current <= 2
+        && remaining_after_current <= 5
 }
 
 /// Short, non-secret status tag for an InnerTube fetch result — HTTP status codes and error
@@ -156,6 +160,7 @@ pub struct SanjeVibeCore {
     history_count: Arc<AtomicUsize>,
     liked_songs_count: Arc<AtomicUsize>,
     liked_playlists_count: Arc<AtomicUsize>,
+    rdmm_count: Arc<AtomicUsize>,
     last_sync_ms: Arc<Mutex<Option<i64>>>,
     is_syncing: Arc<AtomicBool>,
     last_autoplay_diag: Arc<Mutex<AutoPlayDiagnostics>>,
@@ -253,6 +258,9 @@ impl SanjeVibeCore {
                 next_prepared: None,
                 is_loading: false,
                 autoplay_finding: false,
+                mix_title: None,
+                mix_subtitle: None,
+                mix_source_label: None,
                 last_error: None,
                 listened_accum_sec: 0.0,
                 play_recorded_for_current: false,
@@ -272,6 +280,7 @@ impl SanjeVibeCore {
             history_count: Arc::new(AtomicUsize::new(0)),
             liked_songs_count: Arc::new(AtomicUsize::new(0)),
             liked_playlists_count: Arc::new(AtomicUsize::new(0)),
+            rdmm_count: Arc::new(AtomicUsize::new(0)),
             last_sync_ms: Arc::new(Mutex::new(None)),
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_autoplay_diag: Arc::new(Mutex::new(AutoPlayDiagnostics::default())),
@@ -349,6 +358,10 @@ impl SanjeVibeCore {
     pub async fn clear_auth(&self) -> Result<()> {
         self.home_epoch.fetch_add(1, Ordering::SeqCst);
         self.innertube.set_auth(LocalAuthState::default()).await;
+        self.history_count.store(0, Ordering::Relaxed);
+        self.liked_songs_count.store(0, Ordering::Relaxed);
+        self.liked_playlists_count.store(0, Ordering::Relaxed);
+        self.rdmm_count.store(0, Ordering::Relaxed);
         clear_auth_from_keychain();
         clear_auth_from_private_file(&self.cache.data_dir);
         self.cache.db.clear_auth_state()?;
@@ -496,6 +509,7 @@ impl SanjeVibeCore {
             history_count: self.history_count.load(Ordering::Relaxed),
             liked_songs_count: self.liked_songs_count.load(Ordering::Relaxed),
             liked_playlists_count: self.liked_playlists_count.load(Ordering::Relaxed),
+            rdmm_count: self.rdmm_count.load(Ordering::Relaxed),
             last_sync_at,
             last_error,
             keychain_status,
@@ -711,6 +725,17 @@ impl SanjeVibeCore {
             }
         }
 
+        // Also fetch main-YouTube personalized My Mix (`RDMM`) via WEB /next when signed in.
+        let rdmm_songs = if has_cookie {
+            self.innertube
+                .youtube_my_mix(seed_song.as_ref().map(|s| s.id.as_str()))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.rdmm_count.store(rdmm_songs.len(), Ordering::Relaxed);
+
         let prefs = self.get_taste_preferences();
         let now_epoch = Utc::now().timestamp();
         let mut adaptive_events = self
@@ -720,9 +745,17 @@ impl SanjeVibeCore {
             .unwrap_or_default();
 
         // Day-1 cold-start seeding: immediately populate taste weights from real synced
-        // YouTube Music likes & history so Home transforms before any in-app playback.
-        if adaptive_events.is_empty() && (!liked_songs.is_empty() || !remote_history.is_empty()) {
-            let seeded = build_seed_events_from_remote(&liked_songs, &remote_history, now_epoch);
+        // YouTube Music likes, history, and main-YouTube RDMM My Mix.
+        if adaptive_events.is_empty()
+            && (!liked_songs.is_empty() || !remote_history.is_empty() || !rdmm_songs.is_empty())
+        {
+            let mut combined_hist = remote_history.clone();
+            for s in rdmm_songs.iter().take(20) {
+                if !combined_hist.iter().any(|h| h.id == s.id) {
+                    combined_hist.push(s.clone());
+                }
+            }
+            let seeded = build_seed_events_from_remote(&liked_songs, &combined_hist, now_epoch);
             for ev in &seeded {
                 let _ = self.cache.db.record_taste_event(ev);
             }
@@ -755,7 +788,7 @@ impl SanjeVibeCore {
             &home_sections,
             artist_radio_shelves,
         );
-        let sections = if prefs.home_recommendation_mode != RecommendationMode::ExactYoutubeOrder {
+        let mut sections = if prefs.home_recommendation_mode != RecommendationMode::ExactYoutubeOrder {
             let excl_tracks_set: HashSet<String> =
                 profile.excluded_track_ids.iter().cloned().collect();
             let excl_artists_set: HashSet<String> = profile
@@ -773,8 +806,6 @@ impl SanjeVibeCore {
                 &excl_artists_set,
                 prefs.home_recommendation_mode,
             );
-            // Append user's real saved playlists / personalized YouTube Home shelves below
-            // without re-introducing duplicate generic guest shelves when authenticated.
             for sec in base_sections {
                 if !reels_shelves.iter().any(|r| r.title == sec.title)
                     && sec.title != "Quick Picks · Listen Again"
@@ -791,6 +822,80 @@ impl SanjeVibeCore {
             base_sections
         };
 
+        // Surface real YouTube `RDMM` My Mix directly on Home & Explore when signed in!
+        if !rdmm_songs.is_empty() {
+            let rdmm_shelf = BrowseSection {
+                title: "Your YouTube My Mix (RDMM)".to_string(),
+                items: rdmm_songs
+                    .iter()
+                    .take(15)
+                    .cloned()
+                    .map(|song| crate::models::BrowseItem::Song { song })
+                    .collect(),
+            };
+            if !sections.iter().any(|s| s.title == rdmm_shelf.title) {
+                let insert_at = usize::from(!sections.is_empty());
+                sections.insert(insert_at, rdmm_shelf);
+            }
+        }
+
+        // Compute top languages from real synced graph for diagnostics & Explore ordering.
+        let mut lang_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for s in liked_songs
+            .iter()
+            .chain(remote_history.iter())
+            .chain(rdmm_songs.iter())
+            .take(100)
+        {
+            let l = detect_track_language(&s.title, &s.artist);
+            if l != TrackLanguage::Unknown {
+                *lang_counts.entry(l.as_str().to_string()).or_insert(0) += 1;
+            }
+        }
+        let mut lang_pairs: Vec<(String, usize)> = lang_counts.into_iter().collect();
+        lang_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_languages: Vec<String> = lang_pairs.into_iter().take(3).map(|(k, _)| k).collect();
+
+        // Build personalized Explore shelves immediately during Home sync so Mobile & Desktop
+        // Explore update with zero guest placeholder flash after login.
+        let mut explore_shelves: Vec<BrowseSection> = Vec::new();
+        if session_valid {
+            if !rdmm_songs.is_empty() {
+                explore_shelves.push(BrowseSection {
+                    title: "Your YouTube My Mix (RDMM)".to_string(),
+                    items: rdmm_songs
+                        .iter()
+                        .take(15)
+                        .cloned()
+                        .map(|song| crate::models::BrowseItem::Song { song })
+                        .collect(),
+                });
+            }
+            if !liked_songs.is_empty() {
+                explore_shelves.push(BrowseSection {
+                    title: "More Like Your Favorites".to_string(),
+                    items: liked_songs
+                        .iter()
+                        .take(15)
+                        .cloned()
+                        .map(|song| crate::models::BrowseItem::Song { song })
+                        .collect(),
+                });
+            }
+            if !discovery_tracks.is_empty() {
+                explore_shelves.push(BrowseSection {
+                    title: "Fresh Picks For Your Taste".to_string(),
+                    items: discovery_tracks
+                        .iter()
+                        .take(15)
+                        .cloned()
+                        .map(|song| crate::models::BrowseItem::Song { song })
+                        .collect(),
+                });
+            }
+        }
+
         let current_epoch = self.home_epoch.load(Ordering::SeqCst);
         let diagnostics = self.get_auth_diagnostics().await;
         if current_epoch == epoch {
@@ -803,6 +908,8 @@ impl SanjeVibeCore {
         Ok(HomeSyncPayload {
             featured,
             sections,
+            explore_shelves,
+            top_languages,
             diagnostics,
             epoch,
             account_scope: scope_key,
@@ -1072,6 +1179,15 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
+            if songs.len() == 1 && self.autoplay_similar_songs.load(Ordering::SeqCst) {
+                q.mix_title = Some(format!("Mix - {}", songs[0].title));
+                q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
+                q.mix_source_label = Some("Building mix...".to_string());
+            } else {
+                q.mix_title = None;
+                q.mix_subtitle = None;
+                q.mix_source_label = None;
+            }
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
@@ -1123,6 +1239,15 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
+            if self.autoplay_similar_songs.load(Ordering::SeqCst) {
+                q.mix_title = Some(format!("Mix - {}", song.title));
+                q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
+                q.mix_source_label = Some("Building mix...".to_string());
+            } else {
+                q.mix_title = None;
+                q.mix_subtitle = None;
+                q.mix_source_label = None;
+            }
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
@@ -1602,6 +1727,9 @@ impl SanjeVibeCore {
             queue_index: q.index,
             manual_queue: q.manual_queue.clone(),
             autoplay_finding: q.autoplay_finding,
+            mix_title: q.mix_title.clone(),
+            mix_subtitle: q.mix_subtitle.clone(),
+            mix_source_label: q.mix_source_label.clone(),
             error: q.last_error.clone(),
         }
     }
@@ -1856,7 +1984,9 @@ impl SanjeVibeCore {
             if !autoplay_flag.load(Ordering::SeqCst) {
                 return;
             }
-            let Ok((radio_mix, related_mix)) = innertube.up_next_mix_with_related(&seed_song_id).await else {
+            let Ok((web_rd_mix, radio_mix, related_mix, rdmm_mix)) =
+                innertube.up_next_dual_graph(&seed_song_id).await
+            else {
                 return;
             };
             if playback_gen.load(Ordering::SeqCst) != gen {
@@ -1916,9 +2046,18 @@ impl SanjeVibeCore {
                     .filter_map(|(id, _)| by_id.get(id.as_str()).map(|s| (*s).clone()))
                     .collect();
 
-                let (filtered, diag) = fuse_and_rank_autoplay(
+                // Detect whether the user's real history/RDMM genuinely spans >= 2 languages
+                let mut history_sample: Vec<Song> = rdmm_mix.clone();
+                for t in local_tracks.iter().take(25) {
+                    history_sample.push(t.song.clone());
+                }
+                let allow_crossover = is_multilanguage_profile(&history_sample);
+
+                let (filtered, diag) = fuse_dual_graph_mix(
+                    web_rd_mix,
                     radio_mix,
                     related_mix,
+                    rdmm_mix,
                     trans_songs,
                     &seed_song,
                     prefs.radio_recommendation_mode,
@@ -1926,16 +2065,26 @@ impl SanjeVibeCore {
                     &excluded_track_ids,
                     &combined_recent,
                     &excluded_artists,
+                    allow_crossover,
                     20,
                 );
+                q.mix_source_label = Some(diag.source_label.clone());
+                if q.mix_title.is_none() {
+                    q.mix_title = Some(format!("Mix - {}", seed_song.title));
+                    q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
+                }
                 tracing::info!(
-                    "autoplay_diagnostics radio={} related={} transitions={} junk_filtered={} deduped={} coherence_pct={} final={}",
+                    "autoplay_diagnostics source={} web_rd={} radio={} related={} rdmm={} transitions={} junk_filtered={} deduped={} coherence_pct={} crossover={} final={}",
+                    diag.source_label,
+                    diag.web_rd_count,
                     diag.radio_count,
                     diag.related_count,
+                    diag.rdmm_count,
                     diag.transition_count,
                     diag.junk_filtered,
                     diag.deduped,
                     diag.language_coherence_pct,
+                    allow_crossover,
                     diag.final_count
                 );
                 let diag_copy = diag.clone();
@@ -2548,8 +2697,8 @@ mod tests {
         // Default is true
         assert!(core.get_autoplay_similar_songs());
         assert!(should_trigger_autoplay(0, true, RepeatMode::Off));
-        assert!(should_trigger_autoplay(2, true, RepeatMode::Off));
-        assert!(!should_trigger_autoplay(3, true, RepeatMode::Off));
+        assert!(should_trigger_autoplay(5, true, RepeatMode::Off));
+        assert!(!should_trigger_autoplay(6, true, RepeatMode::Off));
         assert!(!should_trigger_autoplay(0, true, RepeatMode::One));
         assert!(!should_trigger_autoplay(0, true, RepeatMode::All));
         assert!(!should_trigger_autoplay(0, false, RepeatMode::Off));
@@ -2661,5 +2810,34 @@ mod tests {
             serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
         ));
         assert_eq!(fetch_status(&json_err), "json");
+    }
+
+    #[tokio::test]
+    async fn play_song_creates_named_mix_preserving_manual_queue_tier1() {
+        let tmp = tempdir().unwrap();
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        let seed = Song {
+            id: "seed_1".into(),
+            title: "Midnight Groove".into(),
+            artist: "Test Artist".into(),
+            thumbnail: None,
+            duration: 210,
+        };
+        let manual = Song {
+            id: "manual_1".into(),
+            title: "Pinned Track".into(),
+            artist: "Other Artist".into(),
+            thumbnail: None,
+            duration: 185,
+        };
+        let _ = core.add_to_queue(manual.clone()).await;
+        let snap = core.play_song(seed.clone()).await.unwrap();
+        assert_eq!(snap.mix_title.as_deref(), Some("Mix - Midnight Groove"));
+        assert_eq!(
+            snap.mix_subtitle.as_deref(),
+            Some("Personalized mix made for your taste")
+        );
+        assert_eq!(snap.manual_queue.len(), 1);
+        assert_eq!(snap.manual_queue[0].id, "manual_1");
     }
 }

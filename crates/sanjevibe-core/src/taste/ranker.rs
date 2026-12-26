@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
 
-//! Coherent multi-signal AutoPlay reranker, diagnostics, and live skip-pivot engine.
+//! Dual-graph (`WEB` `RD`/`RDMM` + `WEB_REMIX` `RDAMVM`/`Related`) AutoPlay Mix fusion,
+//! movie/album & artist interleaving, diagnostics, and live skip-pivot reranker.
 
 use crate::models::Song;
 use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
-use crate::taste::filter::{canonical_track_key, is_autoplay_junk};
+use crate::taste::filter::{canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk};
 use crate::taste::{detect_track_language, split_artists, TrackLanguage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -14,12 +15,18 @@ use std::collections::HashSet;
 #[serde(rename_all = "camelCase")]
 pub struct AutoPlayDiagnostics {
     pub radio_count: usize,
+    #[serde(default)]
+    pub web_rd_count: usize,
+    #[serde(default)]
+    pub rdmm_count: usize,
     pub related_count: usize,
     pub transition_count: usize,
     pub junk_filtered: usize,
     pub deduped: usize,
     pub language_coherence_pct: u8,
     pub final_count: usize,
+    #[serde(default)]
+    pub source_label: String,
 }
 
 fn primary_artist_key(song: &Song) -> String {
@@ -30,12 +37,23 @@ fn primary_artist_key(song: &Song) -> String {
         .unwrap_or_default()
 }
 
-/// Fuses `/next` `RDAMVM` radio, `"Related"` tab tracks, and local transitions:
-/// - In `ExactYoutubeOrder`, keeps radio order verbatim (only removing hard-blocked dislikes).
-/// - In `AdaptiveTasteMix` / `BalancedMix`, filters junk & canonical duplicates, respects
-///   local 30-day dislikes even when YT returns `INDIFFERENT`, enforces script/language
-///   coherence when seed language is clear, and applies a 1-per-4-track artist diversity cap
-///   (with max-2 consecutive hard cap fallback).
+/// Detects whether a user's real listening history / `RDMM` pool genuinely spans multiple
+/// known languages (so controlled ~1-in-6 crossover injections match real YouTube Mix behavior).
+pub fn is_multilanguage_profile(songs: &[Song]) -> bool {
+    let mut langs: HashSet<TrackLanguage> = HashSet::new();
+    for s in songs.iter().take(40) {
+        let l = detect_track_language(&s.title, &s.artist);
+        if l != TrackLanguage::Unknown {
+            langs.insert(l);
+            if langs.len() >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Backward-compatible wrapper around `fuse_dual_graph_mix` for `RDAMVM` + `Related` + transitions.
 #[allow(clippy::too_many_arguments)]
 pub fn fuse_and_rank_autoplay(
     radio_songs: Vec<Song>,
@@ -49,16 +67,77 @@ pub fn fuse_and_rank_autoplay(
     excluded_artists: &HashSet<String>,
     limit: usize,
 ) -> (Vec<Song>, AutoPlayDiagnostics) {
+    fuse_dual_graph_mix(
+        Vec::new(),
+        radio_songs,
+        related_songs,
+        Vec::new(),
+        transition_songs,
+        seed_song,
+        mode,
+        snapshot,
+        blocked_ids,
+        recent_played_ids,
+        excluded_artists,
+        false,
+        limit,
+    )
+}
+
+/// Dual-graph YouTube (`WEB` `RD<seed>` + `RDMM` My Mix) & YouTube Music (`WEB_REMIX` `RDAMVM`
+/// + `Related` tab) + local transition fusion engine calibrated against `docs/youtube-algorithm-study.md`:
+/// - `ExactYoutubeOrder`: preserves `RD<seed>` (or `RDAMVM` fallback) order verbatim minus dislikes.
+/// - `AdaptiveTasteMix` / `BalancedMix`:
+///   - Filters spam (`1 hour`, reactions, podcasts, karaoke, etc.) while keeping official
+///     `Visualizer`, `Lyric Video`, `Video with Lyrics`, and `From "<Movie>"` releases.
+///   - Artist-aware canonical dedupe so distinct same-title songs stay intact.
+///   - Interleaves same-movie/album & same-artist tracks with `>= 2`-slot gaps when alternatives exist.
+///   - Allows ~1-in-6 controlled cross-language taste favorites from `RDMM` **only** when
+///     `allow_multilang_crossover` is true (proven by user's multi-language listening history).
+#[allow(clippy::too_many_arguments)]
+pub fn fuse_dual_graph_mix(
+    web_rd_songs: Vec<Song>,
+    radio_songs: Vec<Song>,
+    related_songs: Vec<Song>,
+    rdmm_songs: Vec<Song>,
+    transition_songs: Vec<Song>,
+    seed_song: &Song,
+    mode: RecommendationMode,
+    snapshot: &AdaptiveTasteSnapshot,
+    blocked_ids: &HashSet<String>,
+    recent_played_ids: &HashSet<String>,
+    excluded_artists: &HashSet<String>,
+    allow_multilang_crossover: bool,
+    limit: usize,
+) -> (Vec<Song>, AutoPlayDiagnostics) {
+    let source_label = match (!web_rd_songs.is_empty(), !radio_songs.is_empty(), !rdmm_songs.is_empty()) {
+        (true, true, true) => "YouTube Mix + YT Music + My Mix",
+        (true, true, false) => "YouTube Mix + YT Music",
+        (true, false, _) => "YouTube Mix (RD)",
+        (false, true, true) => "YT Music Radio + My Mix",
+        (false, true, false) => "YT Music Radio",
+        _ => "Personalized Mix",
+    }
+    .to_string();
+
     let mut diag = AutoPlayDiagnostics {
         radio_count: radio_songs.len(),
+        web_rd_count: web_rd_songs.len(),
+        rdmm_count: rdmm_songs.len(),
         related_count: related_songs.len(),
         transition_count: transition_songs.len(),
+        source_label,
         ..Default::default()
     };
 
     if mode == RecommendationMode::ExactYoutubeOrder {
+        let primary = if !web_rd_songs.is_empty() {
+            web_rd_songs
+        } else {
+            radio_songs
+        };
         let mut seen = HashSet::new();
-        let kept: Vec<Song> = radio_songs
+        let kept: Vec<Song> = primary
             .into_iter()
             .filter(|s| {
                 s.id != seed_song.id
@@ -74,6 +153,7 @@ pub fn fuse_and_rank_autoplay(
     }
 
     let seed_lang = detect_track_language(&seed_song.title, &seed_song.artist);
+    let seed_movie = extract_movie_or_album_tag(&seed_song.title);
     let excl_lower: HashSet<String> = excluded_artists
         .iter()
         .map(|a| a.trim().to_lowercase())
@@ -84,8 +164,10 @@ pub fn fuse_and_rank_autoplay(
     seen_ids.insert(seed_song.id.clone());
     seen_keys.insert(canonical_track_key(seed_song));
 
-    let mut scored: Vec<(f64, Song)> = Vec::new();
-    let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64| {
+    let mut main_pool: Vec<(f64, Song)> = Vec::new();
+    let mut crossover_pool: Vec<(f64, Song)> = Vec::new();
+
+    let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if blocked_ids.contains(&s.id) || snapshot.hard_blocked_ids.contains(&s.id) {
                 continue;
@@ -107,72 +189,120 @@ pub fn fuse_and_rank_autoplay(
             }
 
             let cand_lang = detect_track_language(&s.title, &s.artist);
+            let is_cross_lang = seed_lang != TrackLanguage::Unknown
+                && cand_lang != TrackLanguage::Unknown
+                && cand_lang != seed_lang;
             let lang_bonus = match (seed_lang, cand_lang) {
                 (TrackLanguage::Unknown, _) | (_, TrackLanguage::Unknown) => 0.0,
                 (a, b) if a == b => 2.2,
-                _ => -3.2, // Strong coherence guard against random cross-language jumps
+                _ => -3.2,
             };
 
             let rank_prior = (source_base - (idx as f64) * rank_decay).max(0.0);
             let affinity = score_song_affinity(&s, snapshot);
-            let score = rank_prior + lang_bonus + affinity * 0.45;
-            scored.push((score, s));
+            if is_rdmm && is_cross_lang && allow_multilang_crossover {
+                crossover_pool.push((rank_prior + affinity * 0.6, s));
+            } else {
+                let score = rank_prior + lang_bonus + affinity * 0.45;
+                main_pool.push((score, s));
+            }
         }
     };
 
-    ingest(radio_songs, 3.0, 0.08);
-    ingest(related_songs, 2.2, 0.06);
-    ingest(transition_songs, 2.6, 0.10);
+    ingest(web_rd_songs, 3.4, 0.07, false);
+    ingest(radio_songs, 3.0, 0.08, false);
+    ingest(transition_songs, 2.7, 0.10, false);
+    ingest(rdmm_songs, 2.4, 0.09, true);
+    ingest(related_songs, 2.2, 0.06, false);
 
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    main_pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+    crossover_pool.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    // Diversity pass: prefer max 1 track per primary artist in any 4-track window,
-    // without ever promoting a cross-language mismatch (score penalty > 2.5 below best)
-    // ahead of a coherent track. Falls back cleanly to max 2 consecutive if needed.
-    let mut remaining: Vec<(f64, Song)> = scored;
-    let mut final_list = Vec::with_capacity(limit.min(remaining.len()));
-    while !remaining.is_empty() && final_list.len() < limit {
-        let best_score = remaining[0].0;
-        let recent_window: HashSet<String> = final_list
+    // Interleaving pass matching real YouTube Mix spacing:
+    // - Never stack same movie/album or same primary artist back-to-back (prefer gap >= 2 slots).
+    // - Inject ~1-in-6 personal RDMM crossover track when allow_multilang_crossover is true.
+    let mut final_list: Vec<Song> = Vec::with_capacity(limit.min(main_pool.len() + crossover_pool.len()));
+    let mut recent_movies: Vec<Option<String>> = vec![seed_movie];
+    let mut recent_artists: Vec<String> = vec![primary_artist_key(seed_song)];
+
+    while final_list.len() < limit && (!main_pool.is_empty() || !crossover_pool.is_empty()) {
+        // Controlled crossover slot at positions 5, 11, 17... (1-in-6 ratio)
+        let slot_num = final_list.len() + 1;
+        if allow_multilang_crossover
+            && !crossover_pool.is_empty()
+            && slot_num >= 5
+            && (slot_num - 5).is_multiple_of(6)
+        {
+            let (_, pick) = crossover_pool.remove(0);
+            recent_movies.push(extract_movie_or_album_tag(&pick.title));
+            recent_artists.push(primary_artist_key(&pick));
+            final_list.push(pick);
+            continue;
+        }
+
+        if main_pool.is_empty() {
+            let (_, pick) = crossover_pool.remove(0);
+            recent_movies.push(extract_movie_or_album_tag(&pick.title));
+            recent_artists.push(primary_artist_key(&pick));
+            final_list.push(pick);
+            continue;
+        }
+
+        let best_score = main_pool[0].0;
+        let window_artists: HashSet<&str> = recent_artists
             .iter()
             .rev()
             .take(3)
-            .map(primary_artist_key)
+            .map(String::as_str)
             .filter(|a| !a.is_empty())
             .collect();
-        let is_coherent_alt = |(sc, s): &(f64, Song)| {
-            let a = primary_artist_key(s);
-            let diverse = a.is_empty() || !recent_window.contains(&a);
-            if !diverse {
+        let window_movies: HashSet<&str> = recent_movies
+            .iter()
+            .rev()
+            .take(2)
+            .filter_map(|m| m.as_deref())
+            .collect();
+
+        let is_well_spaced = |(sc, s): &(f64, Song)| {
+            if *sc < best_score - 2.5 {
                 return false;
             }
-            // Never let diversity bypass the language-coherence guard.
             if seed_lang != TrackLanguage::Unknown {
                 let l = detect_track_language(&s.title, &s.artist);
                 if l != TrackLanguage::Unknown && l != seed_lang {
                     return false;
                 }
             }
-            *sc >= best_score - 2.5
+            let a = primary_artist_key(s);
+            let artist_ok = a.is_empty() || !window_artists.contains(a.as_str());
+            let mv = extract_movie_or_album_tag(&s.title);
+            let movie_ok = mv.as_deref().is_none_or(|m| !window_movies.contains(m));
+            artist_ok && movie_ok
         };
-        let pick = remaining
+
+        let pick_idx = main_pool
             .iter()
-            .position(is_coherent_alt)
+            .position(is_well_spaced)
             .or_else(|| {
-                let len = final_list.len();
-                if len >= 2 {
-                    let a1 = primary_artist_key(&final_list[len - 1]);
-                    let a2 = primary_artist_key(&final_list[len - 2]);
-                    if !a1.is_empty() && a1 == a2 {
-                        return remaining.iter().position(|(sc, s)| {
-                            primary_artist_key(s) != a1 && *sc >= best_score - 2.5
-                        });
+                // Relax movie gap first, still avoid consecutive identical artist/movie
+                let last_artist = recent_artists.last().map(String::as_str).unwrap_or("");
+                let last_movie = recent_movies.last().and_then(|m| m.as_deref());
+                main_pool.iter().position(|(sc, s)| {
+                    if *sc < best_score - 2.5 {
+                        return false;
                     }
-                }
-                Some(0)
+                    let a = primary_artist_key(s);
+                    let mv = extract_movie_or_album_tag(&s.title);
+                    (a.is_empty() || a != last_artist)
+                        && (mv.as_deref().is_none() || mv.as_deref() != last_movie)
+                })
             })
             .unwrap_or(0);
-        final_list.push(remaining.remove(pick).1);
+
+        let (_, chosen) = main_pool.remove(pick_idx);
+        recent_movies.push(extract_movie_or_album_tag(&chosen.title));
+        recent_artists.push(primary_artist_key(&chosen));
+        final_list.push(chosen);
     }
 
     if !final_list.is_empty() && seed_lang != TrackLanguage::Unknown {
@@ -227,8 +357,7 @@ pub fn rerank_tier2_on_skip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::taste::TasteEvent;
-    use crate::taste::TasteSignalKind;
+    use crate::taste::{TasteEvent, TasteSignalKind};
 
     fn song(id: &str, title: &str, artist: &str, duration: u32) -> Song {
         Song {
@@ -256,7 +385,7 @@ mod tests {
         ];
         let trans = vec![song("t5", "Vikram Title", "Anirudh", 220)];
         let mut blocked = HashSet::new();
-        blocked.insert("d1".to_string()); // SQLite dislike overrides YT INDIFFERENT!
+        blocked.insert("d1".to_string());
 
         let (ranked, diag) = fuse_and_rank_autoplay(
             radio,
@@ -275,8 +404,48 @@ mod tests {
         assert!(diag.language_coherence_pct >= 75);
         assert!(!ranked.iter().any(|s| s.id == "d1"));
         assert!(!ranked.iter().any(|s| s.id == "j1"));
-        // Coherent Tamil tracks strictly outrank random cross-language Hindi track
-        assert!(ranked.iter().position(|s| s.id == "t4").unwrap() < ranked.iter().position(|s| s.id == "h1").unwrap());
+        assert!(
+            ranked.iter().position(|s| s.id == "t4").unwrap()
+                < ranked.iter().position(|s| s.id == "h1").unwrap()
+        );
+    }
+
+    #[test]
+    fn dual_graph_interleaves_same_album_and_injects_controlled_multilang_crossover() {
+        let seed = song("s0", "Radhimaa (Visualizer) | FilmAlpha | Star", "Label One", 180);
+        let web_rd = vec![
+            song("a1", "Alpha Two Lyric Video | FilmAlpha | Star", "Label One", 170),
+            song("b1", "Beta Track | FilmBeta | Star", "Label Two", 190),
+            song("c1", "Gamma Track (From \"FilmGamma\")", "Anirudh", 200),
+            song("d1", "Delta Track | FilmDelta", "Harris Jayaraj", 210),
+            song("e1", "Epsilon Track | FilmEpsilon", "Yuvan", 195),
+            song("a2", "Alpha Three | FilmAlpha", "Label Three", 185),
+        ];
+        let rdmm = vec![
+            song("en1", "Tum Hi Ho", "Arijit Singh", 240), // Hindi crossover from user RDMM
+        ];
+        let (ranked, diag) = fuse_dual_graph_mix(
+            web_rd,
+            vec![],
+            vec![],
+            rdmm,
+            vec![],
+            &seed,
+            RecommendationMode::AdaptiveTasteMix,
+            &AdaptiveTasteSnapshot::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            7,
+        );
+        assert_eq!(diag.web_rd_count, 6);
+        assert_eq!(diag.rdmm_count, 1);
+        assert!(diag.source_label.contains("YouTube Mix"));
+        // Same movie ("filmalpha") must NOT be placed at slot 1 right after the seed!
+        assert_ne!(ranked[0].id, "a1");
+        // Controlled crossover appears around slot 5 (index 4) when multilang history is true!
+        assert_eq!(ranked[4].id, "en1");
     }
 
     #[test]
@@ -294,8 +463,8 @@ mod tests {
         rerank_tier2_on_skip(&mut items, 1, &skipped, &snap);
         assert_eq!(items[0].id, "prev");
         assert_eq!(items[1].id, "a1");
-        assert_eq!(items[2].id, "g1"); // Promoted immediately!
-        assert_eq!(items[3].id, "a2"); // Pushed back!
+        assert_eq!(items[2].id, "g1");
+        assert_eq!(items[3].id, "a2");
     }
 
     #[test]

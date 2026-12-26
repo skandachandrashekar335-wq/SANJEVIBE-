@@ -9,8 +9,13 @@ pub use adaptive::{
     AdaptiveTasteSnapshot, CompactTasteExport, RecommendationMode, TasteEvent, TasteSignalKind,
     TimeBucket, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
 };
-pub use filter::{canonical_track_key, filter_and_dedupe_autoplay, is_autoplay_junk};
-pub use ranker::{fuse_and_rank_autoplay, rerank_tier2_on_skip, AutoPlayDiagnostics};
+pub use filter::{
+    canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay, is_autoplay_junk,
+};
+pub use ranker::{
+    fuse_and_rank_autoplay, fuse_dual_graph_mix, is_multilanguage_profile, rerank_tier2_on_skip,
+    AutoPlayDiagnostics,
+};
 
 use crate::models::{
     ArtistWeight, BrowseItem, BrowseSection, ExploreSyncPayload, FeaturedSelection, FeaturedSource,

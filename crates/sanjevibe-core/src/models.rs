@@ -605,6 +605,12 @@ pub struct PlaybackStateEvent {
     /// `true` while AutoPlay is actively fetching a replacement track after queue exhaustion.
     #[serde(default)]
     pub autoplay_finding: bool,
+    #[serde(default)]
+    pub mix_title: Option<String>,
+    #[serde(default)]
+    pub mix_subtitle: Option<String>,
+    #[serde(default)]
+    pub mix_source_label: Option<String>,
     pub error: Option<String>,
 }
 
@@ -638,6 +644,9 @@ impl Default for PlaybackStateEvent {
             queue_index: 0,
             manual_queue: Vec::new(),
             autoplay_finding: false,
+            mix_title: None,
+            mix_subtitle: None,
+            mix_source_label: None,
             error: None,
         }
     }
@@ -672,6 +681,8 @@ pub struct AuthDiagnostics {
     pub history_count: usize,
     pub liked_songs_count: usize,
     pub liked_playlists_count: usize,
+    #[serde(default)]
+    pub rdmm_count: usize,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
     pub keychain_status: String,
@@ -697,6 +708,10 @@ pub struct ExploreSyncPayload {
 pub struct HomeSyncPayload {
     pub featured: FeaturedSelection,
     pub sections: Vec<BrowseSection>,
+    #[serde(default)]
+    pub explore_shelves: Vec<BrowseSection>,
+    #[serde(default)]
+    pub top_languages: Vec<String>,
     pub diagnostics: AuthDiagnostics,
     #[serde(default)]
     pub epoch: u64,

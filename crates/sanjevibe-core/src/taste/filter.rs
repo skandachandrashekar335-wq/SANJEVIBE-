@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Skanda Chandrashekhar / SanjeVibe contributors.
 
-//! Content quality junk filter & canonical track deduplication for AutoPlay / Smart Radio.
+//! Content quality junk filter, movie/album tag extraction, and artist-aware canonical
+//! deduplication calibrated from live `www.youtube.com` Mix observations (`docs/youtube-algorithm-study.md`).
 
 use crate::models::Song;
 use crate::taste::split_artists;
@@ -10,8 +11,9 @@ use std::collections::HashSet;
 const MIN_AUTOPLAY_SECS: u32 = 60;
 const MAX_AUTOPLAY_SECS: u32 = 12 * 60;
 
-/// Multi-word/specific pollution patterns that ruin AutoPlay radio streams while avoiding
-/// false positives on legitimate titles like `"Slowed Down"` or `"Loop of Love"`.
+/// Spam / non-music pollution patterns excluded from AutoPlay radio.
+/// Note: Official `"Visualizer"`, `"Lyric Video"`, `"Video with Lyrics"`, `"Music Video"`,
+/// `"Video Song"`, `"Unplugged"`, and `"From \"<Movie>\""` are intentionally NOT filtered.
 const JUNK_PHRASES: &[&str] = &[
     "1 hour",
     "2 hour",
@@ -49,6 +51,8 @@ const JUNK_PHRASES: &[&str] = &[
 ];
 
 /// Returns `true` when a track looks like non-music or low-quality AutoPlay pollution.
+/// Official `"Visualizer"`, `"Lyric Video"`, `"Video with Lyrics"`, `"Music Video"`, and
+/// `"From \"<Movie>\""` singles always pass cleanly.
 pub fn is_autoplay_junk(song: &Song) -> bool {
     if song.duration > 0 && (song.duration < MIN_AUTOPLAY_SECS || song.duration > MAX_AUTOPLAY_SECS) {
         return true;
@@ -57,7 +61,6 @@ pub fn is_autoplay_junk(song: &Song) -> bool {
     if JUNK_PHRASES.iter().any(|p| hay.contains(p)) {
         return true;
     }
-    // Check standalone tokens (`reaction`, `podcast`, `karaoke`, `nightcore`, `shorts`)
     let tokens: HashSet<&str> = hay
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -70,12 +73,63 @@ pub fn is_autoplay_junk(song: &Song) -> bool {
             || tokens.contains("podcast")
             || tokens.contains("reaction")
             || tokens.contains("reactions")
+            || tokens.contains("interview")
             || (tokens.contains("shorts") && tokens.contains("yt"))
     )
 }
 
-/// Strips version noise (`(Official Video)`, `(Lyric Video)`, `[4K]`, `feat. ...`, `- Audio`)
-/// and combines with primary artist so duplicate formats collapse to one canonical key.
+/// Extracts a normalized movie / album soundtrack tag for Mix interleaving
+/// (e.g., `From "O.M: Operation Mole"` or `Aeroplane Lyric Video | SCENE | Suriya` -> `"scene"`).
+pub fn extract_movie_or_album_tag(title: &str) -> Option<String> {
+    let lower = title.to_lowercase();
+    // Pattern 1: `(From "Movie")` / `(From 'Movie')`
+    if let Some(pos) = lower.find("from \"") {
+        let rest = &lower[pos + 6..];
+        if let Some(end) = rest.find('"') {
+            let tag = normalize_tag(&rest[..end]);
+            if tag.len() >= 2 && tag != "think indie" {
+                return Some(tag);
+            }
+        }
+    }
+    if let Some(pos) = lower.find("from '") {
+        let rest = &lower[pos + 6..];
+        if let Some(end) = rest.find('\'') {
+            let tag = normalize_tag(&rest[..end]);
+            if tag.len() >= 2 && tag != "think indie" {
+                return Some(tag);
+            }
+        }
+    }
+    // Pattern 2: `Title | Movie | Actor ...` (South Indian label convention)
+    if let Some((_, after_pipe)) = lower.split_once('|') {
+        let segment = after_pipe.split('|').next().unwrap_or("").trim();
+        let cleaned = normalize_tag(segment);
+        if (2..=32).contains(&cleaned.len())
+            && !matches!(
+                cleaned.as_str(),
+                "official" | "tamil" | "kannada" | "telugu" | "hindi" | "malayalam" | "lyrics"
+            )
+        {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn normalize_tag(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Artist-aware canonical deduplication key: `(normalized_title, normalized_primary_artist)`.
+/// Two genuinely distinct songs sharing a title from different artists/labels (e.g.
+/// `"Aeroplane Lyric Video | SCENE"` by `Sony Music South` vs `"Aeroplane (From \"Think Indie\")"`
+/// by `Paal Dabba`) produce DIFFERENT keys and are BOTH preserved!
 pub fn canonical_track_key(song: &Song) -> String {
     let stripped = strip_title_noise(&song.title);
     let primary_artist = split_artists(&song.artist)
@@ -83,19 +137,12 @@ pub fn canonical_track_key(song: &Song) -> String {
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    let artist_norm: String = primary_artist
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let artist_norm = normalize_tag(&primary_artist);
     format!("{stripped}::{artist_norm}")
 }
 
 fn strip_title_noise(raw: &str) -> String {
     let mut s = raw.to_lowercase();
-    // Drop parenthetical / bracketed edition noise
     for (open, close) in [('(', ')'), ('[', ']')] {
         let mut out = String::with_capacity(s.len());
         let mut depth = 0usize;
@@ -110,6 +157,7 @@ fn strip_title_noise(raw: &str) -> String {
                 let is_noise = [
                     "official", "video", "audio", "lyric", "lyrics", "4k", "hd", "from ",
                     "feat", "ft.", "full song", "music video", "remaster", "visualizer",
+                    "with lyrics", "lyrical",
                 ]
                 .iter()
                 .any(|k| inner.contains(k));
@@ -127,18 +175,16 @@ fn strip_title_noise(raw: &str) -> String {
         }
         s = out;
     }
-    // Truncate trailing `feat.` / `ft.` / `- audio` / `| ...`
-    for marker in [" feat.", " feat ", " ft.", " ft ", " - audio", " - official", " | "] {
+    for marker in [
+        " feat.", " feat ", " ft.", " ft ", " - audio", " - official", " - video",
+        " - lyric", " lyric video", " video with lyrics", " lyrical", " visualizer",
+        " music video", " full video", " | ",
+    ] {
         if let Some(i) = s.find(marker) {
             s.truncate(i);
         }
     }
-    s.chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    normalize_tag(&s)
 }
 
 /// Filters junk tracks and removes canonical duplicates while preserving input order.
@@ -178,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn junk_filter_blocks_pollution_without_blocking_real_song_titles() {
+    fn junk_filter_blocks_spam_and_allows_official_visualizers_and_lyric_videos() {
         assert!(is_autoplay_junk(&song("1", "Rain 1 Hour Loop", "Sleep", 3600)));
         assert!(is_autoplay_junk(&song("2", "Track Reaction Video", "Youtuber", 420)));
         assert!(is_autoplay_junk(&song("3", "Song (Sped Up)", "Remix", 140)));
@@ -187,26 +233,44 @@ mod tests {
         assert!(is_autoplay_junk(&song("6", "Hit Karaoke", "Sing", 200)));
         assert!(is_autoplay_junk(&song("7", "Tiny Clip", "Artist", 35)));
         assert!(is_autoplay_junk(&song("8", "Nightcore Remix", "NC", 160)));
+        assert!(is_autoplay_junk(&song("9", "Actor Full Interview", "Channel", 500)));
 
-        // Legitimate real song titles must NOT be blocked!
-        assert!(!is_autoplay_junk(&song("ok1", "Slowed Down", "The Lumineers", 215)));
-        assert!(!is_autoplay_junk(&song("ok2", "Loop of Love", "Indie Band", 198)));
-        assert!(!is_autoplay_junk(&song("ok3", "Airplane", "Artist", 190)));
-        assert!(!is_autoplay_junk(&song("ok4", "Unknown Duration Track", "Artist", 0)));
+        // Official single formats observed in real YouTube Mix panels MUST PASS!
+        assert!(!is_autoplay_junk(&song("ok1", "Track Alpha (Visualizer) | Film One", "Label A", 178)));
+        assert!(!is_autoplay_junk(&song("ok2", "Track Beta Lyric Video | Film One", "Label A", 151)));
+        assert!(!is_autoplay_junk(&song("ok3", "Track Gamma - Video with Lyrics | Film Two", "Label B", 161)));
+        assert!(!is_autoplay_junk(&song("ok4", "Track Delta (From \"Movie Three\")", "Artist C", 177)));
+        assert!(!is_autoplay_junk(&song("ok5", "Slowed Down", "The Lumineers", 215)));
+        assert!(!is_autoplay_junk(&song("ok6", "Loop of Love", "Indie Band", 198)));
     }
 
     #[test]
-    fn canonical_dedupe_collapses_video_lyric_and_audio_variants() {
+    fn artist_aware_dedupe_collapses_same_artist_variants_but_keeps_distinct_same_title_songs() {
         let songs = vec![
             song("v1", "Radhimaa (Official Video)", "Sai Abhyankkar", 240),
             song("v2", "Radhimaa (Lyric Video) [4K]", "Sai Abhyankkar", 240),
             song("v3", "Radhimaa - Audio", "Sai Abhyankkar", 240),
-            song("v4", "Pavazha Malli", "Sai Abhyankkar", 220),
+            // Two genuinely different songs titled "Aeroplane" from different artists/labels!
+            song("a1", "Aeroplane Lyric Video | SCENE | Suriya", "Sony Music South", 151),
+            song("a2", "Aeroplane (From \"Think Indie\")", "Paal Dabba", 169),
         ];
         let (clean, junk, deduped) = filter_and_dedupe_autoplay(songs);
         assert_eq!(junk, 0);
         assert_eq!(deduped, 2);
         let ids: Vec<&str> = clean.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["v1", "v4"]);
+        assert_eq!(ids, vec!["v1", "a1", "a2"]);
+    }
+
+    #[test]
+    fn extracts_movie_or_album_tags_for_mix_interleaving() {
+        assert_eq!(
+            extract_movie_or_album_tag("Aeroplane Lyric Video | SCENE | Suriya"),
+            Some("scene".into())
+        );
+        assert_eq!(
+            extract_movie_or_album_tag("FA FA FA (From \"O.M: Operation Mole\")"),
+            Some("om operation mole".into())
+        );
+        assert_eq!(extract_movie_or_album_tag("Aeroplane (From \"Think Indie\")"), None);
     }
 }

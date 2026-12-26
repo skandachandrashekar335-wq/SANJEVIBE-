@@ -1219,12 +1219,37 @@ pub fn run_headless_self_check() -> i32 {
             return Err("session file still present after delete".into());
         }
 
-        // 3. Client isolation check
+        // 3. Client isolation check (VISIONOS stream vs WEB_REMIX + WEB browse)
         if sanjevibe_core::innertube::client::VISIONOS.client_name != "VISIONOS"
             || !sanjevibe_core::innertube::client::VISIONOS.own_visitor_id
             || sanjevibe_core::innertube::client::WEB_REMIX.client_name != "WEB_REMIX"
+            || sanjevibe_core::innertube::client::WEB.client_name != "WEB"
         {
             return Err("client isolation invariant failed".into());
+        }
+
+        // 3b. Modern YouTube WEB Mix / RDMM lockupViewModel parser smoke test
+        let rdmm_fixture = serde_json::json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "contents": [{
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "scTest12345",
+                                    "title": { "simpleText": "Self Check Mix Song" },
+                                    "shortBylineText": { "runs": [{ "text": "Test Label" }] },
+                                    "lengthText": { "simpleText": "3:00" }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let parsed_mix = sanjevibe_core::innertube::parser::parse_youtube_web_mix(&rdmm_fixture);
+        if parsed_mix.len() != 1 || parsed_mix[0].id != "scTest12345" {
+            return Err("RDMM/WEB mix parser self-check failed".into());
         }
 
         // 4. Adaptive taste seed + vibe pivot + reset

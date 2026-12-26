@@ -139,7 +139,7 @@ pub const WEB: ClientProfile = ClientProfile {
     api_format_version: "1",
     client_screen: None,
     platform: None,
-    login_supported: false,
+    login_supported: true,
     is_embedded: false,
     own_visitor_id: false,
 };

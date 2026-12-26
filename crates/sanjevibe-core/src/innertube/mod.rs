@@ -153,6 +153,14 @@ impl InnerTubeClient {
             .unwrap_or_else(|| API_URL_YOUTUBE_MUSIC.to_string())
     }
 
+    async fn youtube_web_api_base(&self) -> String {
+        self.api_base_override
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| format!("{ORIGIN_YOUTUBE}/youtubei/v1"))
+    }
+
     pub fn set_app_dir_sync(&self, dir: PathBuf) {
         let _ = self.app_dir.set(dir);
     }
@@ -545,6 +553,75 @@ impl InnerTubeClient {
             .post_innertube(&WEB_REMIX, &format!("{api_base}/next"), body, true)
             .await?;
         Ok(parse_songs(&json))
+    }
+
+    /// Fetches main YouTube (`www.youtube.com`) Mix queue via `WEB /next`
+    /// (`RD<videoId>` or `RDMM`), returning `(songs, continuation_token)`.
+    pub async fn youtube_web_mix(
+        &self,
+        video_id: Option<&str>,
+        playlist_id: &str,
+    ) -> Result<(Vec<Song>, Option<String>)> {
+        let has_login = self.auth.read().await.cookie.is_some();
+        let mut body = serde_json::json!({
+            "context": self.build_context(&WEB, has_login, None, None).await,
+            "playlistId": playlist_id,
+        });
+        if let Some(vid) = video_id.filter(|s| !s.trim().is_empty()) {
+            body["videoId"] = serde_json::Value::String(vid.to_string());
+        }
+        let base = self.youtube_web_api_base().await;
+        let json = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.post_innertube(&WEB, &format!("{base}/next"), body, has_login),
+        )
+        .await
+        .map_err(|_| CoreError::NotFound("youtube_web_mix timed out".into()))??;
+
+        let cont = parser::extract_continuation_token(&json);
+        let songs = parser::parse_youtube_web_mix(&json)
+            .into_iter()
+            .filter(|s| video_id.is_none_or(|v| s.id != v) && (s.duration == 0 || s.duration <= 12 * 60))
+            .collect();
+        Ok((songs, cont))
+    }
+
+    /// Fetches the signed-in user's personalized main-YouTube `My Mix` (`RDMM`) via `WEB /next`.
+    /// Note: Standalone `/playlist?list=RDMM` returns empty; `WEB /next` requires `playlistId: "RDMM"`.
+    pub async fn youtube_my_mix(&self, seed_video_id: Option<&str>) -> Result<Vec<Song>> {
+        if self.auth.read().await.cookie.is_none() {
+            return Ok(Vec::new());
+        }
+        match self.youtube_web_mix(seed_video_id, "RDMM").await {
+            Ok((songs, _)) => Ok(songs),
+            Err(e) => {
+                tracing::debug!("RDMM fetch unavailable: {e}");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Dual-graph Up Next fetcher combining:
+    /// `(web_rd_songs, ytmusic_rdamvm_songs, related_songs, rdmm_songs)` in parallel with tight timeouts.
+    pub async fn up_next_dual_graph(
+        &self,
+        video_id: &str,
+    ) -> Result<(Vec<Song>, Vec<Song>, Vec<Song>, Vec<Song>)> {
+        let rd_id = format!("RD{video_id}");
+        let (web_res, ytm_res, rdmm_res) = tokio::join!(
+            self.youtube_web_mix(Some(video_id), &rd_id),
+            self.up_next_mix_with_related(video_id),
+            self.youtube_my_mix(Some(video_id)),
+        );
+        let web_rd = web_res.map(|(s, _)| s).unwrap_or_default();
+        let (ytm_radio, related) = ytm_res.unwrap_or_default();
+        let rdmm = rdmm_res.unwrap_or_default();
+        if web_rd.is_empty() && ytm_radio.is_empty() && related.is_empty() && rdmm.is_empty() {
+            return Err(CoreError::NotFound(format!(
+                "no dual-graph mix candidates returned for {video_id}"
+            )));
+        }
+        Ok((web_rd, ytm_radio, related, rdmm))
     }
 
     /// Returns `(radio_songs, related_songs)` by fusing `RDAMVM<videoId>` with the `"Related"`

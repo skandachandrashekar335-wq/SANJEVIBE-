@@ -828,6 +828,157 @@ fn extract_duration_secs(r: &Value) -> u32 {
     0
 }
 
+/// Parses modern and legacy `www.youtube.com/youtubei/v1/next` responses (`RD<id>` / `RDMM`),
+/// supporting `playlistPanelVideoRenderer`, `compactVideoRenderer`, and 2026 `lockupViewModel`.
+pub fn parse_youtube_web_mix(json: &Value) -> Vec<Song> {
+    const WEB_KEYS: &[&str] = &[
+        "playlistPanelVideoRenderer",
+        "compactVideoRenderer",
+        "lockupViewModel",
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk_keys(json, WEB_KEYS, &[], &mut |key, r| {
+        let parsed = match key {
+            "playlistPanelVideoRenderer" => parse_playlist_panel_video(r),
+            "compactVideoRenderer" => parse_compact_video(r),
+            "lockupViewModel" => parse_lockup_view_model(r),
+            _ => None,
+        };
+        if let Some(s) = parsed {
+            if seen.insert(s.id.clone()) {
+                out.push(s);
+            }
+        }
+    });
+    out
+}
+
+fn first_text_field(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("simpleText").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let t = joined.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(s) = val.get("content").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn best_thumb_url(v: Option<&Value>) -> Option<String> {
+    let arr = v?.as_array()?;
+    arr.iter()
+        .filter_map(|t| {
+            let url = t.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let w = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+            Some((w, url.to_string()))
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, u)| u)
+}
+
+fn parse_playlist_panel_video(r: &Value) -> Option<Song> {
+    let id = r.get("videoId").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let title = r.get("title").and_then(first_text_field)?;
+    let artist = r
+        .get("shortBylineText")
+        .or_else(|| r.get("longBylineText"))
+        .and_then(first_text_field)
+        .unwrap_or_default();
+    let duration = r
+        .get("lengthText")
+        .and_then(first_text_field)
+        .and_then(|t| parse_clock_duration(&t))
+        .unwrap_or(0);
+    let thumbnail = best_thumb_url(r.pointer("/thumbnail/thumbnails"));
+    Some(Song {
+        id: id.to_string(),
+        title,
+        artist,
+        thumbnail,
+        duration,
+    })
+}
+
+fn parse_compact_video(r: &Value) -> Option<Song> {
+    let id = r.get("videoId").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let title = r.get("title").and_then(first_text_field)?;
+    let artist = r
+        .get("shortBylineText")
+        .or_else(|| r.get("longBylineText"))
+        .and_then(first_text_field)
+        .unwrap_or_default();
+    let duration = r
+        .get("lengthText")
+        .and_then(first_text_field)
+        .and_then(|t| parse_clock_duration(&t))
+        .unwrap_or(0);
+    let thumbnail = best_thumb_url(r.pointer("/thumbnail/thumbnails"));
+    Some(Song {
+        id: id.to_string(),
+        title,
+        artist,
+        thumbnail,
+        duration,
+    })
+}
+
+fn parse_lockup_view_model(r: &Value) -> Option<Song> {
+    let id = r.get("contentId").and_then(Value::as_str)?.trim();
+    // Filter out playlist/mix lockups (`RD...`, `PL...`, `OLAK...`) so only 11-char video IDs enter queues
+    if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let title = r
+        .pointer("/metadata/lockupMetadataViewModel/title")
+        .and_then(first_text_field)?;
+    let artist = r
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("metadataParts"))
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|p| p.get("text"))
+        .and_then(first_text_field)
+        .unwrap_or_default();
+    let thumbnail = best_thumb_url(
+        r.pointer("/contentImage/thumbnailViewModel/image/sources")
+            .or_else(|| r.pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources")),
+    );
+    Some(Song {
+        id: id.to_string(),
+        title,
+        artist,
+        thumbnail,
+        duration: 0,
+    })
+}
+
 pub fn parse_clock_duration(text: &str) -> Option<u32> {
     let trimmed = text.trim();
     if !trimmed.contains(':') {
@@ -858,6 +1009,82 @@ fn percent_decode_simple(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_web_mix_panel_compact_and_2026_lockup_view_models() {
+        let fixture = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "contents": [
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "abcDEF12345",
+                                        "title": { "simpleText": "Track One (Visualizer) | Film A" },
+                                        "shortBylineText": { "runs": [{ "text": "Label One" }] },
+                                        "lengthText": { "simpleText": "2:58" },
+                                        "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg", "width": 480 }] }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "xyzXYZ98765",
+                                        "title": { "runs": [{ "text": "Track Two Lyric Video" }] },
+                                        "shortBylineText": { "runs": [{ "text": "Label Two" }] },
+                                        "lengthText": { "simpleText": "3:20" }
+                                    }
+                                },
+                                {
+                                    "lockupViewModel": {
+                                        "contentId": "lck12345678",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "Modern Lockup Track" },
+                                                "metadata": {
+                                                    "contentMetadataViewModel": {
+                                                        "metadataRows": [{
+                                                            "metadataParts": [{ "text": { "content": "Indie Label" } }]
+                                                        }]
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        "contentImage": {
+                                            "thumbnailViewModel": {
+                                                "image": {
+                                                    "sources": [{ "url": "https://i.ytimg.com/vi/lck12345678/sddefault.jpg", "width": 640 }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "lockupViewModel": {
+                                        "contentId": "RDMM",
+                                        "metadata": { "lockupMetadataViewModel": { "title": { "content": "My Mix" } } }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let songs = parse_youtube_web_mix(&fixture);
+        assert_eq!(songs.len(), 3);
+        assert_eq!(songs[0].id, "abcDEF12345");
+        assert_eq!(songs[0].duration, 178);
+        assert_eq!(songs[1].id, "xyzXYZ98765");
+        assert_eq!(songs[2].id, "lck12345678");
+        assert_eq!(songs[2].artist, "Indie Label");
+    }
 
     #[test]
     fn parses_search_page_chips_top_card_and_songs() {
