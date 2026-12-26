@@ -13,6 +13,7 @@ import type { FirebaseTasteUser } from "../lib/firebase";
 import {
   sanjeVibeApi,
   type AuthDiagnostics,
+  type AutoPlayDiagnostics,
   type LocalAuthState,
   type RecommendationMode,
   type TastePreferences,
@@ -65,6 +66,9 @@ export const SettingsView = memo(function SettingsView({
     homeRecommendationMode: "adaptiveTasteMix",
     radioRecommendationMode: "exactYoutubeOrder",
   });
+  const [autoplayDiag, setAutoplayDiag] = useState<AutoPlayDiagnostics | null>(
+    null
+  );
   useEffect(() => {
     setPageIdDraft(authDiagnostics?.pageId ?? authState.pageId ?? "");
   }, [authDiagnostics?.pageId, authState.pageId]);
@@ -73,6 +77,12 @@ export const SettingsView = memo(function SettingsView({
       .getTastePreferences()
       .then((prefs) => {
         if (prefs) setTastePrefs(prefs);
+      })
+      .catch(() => {});
+    void sanjeVibeApi
+      .getAutoplayDiagnostics()
+      .then((diag) => {
+        if (diag) setAutoplayDiag(diag);
       })
       .catch(() => {});
   }, []);
@@ -341,6 +351,17 @@ export const SettingsView = memo(function SettingsView({
               {authDiagnostics.lastError && (
                 <p className="mt-2 rounded-[6px] border border-[#EF4444]/40 bg-[#1A1014] px-2.5 py-1.5 text-[11px] text-[#FCA5A5]">
                   {authDiagnostics.lastError}
+                </p>
+              )}
+              {autoplayDiag && autoplayDiag.finalCount > 0 && (
+                <p className="mt-2 border-t border-[#272D38] pt-2 text-[11px] tabular-nums text-[#626B79]">
+                  AutoPlay last rank: {autoplayDiag.finalCount} queued ·{" "}
+                  {autoplayDiag.languageCoherencePct}% language coherence ·{" "}
+                  {autoplayDiag.junkFiltered} junk filtered ·{" "}
+                  {autoplayDiag.deduped} deduped (radio{" "}
+                  {autoplayDiag.radioCount}, related{" "}
+                  {autoplayDiag.relatedCount}, transitions{" "}
+                  {autoplayDiag.transitionCount})
                 </p>
               )}
             </div>

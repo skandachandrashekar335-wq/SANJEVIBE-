@@ -814,13 +814,17 @@ impl InnerTubeClient {
                         resolved.mime_type
                     );
                     let ttl = parse_expire_ttl(&cand.url);
-                    self.stream_cache.write().await.insert(
+                    let mut cache = self.stream_cache.write().await;
+                    insert_bounded_stream_cache(
+                        &mut cache,
                         video_id.to_string(),
                         CachedStream {
                             stream: resolved.clone(),
                             expires_at: Instant::now() + ttl,
                         },
+                        Instant::now(),
                     );
+                    drop(cache);
                     return Ok(resolved);
                 }
             }
@@ -1289,6 +1293,27 @@ fn parse_expire_ttl(raw_url: &str) -> Duration {
     Duration::from_secs(25 * 60)
 }
 
+const MAX_STREAM_CACHE_ENTRIES: usize = 20;
+
+fn insert_bounded_stream_cache(
+    cache: &mut HashMap<String, CachedStream>,
+    video_id: String,
+    entry: CachedStream,
+    now: Instant,
+) {
+    cache.retain(|_, v| now < v.expires_at);
+    if !cache.contains_key(&video_id) && cache.len() >= MAX_STREAM_CACHE_ENTRIES {
+        if let Some(evict_key) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&evict_key);
+        }
+    }
+    cache.insert(video_id, entry);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +1464,43 @@ mod tests {
         backoff.record_success();
         assert_eq!(backoff.failure_count(), 0);
         assert!(!backoff.should_skip(t0));
+    }
+
+    #[test]
+    fn stream_cache_prunes_expired_and_caps_at_twenty_entries() {
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        let mk = |id: &str, secs: u64| CachedStream {
+            stream: ResolvedStream {
+                url: format!("https://example.com/{id}"),
+                hls_manifest_url: None,
+                duration_secs: Some(180),
+                mime_type: "audio/mp4".into(),
+                client_name: "VISIONOS",
+                user_agent: "ua",
+                origin: None,
+            },
+            expires_at: now + Duration::from_secs(secs),
+        };
+        // Insert an expired entry first — it must be pruned on the next insert.
+        cache.insert(
+            "expired".into(),
+            CachedStream {
+                expires_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+                ..mk("expired", 1)
+            },
+        );
+        for i in 0..25 {
+            insert_bounded_stream_cache(
+                &mut cache,
+                format!("v{i}"),
+                mk(&format!("v{i}"), 100 + i as u64),
+                now,
+            );
+        }
+        assert_eq!(cache.len(), MAX_STREAM_CACHE_ENTRIES);
+        assert!(!cache.contains_key("expired"));
+        assert!(!cache.contains_key("v0"));
+        assert!(cache.contains_key("v24"));
     }
 }

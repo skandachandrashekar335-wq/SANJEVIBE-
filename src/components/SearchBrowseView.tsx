@@ -2254,7 +2254,7 @@ function StitchSection({
 
   if (variant === "grid") {
     return (
-      <section className="space-y-4">
+      <section className="sv-offscreen-shelf space-y-4">
         {section.title && (
           <div className="flex items-center justify-between border-b border-[#272D38] pb-2.5">
             <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">
@@ -2302,7 +2302,7 @@ function StitchSection({
   }
 
   return (
-    <section className="space-y-3">
+    <section className="sv-offscreen-shelf space-y-3">
       {section.title && (
         <div className="flex items-center justify-between border-b border-[#272D38] pb-2.5">
           <h2 className="font-display text-lg font-semibold text-[#F1F2F5]">

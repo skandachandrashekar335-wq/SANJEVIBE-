@@ -532,7 +532,7 @@ export function MobileExplore({
         );
         const songList = songItems.map((i) => i.song);
         return (
-          <section key={sec.title} className="space-y-2.5">
+          <section key={sec.title} className="sv-offscreen-shelf space-y-2.5">
             <h3 className="text-[17px] font-bold text-[#F4F6F9]">{sec.title}</h3>
             {pageItems.length > 0 && (
               <div className="grid grid-cols-2 gap-3">
