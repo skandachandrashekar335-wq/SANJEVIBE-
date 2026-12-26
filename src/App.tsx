@@ -1510,7 +1510,7 @@ export default function App() {
                   className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
                 />
               </form>
-              <WhatsNewPopover currentVersion="1.7.0" />
+              <WhatsNewPopover currentVersion="1.7.1" />
             </div>
           </header>
 

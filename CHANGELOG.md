@@ -2,6 +2,18 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.7.1] - 2026-12-26
+
+### Added
+- **Bounded `25 MB` Rust Disk Thumbnail Cache (`crates/sanjevibe-core/src/thumb_cache.rs`):** Registered the cross-platform `svthumb` protocol (`svthumb://localhost` on macOS/Linux/iOS, `http://svthumb.localhost` on Windows/Android) with strict HTTPS host allowlisting (`googleusercontent.com`, `ggpht.com`, `ytimg.com`), redirect SSRF protection, `2 MB` incremental download cap, magic-byte MIME sniffing, JPEG/PNG/WebP header dimension parsing rejecting `120×90` YouTube placeholders, concurrent fetch deduplication, Windows-safe atomic overwrites, and `--self-check` coverage (`thumbCacheSelfCheck: true`).
+- **AutoPlay Diagnostics in Settings (`SettingsView.tsx`):** Displays a muted diagnostic summary line (`queued`, `language coherence %`, `junk filtered`, `deduped`, `radio/related/transitions`) under Session Diagnostics.
+- **Rust View-Models & IPC Sanitizers:** Added `queue_vm.rs`, `search_vm.rs`, and `settings_schema.rs` and routed `set_mixer_config`, `set_engineer_params`, `set_dj_deck_controls`, and `set_brand_account_page_id` through finite clamping / numeric ID validation (`113/113` Rust tests, `17/17` JS tests).
+
+### Fixed & Performance
+- **Bounded `stream_cache` (`innertube/mod.rs`):** Capped `stream_cache` at `MAX_STREAM_CACHE_ENTRIES = 20`, pruning expired entries first and evicting the soonest-expiring entry on overflow.
+- **Reduced WebKit Graphics Peak:** Added `.sv-offscreen-shelf` / `.sv-offscreen-row` (`content-visibility: auto`) across desktop & mobile shelves/rows, `contain: layout paint` on `ArtworkImage`, removed redundant `will-change-transform` rings in `VinylDisplay`, tightened `VinylDisplay` label artwork (`1200` → `544 px`) and `LyricsDrawer` cover (`1000` → `720 px`), and softened `MobileNowPlaying` `64 px` backdrop blur (`blur-2xl` → `blur-xl`).
+- Bumped Android `versionCode` to `17` and version manifests to `1.7.1`.
+
 ## [1.7.0] - 2026-12-25
 
 ### Performance

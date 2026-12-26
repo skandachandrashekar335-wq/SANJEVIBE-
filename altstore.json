@@ -16,10 +16,10 @@
       "tintColor": "269FD6",
       "versions": [
         {
-          "version": "1.7.0",
-          "date": "2026-12-25",
-          "localizedDescription": "v1.7.0: Faster cold start and first-play latency (DNS/TLS pre-warm, 256 KB initial range burst, 6 s per-client timeouts, search LRU cache), DPR-tiered high-res low-RAM artwork in Rust with 64 px ambient backdrop and 120x90 placeholder rejection, Smart AutoPlay fusion (RDAMVM + Related + transitions, junk filter, canonical dedupe, language coherence guard, instant skip-pivot reranker, More like this / Not interested controls), and expanded sanjevibe-core Rust modules (eq_curve, auth_policy, feed_cache, view_models).",
-          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.7.0/SanjeVibe-v1.7.0-ios-unsigned.ipa",
+          "version": "1.7.1",
+          "date": "2026-12-26",
+          "localizedDescription": "v1.7.1: Added SSRF-guarded 25 MB LRU disk thumbnail cache (svthumb:// / http://svthumb.localhost) with 120x90 placeholder rejection and Windows-safe atomic writes, capped stream_cache at 20 entries, cut WebKit graphics decode overhead (content-visibility shelves/rows, VinylDisplay 544px, LyricsDrawer 720px, contain layout paint), surfaced AutoPlay diagnostics in Settings, and added queue_vm, search_vm, and settings_schema IPC sanitizers in sanjevibe-core.",
+          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.7.1/SanjeVibe-v1.7.1-ios-unsigned.ipa",
           "size": 7604828
         }
       ]
