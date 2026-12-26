@@ -402,12 +402,14 @@ export function MobileHome({
 }
 
 interface MobileExploreProps {
+  sessionValid?: boolean;
   onBack: () => void;
   onPlaySong: (song: Song, queue?: Song[], index?: number) => void;
   onOpenPage: (page: PageRef) => void;
 }
 
 export function MobileExplore({
+  sessionValid = false,
   onBack,
   onPlaySong,
   onOpenPage,
@@ -425,9 +427,14 @@ export function MobileExplore({
     setLoading(true);
     setError(null);
     void sanjeVibeApi
-      .exploreFeed()
+      .explorePersonalized()
       .then((res) => {
-        if (alive) setSections(res);
+        if (!alive) return;
+        const personalized = res.sections ?? [];
+        const fallbackGlobal = res.globalSections ?? [];
+        setSections(
+          personalized.length > 0 ? personalized : fallbackGlobal
+        );
       })
       .catch((e: unknown) => {
         if (alive) setError(e instanceof Error ? e.message : String(e));
@@ -438,7 +445,7 @@ export function MobileExplore({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [sessionValid]);
 
   const renderItem = (item: BrowseItem, idx: number, siblings: Song[]) => {
     if (item.type === "song") {

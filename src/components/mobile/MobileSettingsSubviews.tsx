@@ -9,11 +9,12 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useDownloadStore } from "../../lib/downloads-store";
 import {
   sanjeVibeApi,
   type AuthDiagnostics,
+  type AutoPlayDiagnostics,
   type MixerConfig,
   type PlaybackStateEvent,
 } from "../../lib/sanjevibe-api";
@@ -342,6 +343,15 @@ export function MobilePrivacy({
   onBack: () => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
+  const [autoplayDiag, setAutoplayDiag] = useState<AutoPlayDiagnostics | null>(
+    null
+  );
+  useEffect(() => {
+    void sanjeVibeApi
+      .getAutoplayDiagnostics()
+      .then((d) => setAutoplayDiag(d))
+      .catch(() => {});
+  }, []);
 
   return (
     <div className="space-y-4 px-4 pb-6 pt-2">
@@ -374,6 +384,41 @@ export function MobilePrivacy({
         </div>
         <span className="text-[12px] font-semibold text-[#3B82F6]">Manage</span>
       </button>
+
+      {authDiagnostics && (
+        <div className="space-y-1.5 rounded-[12px] border border-white/[0.06] bg-[#131922] p-4 text-[12px]">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8896AA]">
+            Sync &amp; Mix Diagnostics
+          </p>
+          <div className="flex justify-between">
+            <span className="text-[#94A3B8]">Status</span>
+            <span className="font-medium text-[#F4F6F9]">
+              {authDiagnostics.sessionValid ? "YT Music Connected" : "Guest"}
+            </span>
+          </div>
+          <div className="flex justify-between tabular-nums">
+            <span className="text-[#94A3B8]">Synced Graph</span>
+            <span className="text-[#F4F6F9]">
+              {authDiagnostics.likedSongsCount} likes · {authDiagnostics.historyCount} hist ·{" "}
+              {authDiagnostics.rdmmCount ?? 0} RDMM
+            </span>
+          </div>
+          <div className="flex justify-between tabular-nums">
+            <span className="text-[#94A3B8]">Playlists</span>
+            <span className="text-[#F4F6F9]">
+              {authDiagnostics.likedPlaylistsCount} items
+            </span>
+          </div>
+          {autoplayDiag && autoplayDiag.finalCount > 0 && (
+            <div className="flex justify-between gap-3 tabular-nums">
+              <span className="shrink-0 text-[#94A3B8]">AutoPlay Mix</span>
+              <span className="truncate text-right text-[#F4F6F9]">
+                {autoplayDiag.sourceLabel || "Mix"} · {autoplayDiag.languageCoherencePct}% lang
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-2.5">
         <button

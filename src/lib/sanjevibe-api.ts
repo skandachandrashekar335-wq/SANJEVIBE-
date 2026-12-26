@@ -214,6 +214,7 @@ export interface AuthDiagnostics {
   historyCount: number;
   likedSongsCount: number;
   likedPlaylistsCount: number;
+  rdmmCount?: number;
   keychainStatus: string;
   lastSyncAt: string | null;
   lastError: string | null;
@@ -230,12 +231,15 @@ export type RepeatMode = "off" | "all" | "one";
 
 export interface AutoPlayDiagnostics {
   radioCount: number;
+  webRdCount?: number;
+  rdmmCount?: number;
   relatedCount: number;
   transitionCount: number;
   junkFiltered: number;
   deduped: number;
   languageCoherencePct: number;
   finalCount: number;
+  sourceLabel?: string;
 }
 
 export interface EqCurvePoint {
@@ -274,6 +278,8 @@ export type RefreshDecision =
 export interface HomeSyncPayload {
   featured: FeaturedSelection;
   sections: BrowseSection[];
+  exploreShelves?: BrowseSection[];
+  topLanguages?: string[];
   diagnostics: AuthDiagnostics;
   epoch?: number;
   accountScope?: string;
@@ -387,6 +393,9 @@ export interface PlaybackStateEvent {
   queueIndex: number;
   manualQueue: Song[];
   autoplayFinding: boolean;
+  mixTitle?: string | null;
+  mixSubtitle?: string | null;
+  mixSourceLabel?: string | null;
   error: string | null;
 }
 

@@ -355,13 +355,13 @@ export const SettingsView = memo(function SettingsView({
               )}
               {autoplayDiag && autoplayDiag.finalCount > 0 && (
                 <p className="mt-2 border-t border-[#272D38] pt-2 text-[11px] tabular-nums text-[#626B79]">
-                  AutoPlay last rank: {autoplayDiag.finalCount} queued ·{" "}
-                  {autoplayDiag.languageCoherencePct}% language coherence ·{" "}
-                  {autoplayDiag.junkFiltered} junk filtered ·{" "}
-                  {autoplayDiag.deduped} deduped (radio{" "}
+                  AutoPlay ({autoplayDiag.sourceLabel || "Mix"}): {autoplayDiag.finalCount} queued ·{" "}
+                  {autoplayDiag.languageCoherencePct}% lang ·{" "}
+                  {autoplayDiag.junkFiltered} junk ·{" "}
+                  {autoplayDiag.deduped} deduped (RD {autoplayDiag.webRdCount ?? 0}, radio{" "}
                   {autoplayDiag.radioCount}, related{" "}
-                  {autoplayDiag.relatedCount}, transitions{" "}
-                  {autoplayDiag.transitionCount})
+                  {autoplayDiag.relatedCount}, RDMM {autoplayDiag.rdmmCount ?? 0}, transitions{" "}
+                  {autoplayDiag.transitionCount}) · Synced RDMM: {authDiagnostics.rdmmCount ?? 0}
                 </p>
               )}
             </div>

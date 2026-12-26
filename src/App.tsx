@@ -397,7 +397,7 @@ export default function App() {
     } finally {
       if (forceSync) setHomeSyncing(false);
     }
-  }, [refreshLibrary]);
+  }, [refreshLibrary, applyHomePayload]);
 
   const syncMusicTasteWithCloud = useCallback(
     async (user: FirebaseTasteUser) => {
@@ -537,7 +537,31 @@ export default function App() {
         void refreshTasteSelection(false).then(() => refreshTasteSelection(true));
       }
     }
+    const handleResumeReconcile = () => {
+      if (!isTauriRuntime() || isVinylMode) return;
+      void refreshLibrary();
+      void sanjeVibeApi
+        .getAuthDiagnostics()
+        .then((diag) => {
+          setAuthDiagnostics(diag);
+          if (diag.sessionValid || homeEpochRef.current === 0) {
+            void refreshTasteSelection(true);
+          } else {
+            void refreshTasteSelection(false);
+          }
+        })
+        .catch(() => {});
+    };
+    (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void }).__SANJEVIBE_ON_RESUME__ =
+      handleResumeReconcile;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") handleResumeReconcile();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
+        .__SANJEVIBE_ON_RESUME__;
       if (unlisten) unlisten();
       if (unlistenAuth) unlistenAuth();
       if (unlistenHome) unlistenHome();
@@ -1629,6 +1653,9 @@ export default function App() {
               queueIndex={playback.queueIndex}
               manualQueue={playback.manualQueue}
               autoplayFinding={playback.autoplayFinding}
+              mixTitle={playback.mixTitle ?? null}
+              mixSubtitle={playback.mixSubtitle ?? null}
+              mixSourceLabel={playback.mixSourceLabel ?? null}
               currentTrackId={playback.track?.id ?? null}
               autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
               onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}

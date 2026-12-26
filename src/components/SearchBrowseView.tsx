@@ -158,6 +158,9 @@ interface SearchBrowseViewProps {
   queueIndex: number;
   manualQueue: Song[];
   autoplayFinding: boolean;
+  mixTitle?: string | null;
+  mixSubtitle?: string | null;
+  mixSourceLabel?: string | null;
   currentTrackId: string | null;
   autoplaySimilarSongs: boolean;
   onToggleAutoplaySimilarSongs: (enabled: boolean) => void;
@@ -217,6 +220,9 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   queueIndex,
   manualQueue,
   autoplayFinding,
+  mixTitle = null,
+  mixSubtitle = null,
+  mixSourceLabel = null,
   currentTrackId,
   autoplaySimilarSongs,
   onToggleAutoplaySimilarSongs,
@@ -1085,11 +1091,26 @@ export const SearchBrowseView = memo(function SearchBrowseView({
             )}
           </section>
 
-          {/* Tier 2: Context Queue (`Up Next / AutoPlay`) */}
+          {/* Tier 2: Context Queue (`Mix - <Seed>` / `Up Next / AutoPlay`) */}
           <section className="space-y-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#626B79]">
-              Up Next / AutoPlay ({upNext.length})
-            </h2>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="truncate text-xs font-semibold uppercase tracking-wider text-[#F1F2F5]">
+                  {mixTitle ?? `Up Next / AutoPlay (${upNext.length})`}
+                </h2>
+                {mixSubtitle && (
+                  <p className="truncate text-[11px] text-[#9299A6]">
+                    {mixSubtitle}
+                    {mixSourceLabel ? ` · ${mixSourceLabel}` : ""}
+                  </p>
+                )}
+              </div>
+              {mixTitle && (
+                <span className="shrink-0 text-[11px] tabular-nums text-[#626B79]">
+                  {upNext.length} tracks
+                </span>
+              )}
+            </div>
             {upNext.length === 0 ? (
               <div className="rounded-[10px] border border-[#272D38] bg-[#12151C] p-5 text-sm text-[#626B79]">
                 {autoplaySimilarSongs

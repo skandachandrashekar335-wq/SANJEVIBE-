@@ -56,3 +56,37 @@ test("dist/ contains zero localhost:1420 dev URLs when built", () => {
     );
   }
 });
+
+test("MobileExplore uses personalized Explore endpoint and App reconciles missed events on resume", () => {
+  const mobileHome = fs.readFileSync(
+    path.resolve("src/components/mobile/MobileHome.tsx"),
+    "utf8"
+  );
+  assert.match(mobileHome, /\.explorePersonalized\(\)/);
+  assert.doesNotMatch(mobileHome, /\.exploreFeed\(\)/);
+
+  const appSrc = fs.readFileSync(path.resolve("src/App.tsx"), "utf8");
+  assert.match(appSrc, /__SANJEVIBE_ON_RESUME__/);
+  assert.match(appSrc, /visibilitychange/);
+
+  const mobileDiag = fs.readFileSync(
+    path.resolve("src/components/mobile/MobileSettingsSubviews.tsx"),
+    "utf8"
+  );
+  assert.match(mobileDiag, /Sync &amp; Mix Diagnostics/);
+  assert.match(mobileDiag, /rdmmCount/);
+
+  const mobileQueue = fs.readFileSync(
+    path.resolve("src/components/mobile/MobileNowPlaying.tsx"),
+    "utf8"
+  );
+  assert.match(mobileQueue, /playback\.mixTitle/);
+  assert.match(mobileQueue, /playback\.mixSubtitle/);
+
+  const desktopQueue = fs.readFileSync(
+    path.resolve("src/components/SearchBrowseView.tsx"),
+    "utf8"
+  );
+  assert.match(desktopQueue, /mixTitle/);
+  assert.match(desktopQueue, /mixSubtitle/);
+});

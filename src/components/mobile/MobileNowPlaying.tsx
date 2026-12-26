@@ -480,11 +480,19 @@ export function MobileQueueSheet({
           </section>
         )}
 
-        {/* Up Next Context */}
+        {/* Up Next Context / AutoPlay Mix */}
         <section className="space-y-2">
-          <h3 className="text-[13px] font-semibold text-[#F4F6F9]">
-            Next Up ({upNext.length})
-          </h3>
+          <div className="space-y-0.5">
+            <h3 className="truncate text-[13px] font-semibold text-[#F4F6F9]">
+              {playback.mixTitle ?? `Next Up (${upNext.length})`}
+            </h3>
+            {playback.mixSubtitle && (
+              <p className="truncate text-[11px] text-[#94A3B8]">
+                {playback.mixSubtitle}
+                {playback.mixSourceLabel ? ` · ${playback.mixSourceLabel}` : ""}
+              </p>
+            )}
+          </div>
           {upNext.length === 0 ? (
             <p className="text-[13px] text-[#94A3B8]">
               {playback.autoplayFinding

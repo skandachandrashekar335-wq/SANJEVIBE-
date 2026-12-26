@@ -260,6 +260,15 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "      )\n"
                 "    }\n"
                 "  }\n\n"
+                "  override fun onResume() {\n"
+                "    super.onResume()\n"
+                "    svWebView?.post {\n"
+                "      svWebView?.evaluateJavascript(\n"
+                '        "window.__SANJEVIBE_ON_RESUME__&&window.__SANJEVIBE_ON_RESUME__();void 0;",\n'
+                "        null\n"
+                "      )\n"
+                "    }\n"
+                "  }\n\n"
                 "  private inner class NativeAuthBridge {\n"
                 "    @JavascriptInterface\n"
                 "    fun signIn() {\n"
@@ -484,6 +493,8 @@ android {
         assert "https://www.youtube.com" in kt_out
         assert "https://youtube.com" in kt_out
         assert "authUser" in kt_out
+        assert kt_out.count("override fun onResume(") == 1
+        assert "__SANJEVIBE_ON_RESUME__" in kt_out
         assert "!cookieMap.containsKey(k)" in kt_out
         # SAPISID/SID presence is judged on the merged cookie set (YouTube Music alone only
         # carries third-party variants), never on a single domain's jar.
