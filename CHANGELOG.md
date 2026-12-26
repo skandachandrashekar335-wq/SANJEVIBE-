@@ -2,6 +2,22 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.8.1] - 2026-12-26
+
+### Fixed
+- **PR #2 Consolidation:** Ships all merged PR #2 (`cc4d9a1`) improvements in release binaries: stale Home/Explore feed separation, `feedRevision` / `home_epoch` guards, `active_syncs` ref-counting, `isCoarsePlaybackChanged` same-length queue reordering and late Mix status rendering, tail-track refill anchoring, personal crossover cap, single-song Mix launch from Search/Quick Picks/Explore preserving explicit album/playlist queues, `.github/workflows/verify.yml`, tag-pinned `ios-ipa.yml`, and `scripts/prepare-altstore.py`.
+- **Critical AutoPlay Fallback Retry Hang (`crates/sanjevibe-core/src/lib.rs`):** Fixed the language-safe fallback retry branch inside `spawn_autoplay_find_and_play` that set `is_loading = true` and returned without loading/playing the selected track.
+- **Manual Queue Head Invalidation & `previous_track` Context Return (`lib.rs`):** Reordering or removing index `0` of `manual_queue` now clears `next_prepared`, cancels any scheduled AutoMix transition, and triggers fresh prefetch; `previous_track()` now clears `active_manual_track` and returns to the active context track `index` instead of skipping past it.
+- **Logout / Account-Switch Cache Isolation (`lib.rs`, `db.rs`, `innertube/mod.rs`):** `clear_auth()` now clears the cached `taste_profile` SQLite row (preserving local library, likes, playlists, and downloads), `set_auth()` clears `search_cache`, `sync_home_taste()` checks `ensure_current()` before writing `taste_profile`, and `ExploreSyncPayload` carries `epoch` + `account_scope` checked in both `MobileExplore` and desktop `SearchBrowseView`.
+- **Consistent AutoPlay Refill Threshold & Stop Handling:** Unified `play_queue()` and `next_track()` on `should_trigger_autoplay()` (`remaining <= 5`), and added `stop_playback()` called by `MediaControlEvent::Stop`.
+- **Loopback Test Isolation (`innertube/auth.rs`, `innertube/mod.rs`):** Routed `radio_mix`, `suggestions` fallback, and `up_next_mix` fallback through `ytmusic_api_base()` / `youtube_web_api_base()`, skipped `RotateCookies` under `api_base_override`, and isolated loopback integration tests from host OS Keychain (`mock_innertube_e2e` drops from hanging on host Keychain/network to `0.05s`).
+- **UI Consistency & Feedback:** Replaced hardcoded `SanjeVibe v1.0.0` in `SettingsView.tsx` and version literals across `App.tsx`, `MobileShell.tsx`, and `MobileSettingsSubviews.tsx` with Vite-injected `__APP_VERSION__` from `package.json`; added toast feedback for Download / More like this / Not interested in `MobileNowPlaying.tsx`, a Retry button in `MobileExplore`, removed unused `lastTasteSyncAt` callback deps, and coalesced `handleResumeReconcile` (`15 s` cooldown unless auth changed).
+
+### Added & Performance
+- **Richer `AutoPlayDiagnostics` (`taste/ranker.rs`, `SettingsView.tsx`, `MobileSettingsSubviews.tsx`):** Added additive `excluded_count`, `crossover_count`, `unique_artists`, `latency_ms`, and `language_distribution` fields.
+- **Frontend Code Splitting (`vite.config.ts`, `App.tsx`):** Lazy-loaded `EngineerModeView`, `MixerPanel`, `SettingsView`, `LyricsDrawer`, `CsvImportModal`, and `VinylDisplay` and split `firebase-vendor` / `icons-vendor`, cutting the initial entry JS chunk from `1,282.29 kB` (`325.57 kB` gzip) to `456.05 kB` (`120.54 kB` gzip).
+- Bumped Android `versionCode` to `19` and version manifests to `1.8.1` (`122/122` Rust tests, `20/20` JS tests).
+
 ## [1.8.0] - 2026-12-26
 
 ### Added

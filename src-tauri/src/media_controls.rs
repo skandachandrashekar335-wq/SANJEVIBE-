@@ -116,10 +116,7 @@ mod desktop {
                     MediaControlEvent::Toggle => Some(core_t.toggle_play_pause().await),
                     MediaControlEvent::Next => core_t.next_track().await.ok(),
                     MediaControlEvent::Previous => core_t.previous_track().await.ok(),
-                    MediaControlEvent::Stop => {
-                        core_t.audio.stop();
-                        Some(core_t.snapshot().await)
-                    }
+                    MediaControlEvent::Stop => Some(core_t.stop_playback().await),
                     MediaControlEvent::SetPosition(MediaPosition(dur)) => {
                         Some(core_t.seek(dur.as_secs_f64()).await)
                     }

@@ -402,6 +402,7 @@ export function MobileHome({
 }
 
 interface MobileExploreProps {
+  feedRevision?: string;
   sessionValid?: boolean;
   onBack: () => void;
   onPlaySong: (song: Song, queue?: Song[], index?: number) => void;
@@ -409,6 +410,7 @@ interface MobileExploreProps {
 }
 
 export function MobileExplore({
+  feedRevision = "guest:0",
   sessionValid = false,
   onBack,
   onPlaySong,
@@ -417,12 +419,14 @@ export function MobileExplore({
   const [sections, setSections] = useState<BrowseSection[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
       setLoading(false);
       return;
     }
+    const minEpoch = Number(feedRevision.split(":")[1] ?? 0) || 0;
     let alive = true;
     setLoading(true);
     setError(null);
@@ -430,6 +434,7 @@ export function MobileExplore({
       .explorePersonalized()
       .then((res) => {
         if (!alive) return;
+        if (typeof res.epoch === "number" && res.epoch < minEpoch) return;
         const personalized = res.sections ?? [];
         const fallbackGlobal = res.globalSections ?? [];
         setSections(
@@ -445,7 +450,7 @@ export function MobileExplore({
     return () => {
       alive = false;
     };
-  }, [sessionValid]);
+  }, [feedRevision, sessionValid, retrySeq]);
 
   const renderItem = (item: BrowseItem, idx: number) => {
     if (item.type === "song") {
@@ -520,8 +525,15 @@ export function MobileExplore({
         </div>
       )}
       {error && (
-        <div className="rounded-[12px] border border-[#EF4444]/40 bg-[#1A1014] p-4 text-[13px] text-[#FCA5A5]">
-          {error}
+        <div className="space-y-2.5 rounded-[12px] border border-[#EF4444]/40 bg-[#1A1014] p-4 text-[13px] text-[#FCA5A5]">
+          <p>{error}</p>
+          <button
+            type="button"
+            onClick={() => setRetrySeq((n) => n + 1)}
+            className="rounded-full bg-[#3B82F6] px-4 py-1.5 text-[12px] font-semibold text-white"
+          >
+            Retry
+          </button>
         </div>
       )}
       {!loading && !error && sections.length === 0 && (

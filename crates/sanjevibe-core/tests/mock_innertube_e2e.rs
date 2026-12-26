@@ -256,6 +256,9 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
         .import_ytmusic_session_with_user(&cookie_a, Some("Account A".into()), Some("0".into()))
         .await
         .expect("login A");
+    let explore_a = core.explore_personalized().await.expect("explore A");
+    assert_eq!(explore_a.epoch, payload_a.epoch);
+    assert_eq!(explore_a.account_scope, payload_a.account_scope);
     assert!(payload_a.epoch > guest_epoch);
     assert!(payload_a.account_scope.starts_with("acct_"));
     assert!(payload_a.diagnostics.session_valid);

@@ -343,10 +343,12 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     }
 
     if (mode === "explore") {
+      const minEpoch = Number(feedRevision.split(":")[1] ?? 0) || 0;
       sanjeVibeApi
         .explorePersonalized()
         .then((res) => {
           if (cancelled) return;
+          if (typeof res.epoch === "number" && res.epoch < minEpoch) return;
           feedCache.set(cacheKey, {
             sections: res.sections,
             categories: res.categories,

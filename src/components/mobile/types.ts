@@ -70,6 +70,7 @@ export interface MobileShellProps {
   firebaseUser: FirebaseTasteUser | null;
   statusMessage: string | null;
   onClearStatus: () => void;
+  onNotify?: (message: string) => void;
   onPlaySong: (song: Song, queue?: Song[], index?: number) => void;
   onTogglePlay: () => void;
   onNext: () => void;

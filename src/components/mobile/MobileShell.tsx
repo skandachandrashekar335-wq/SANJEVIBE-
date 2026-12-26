@@ -194,7 +194,7 @@ export function MobileShell(props: MobileShellProps) {
         </button>
 
         <div className="flex items-center gap-1">
-          <WhatsNewPopover currentVersion="1.8.0" />
+          <WhatsNewPopover currentVersion={__APP_VERSION__} />
           <button
             type="button"
             aria-label={
@@ -282,6 +282,7 @@ export function MobileShell(props: MobileShellProps) {
         {currentRoute.kind === "explore" && (
           <MobileExplore
             key={props.feedRevision}
+            feedRevision={props.feedRevision}
             sessionValid={Boolean(props.authDiagnostics?.sessionValid)}
             onBack={popRoute}
             onPlaySong={props.onPlaySong}
@@ -543,6 +544,7 @@ export function MobileShell(props: MobileShellProps) {
         <MobileNowPlaying
           playback={props.playback}
           isLiked={isCurrentLiked}
+          onNotify={props.onNotify}
           onClose={() => setNowPlayingOpen(false)}
           onTogglePlay={props.onTogglePlay}
           onNext={props.onNext}

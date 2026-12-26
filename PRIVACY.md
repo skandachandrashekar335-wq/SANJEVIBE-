@@ -13,7 +13,7 @@ SanjeVibe communicates strictly with the following external endpoints:
 
 ## Local Credential & Data Storage
 
-- **YouTube Music Session Cookies:** Stored strictly inside your operating system's secure credential store (**macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** via `keyring`). On Android, plaintext fallback is disabled until the native Android Keystore bridge ships. Cookie values are **never** logged, never exposed to frontend `localStorage`, and never transmitted anywhere other than YouTube Music InnerTube.
+- **YouTube Music Session Cookies:** Stored strictly inside your operating system's secure credential store (**macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** via `keyring`). On Android (where desktop `keyring` is unavailable), sessions are stored strictly in an app-private `0600` sandbox file (`.ytmusic_session.json`) with `android:allowBackup="false"`. Cookie values are **never** logged, never exposed to frontend `localStorage`, and never transmitted anywhere other than YouTube / YouTube Music InnerTube.
 - **Library, Playlists, Downloads & Settings:** Stored locally on your device inside SQLite (`~/Library/Application Support/com.sanjevibe.app` on macOS, `%APPDATA%\com.sanjevibe.app` on Windows).
 - **Diagnostics:** `Settings → YouTube Music Session Diagnostics` displays **cookie key names and item counts only** — never secret values.
 

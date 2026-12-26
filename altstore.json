@@ -16,10 +16,10 @@
       "tintColor": "269FD6",
       "versions": [
         {
-          "version": "1.8.0",
+          "version": "1.8.1",
           "date": "2026-12-26",
-          "localizedDescription": "v1.8.0: Dual-graph YouTube Mix engine fusing main YouTube WEB (RD<seed> + RDMM My Mix) with WEB_REMIX (RDAMVM + Related) and local transitions, instant named Mix - <Seed> endless queue on 1-song play preserving Tier 1 manual queue, 2026 lockupViewModel/playlistPanelVideoRenderer parser, official Visualizer/Lyric Video allowlist with artist-aware dedupe and movie/artist interleaving, personalized MobileExplore + Android onResume catch-up sync, and Sync & Mix Diagnostics.",
-          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.0/SanjeVibe-v1.8.0-ios-unsigned.ipa",
+          "localizedDescription": "v1.8.1: Consolidates PR #2 feed/Mix/CI fixes with critical AutoPlay retry-hang fix, manual queue head invalidation & previous-track context return, logout taste_profile/search_cache isolation, Explore epoch guards, AutoPlayDiagnostics observability, single-source __APP_VERSION__, React.lazy code splitting (1.28 MB -> 456 kB entry chunk), mobile action toast feedback, and loopback test Keychain isolation.",
+          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.1/SanjeVibe-v1.8.1-ios-unsigned.ipa",
           "size": 7656066
         }
       ]

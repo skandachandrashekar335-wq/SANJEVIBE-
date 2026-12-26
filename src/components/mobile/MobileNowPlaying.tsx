@@ -36,6 +36,7 @@ import { formatTime } from "./types";
 interface MobileNowPlayingProps {
   playback: PlaybackStateEvent;
   isLiked: boolean;
+  onNotify?: (message: string) => void;
   onClose: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -52,6 +53,7 @@ interface MobileNowPlayingProps {
 export function MobileNowPlaying({
   playback,
   isLiked,
+  onNotify,
   onClose,
   onTogglePlay,
   onNext,
@@ -183,7 +185,17 @@ export function MobileNowPlaying({
             <button
               type="button"
               aria-label="Download track"
-              onClick={() => void sanjeVibeApi.downloadTrack(track)}
+              onClick={() => {
+                onNotify?.(`Downloading "${track.title}" offline…`);
+                void sanjeVibeApi
+                  .downloadTrack(track)
+                  .then(() => onNotify?.(`Saved "${track.title}" offline.`))
+                  .catch((e: unknown) =>
+                    onNotify?.(
+                      e instanceof Error ? e.message : "Download failed."
+                    )
+                  );
+              }}
               className="flex h-11 w-11 items-center justify-center rounded-full text-[#94A3B8]"
             >
               <ArrowDownCircle className="h-5 w-5" />
@@ -191,7 +203,16 @@ export function MobileNowPlaying({
             <button
               type="button"
               aria-label="More like this"
-              onClick={() => void sanjeVibeApi.moreLikeThis(track).catch(() => {})}
+              onClick={() =>
+                void sanjeVibeApi
+                  .moreLikeThis(track)
+                  .then(() => onNotify?.(`Will recommend more like "${track.title}".`))
+                  .catch((e: unknown) =>
+                    onNotify?.(
+                      e instanceof Error ? e.message : "Could not update taste."
+                    )
+                  )
+              }
               className="flex h-10 w-10 items-center justify-center rounded-full text-[#94A3B8] hover:text-[#22C55E]"
             >
               <Sparkles className="h-4 w-4" />
@@ -199,7 +220,16 @@ export function MobileNowPlaying({
             <button
               type="button"
               aria-label="Not interested"
-              onClick={() => void sanjeVibeApi.setDisliked(track, true).catch(() => {})}
+              onClick={() =>
+                void sanjeVibeApi
+                  .setDisliked(track, true)
+                  .then(() => onNotify?.(`Excluded "${track.title}" from recommendations.`))
+                  .catch((e: unknown) =>
+                    onNotify?.(
+                      e instanceof Error ? e.message : "Could not update preference."
+                    )
+                  )
+              }
               className="flex h-10 w-10 items-center justify-center rounded-full text-[#94A3B8] hover:text-[#EF4444]"
             >
               <ThumbsDown className="h-4 w-4" />
