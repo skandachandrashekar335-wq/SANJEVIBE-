@@ -105,7 +105,7 @@ export const SettingsView = memo(function SettingsView({
         />
         <div>
           <h2 className="font-display text-base font-semibold text-[#F1F2F5]">
-            SanjeVibe v1.0.0
+            SanjeVibe v{__APP_VERSION__}
           </h2>
           <p className="mt-0.5 text-sm text-[#9299A6]">
             Local-first Rust audio engine, privacy controls, and backup archives.
@@ -357,11 +357,14 @@ export const SettingsView = memo(function SettingsView({
                 <p className="mt-2 border-t border-[#272D38] pt-2 text-[11px] tabular-nums text-[#626B79]">
                   AutoPlay ({autoplayDiag.sourceLabel || "Mix"}): {autoplayDiag.finalCount} queued ·{" "}
                   {autoplayDiag.languageCoherencePct}% lang ·{" "}
+                  {autoplayDiag.uniqueArtists ?? 0} artists ·{" "}
+                  {autoplayDiag.crossoverCount ?? 0} crossover ·{" "}
                   {autoplayDiag.junkFiltered} junk ·{" "}
+                  {autoplayDiag.excludedCount ?? 0} excluded ·{" "}
                   {autoplayDiag.deduped} deduped (RD {autoplayDiag.webRdCount ?? 0}, radio{" "}
                   {autoplayDiag.radioCount}, related{" "}
                   {autoplayDiag.relatedCount}, RDMM {autoplayDiag.rdmmCount ?? 0}, transitions{" "}
-                  {autoplayDiag.transitionCount}) · Synced RDMM: {authDiagnostics.rdmmCount ?? 0}
+                  {autoplayDiag.transitionCount}) · {autoplayDiag.latencyMs ?? 0} ms · Synced RDMM: {authDiagnostics.rdmmCount ?? 0}
                 </p>
               )}
             </div>

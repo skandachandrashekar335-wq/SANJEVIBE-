@@ -225,6 +225,8 @@ export interface ExploreSyncPayload {
   sections: BrowseSection[];
   globalSections: BrowseSection[];
   hasPersonalization: boolean;
+  epoch?: number;
+  accountScope?: string;
 }
 
 export type RepeatMode = "off" | "all" | "one";
@@ -237,6 +239,11 @@ export interface AutoPlayDiagnostics {
   transitionCount: number;
   junkFiltered: number;
   deduped: number;
+  excludedCount?: number;
+  crossoverCount?: number;
+  uniqueArtists?: number;
+  latencyMs?: number;
+  languageDistribution?: Record<string, number>;
   languageCoherencePct: number;
   finalCount: number;
   sourceLabel?: string;

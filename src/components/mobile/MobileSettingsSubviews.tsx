@@ -413,7 +413,7 @@ export function MobilePrivacy({
             <div className="flex justify-between gap-3 tabular-nums">
               <span className="shrink-0 text-[#94A3B8]">AutoPlay Mix</span>
               <span className="truncate text-right text-[#F4F6F9]">
-                {autoplayDiag.sourceLabel || "Mix"} · {autoplayDiag.languageCoherencePct}% lang
+                {autoplayDiag.sourceLabel || "Mix"} · {autoplayDiag.languageCoherencePct}% lang · {autoplayDiag.uniqueArtists ?? 0} artists · {autoplayDiag.latencyMs ?? 0}ms
               </span>
             </div>
           )}
@@ -463,7 +463,7 @@ export function MobileAbout({ onBack }: { onBack: () => void }) {
         </span>
         <h3 className="text-[20px] font-bold text-[#F4F6F9]">SanjeVibe</h3>
         <p className="mt-1 text-[12px] tabular-nums text-[#94A3B8]">
-          Version 1.8.0 · Mobile
+          Version {__APP_VERSION__} · Mobile
         </p>
       </div>
 

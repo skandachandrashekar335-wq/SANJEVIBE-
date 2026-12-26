@@ -5,22 +5,35 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthModal } from "./components/AuthModal";
-import { CsvImportModal } from "./components/CsvImportModal";
-import { EngineerModeView } from "./components/EngineerModeView";
-import { LyricsDrawer } from "./components/LyricsDrawer";
-import { MixerPanel } from "./components/MixerPanel";
 import { PlayerBar } from "./components/PlayerBar";
 import {
   SearchBrowseView,
   type BrowseMode,
 } from "./components/SearchBrowseView";
-import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
-import { VinylDisplay } from "./components/VinylDisplay";
 import { WhatsNewPopover } from "./components/WhatsNewPopover";
 import { MobileShell } from "./components/mobile/MobileShell";
+
+const CsvImportModal = lazy(() =>
+  import("./components/CsvImportModal").then((m) => ({ default: m.CsvImportModal }))
+);
+const EngineerModeView = lazy(() =>
+  import("./components/EngineerModeView").then((m) => ({ default: m.EngineerModeView }))
+);
+const LyricsDrawer = lazy(() =>
+  import("./components/LyricsDrawer").then((m) => ({ default: m.LyricsDrawer }))
+);
+const MixerPanel = lazy(() =>
+  import("./components/MixerPanel").then((m) => ({ default: m.MixerPanel }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const VinylDisplay = lazy(() =>
+  import("./components/VinylDisplay").then((m) => ({ default: m.VinylDisplay }))
+);
 import {
   createDefaultDjControls,
   createDefaultEngineerParams,
@@ -166,6 +179,8 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const authCancelRef = useRef(0);
   const homeEpochRef = useRef(0);
+  const lastResumeSyncMsRef = useRef(0);
+  const lastResumeSessionValidRef = useRef<boolean | null>(null);
   const [feedRevision, setFeedRevision] = useState("guest:0");
   const applyHomePayload = useCallback(
     (payload: HomeSyncPayload) => {
@@ -521,6 +536,15 @@ export default function App() {
         .then((diag) => {
           if (epoch !== homeEpochRef.current) return;
           setAuthDiagnostics(diag);
+          const now = Date.now();
+          const authChanged =
+            lastResumeSessionValidRef.current !== null &&
+            lastResumeSessionValidRef.current !== diag.sessionValid;
+          lastResumeSessionValidRef.current = diag.sessionValid;
+          if (!authChanged && now - lastResumeSyncMsRef.current < 15_000) {
+            return;
+          }
+          lastResumeSyncMsRef.current = now;
           if (diag.sessionValid || homeEpochRef.current === 0) {
             void refreshTasteSelection(true);
           } else {
@@ -583,7 +607,7 @@ export default function App() {
     (name: string) => {
       void sanjeVibeApi.createPlaylist(name, []).then(() => refreshLibrary());
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -593,7 +617,7 @@ export default function App() {
         return refreshLibrary();
       });
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleRenamePlaylist = useCallback(
@@ -609,7 +633,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleRemoveFromPlaylist = useCallback(
@@ -625,7 +649,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleOpenExternalDisplay = useCallback(() => {
@@ -671,7 +695,7 @@ export default function App() {
     (song: Song) => {
       void sanjeVibeApi.toggleLike(song).then(() => refreshLibrary());
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleRemoveDownload = useCallback(
@@ -687,7 +711,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleDownloadOffline = useCallback(
@@ -1193,7 +1217,7 @@ export default function App() {
         void refreshLibrary();
       });
     },
-    [lastTasteSyncAt, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleResetAllSettings = useCallback(() => {
@@ -1233,11 +1257,13 @@ export default function App() {
 
   if (isVinylMode) {
     return (
-      <VinylDisplay
-        track={playback.track}
-        artworkUrl={playback.artworkUrl}
-        bpm={playback.bpm}
-      />
+      <Suspense fallback={<div className="h-screen w-screen bg-[#07080B]" />}>
+        <VinylDisplay
+          track={playback.track}
+          artworkUrl={playback.artworkUrl}
+          bpm={playback.bpm}
+        />
+      </Suspense>
     );
   }
 
@@ -1310,6 +1336,7 @@ export default function App() {
           firebaseUser={firebaseUser}
           statusMessage={statusMessage}
           onClearStatus={() => setStatusMessage(null)}
+          onNotify={(msg) => setStatusMessage(msg)}
           onPlaySong={(song, queue, index) => {
             if (queue && queue.length > 0) {
               handlePlaySongs(queue, index ?? Math.max(0, queue.indexOf(song)));
@@ -1381,13 +1408,15 @@ export default function App() {
           onResetAllSettings={handleResetAllSettings}
         />
         {csvImportOpen && (
-          <CsvImportModal
-            open={csvImportOpen}
-            onClose={() => setCsvImportOpen(false)}
-            onImported={() => {
-              void refreshLibrary();
-            }}
-          />
+          <Suspense fallback={null}>
+            <CsvImportModal
+              open={csvImportOpen}
+              onClose={() => setCsvImportOpen(false)}
+              onImported={() => {
+                void refreshLibrary();
+              }}
+            />
+          </Suspense>
         )}
         <AuthModal
           open={authModalOpen}
@@ -1522,7 +1551,7 @@ export default function App() {
                   className="w-full rounded-[5px] border border-[#272D38] bg-[#12151C] py-1.5 pr-3 pl-9 text-xs text-[#F1F2F5] placeholder-[#626B79] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#269FD6]"
                 />
               </form>
-              <WhatsNewPopover currentVersion="1.8.0" />
+              <WhatsNewPopover currentVersion={__APP_VERSION__} />
             </div>
           </header>
 
@@ -1542,92 +1571,98 @@ export default function App() {
           )}
 
           {activeTab === "engineer" && selectedPlaylistId === null ? (
-            <EngineerModeView
-              params={engineerParams}
-              djControls={djControls}
-              studioPresets={studioPresets}
-              activePresetId={playback.activePresetId}
-              hasPreviousNormalProfile={playback.hasPreviousNormalProfile}
-              playback={playback}
-              onChangeParams={handleEngineerParamsChange}
-              onChangeDj={handleDjChange}
-              onApplyPreset={handleApplyStudioPreset}
-              onSavePreset={(preset) => {
-                if (!isTauriRuntime()) return;
-                void sanjeVibeApi
-                  .saveStudioPreset(preset)
-                  .then(() => {
-                    setStatusMessage(`Saved Studio Preset "${preset.name}".`);
-                    return refreshAudioState();
-                  })
-                  .catch((e: unknown) =>
-                    setStatusMessage(e instanceof Error ? e.message : String(e))
-                  );
-              }}
-              onDeletePreset={(id) => {
-                if (!isTauriRuntime()) return;
-                void sanjeVibeApi
-                  .deleteStudioPreset(id)
-                  .then(() => refreshAudioState())
-                  .catch((e: unknown) =>
-                    setStatusMessage(e instanceof Error ? e.message : String(e))
-                  );
-              }}
-              onRevertToNormal={handleRevertToNormal}
-              onClose={() => setActiveTab(prevTab)}
-            />
+            <Suspense fallback={<div className="p-6 text-xs text-[#9299A6]">Loading Engineer Studio…</div>}>
+              <EngineerModeView
+                params={engineerParams}
+                djControls={djControls}
+                studioPresets={studioPresets}
+                activePresetId={playback.activePresetId}
+                hasPreviousNormalProfile={playback.hasPreviousNormalProfile}
+                playback={playback}
+                onChangeParams={handleEngineerParamsChange}
+                onChangeDj={handleDjChange}
+                onApplyPreset={handleApplyStudioPreset}
+                onSavePreset={(preset) => {
+                  if (!isTauriRuntime()) return;
+                  void sanjeVibeApi
+                    .saveStudioPreset(preset)
+                    .then(() => {
+                      setStatusMessage(`Saved Studio Preset "${preset.name}".`);
+                      return refreshAudioState();
+                    })
+                    .catch((e: unknown) =>
+                      setStatusMessage(e instanceof Error ? e.message : String(e))
+                    );
+                }}
+                onDeletePreset={(id) => {
+                  if (!isTauriRuntime()) return;
+                  void sanjeVibeApi
+                    .deleteStudioPreset(id)
+                    .then(() => refreshAudioState())
+                    .catch((e: unknown) =>
+                      setStatusMessage(e instanceof Error ? e.message : String(e))
+                    );
+                }}
+                onRevertToNormal={handleRevertToNormal}
+                onClose={() => setActiveTab(prevTab)}
+              />
+            </Suspense>
           ) : (activeTab === "mixer" ||
               activeTab === "modes" ||
               activeTab === "automix") &&
             selectedPlaylistId === null ? (
-            <MixerPanel
-              section={activeTab}
-              config={mixerConfig}
-              engineerParams={engineerParams}
-              presets={presets}
-              studioPresets={studioPresets}
-              activePresetId={playback.activePresetId}
-              hasPreviousNormalProfile={playback.hasPreviousNormalProfile}
-              playback={playback}
-              onChangeConfig={handleMixerChange}
-              onChangeEngineerParams={handleEngineerParamsChange}
-              onSavePreset={(cfg) => {
-                setMixerConfig(cfg);
-                if (isTauriRuntime()) {
-                  void sanjeVibeApi
-                    .saveMixerPreset(cfg)
-                    .then(() => refreshLibrary());
-                }
-              }}
-              onDeletePreset={(name) => {
-                if (isTauriRuntime()) {
-                  void sanjeVibeApi
-                    .deleteMixerPreset(name)
-                    .then(() => refreshLibrary());
-                }
-              }}
-              onApplyStudioPreset={handleApplyStudioPreset}
-              onRevertToNormal={handleRevertToNormal}
-              onOpenEngineerMode={openEngineerMode}
-            />
+            <Suspense fallback={<div className="p-6 text-xs text-[#9299A6]">Loading audio controls…</div>}>
+              <MixerPanel
+                section={activeTab}
+                config={mixerConfig}
+                engineerParams={engineerParams}
+                presets={presets}
+                studioPresets={studioPresets}
+                activePresetId={playback.activePresetId}
+                hasPreviousNormalProfile={playback.hasPreviousNormalProfile}
+                playback={playback}
+                onChangeConfig={handleMixerChange}
+                onChangeEngineerParams={handleEngineerParamsChange}
+                onSavePreset={(cfg) => {
+                  setMixerConfig(cfg);
+                  if (isTauriRuntime()) {
+                    void sanjeVibeApi
+                      .saveMixerPreset(cfg)
+                      .then(() => refreshLibrary());
+                  }
+                }}
+                onDeletePreset={(name) => {
+                  if (isTauriRuntime()) {
+                    void sanjeVibeApi
+                      .deleteMixerPreset(name)
+                      .then(() => refreshLibrary());
+                  }
+                }}
+                onApplyStudioPreset={handleApplyStudioPreset}
+                onRevertToNormal={handleRevertToNormal}
+                onOpenEngineerMode={openEngineerMode}
+              />
+            </Suspense>
           ) : activeTab === "settings" && selectedPlaylistId === null ? (
-            <SettingsView
-              authState={authState}
-              authDiagnostics={authDiagnostics}
-              firebaseUser={firebaseUser}
-              lastTasteSyncAt={lastTasteSyncAt}
-              autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
-              trackCount={libraryTracks.length}
-              downloadCount={downloadStore.records.length || downloads.length}
-              playlistCount={playlists.length}
-              onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
-              onSaveBrandPageId={handleSaveBrandPageId}
-              onOpenAuthModal={handleOpenAuthModal}
-              onExportBackup={handleExportBackup}
-              onOpenEngineerMode={openEngineerMode}
-              onOpenExternalDisplay={handleOpenExternalDisplay}
-              onResetAllSettings={handleResetAllSettings}
-            />
+            <Suspense fallback={<div className="p-6 text-xs text-[#9299A6]">Loading settings…</div>}>
+              <SettingsView
+                authState={authState}
+                authDiagnostics={authDiagnostics}
+                firebaseUser={firebaseUser}
+                lastTasteSyncAt={lastTasteSyncAt}
+                autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
+                trackCount={libraryTracks.length}
+                downloadCount={downloadStore.records.length || downloads.length}
+                playlistCount={playlists.length}
+                onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
+                onSaveBrandPageId={handleSaveBrandPageId}
+                onOpenAuthModal={handleOpenAuthModal}
+                onExportBackup={handleExportBackup}
+                onOpenEngineerMode={openEngineerMode}
+                onOpenExternalDisplay={handleOpenExternalDisplay}
+                onResetAllSettings={handleResetAllSettings}
+              />
+            </Suspense>
           ) : (
             <SearchBrowseView
               mode={browseMode}
@@ -1687,35 +1722,41 @@ export default function App() {
         </div>
 
         {lyricsOpen && (
-          <LyricsDrawer
-            song={playback.track}
-            upNextSong={
-              playback.manualQueue[0] ??
-              playback.queue[playback.queueIndex + 1] ??
-              null
-            }
-            audioMode={playback.audioMode}
-            bpm={playback.bpm}
-            onSeek={handleSeek}
-            onToggleDownload={handleDownloadOffline}
-            onOpenQueue={() => {
-              setSelectedPlaylistId(null);
-              setActiveTab("queue");
-            }}
-            onClose={handleCloseLyrics}
-          />
+          <Suspense fallback={null}>
+            <LyricsDrawer
+              song={playback.track}
+              upNextSong={
+                playback.manualQueue[0] ??
+                playback.queue[playback.queueIndex + 1] ??
+                null
+              }
+              audioMode={playback.audioMode}
+              bpm={playback.bpm}
+              onSeek={handleSeek}
+              onToggleDownload={handleDownloadOffline}
+              onOpenQueue={() => {
+                setSelectedPlaylistId(null);
+                setActiveTab("queue");
+              }}
+              onClose={handleCloseLyrics}
+            />
+          </Suspense>
         )}
       </div>
 
-      <CsvImportModal
-        open={csvImportOpen}
-        onClose={() => setCsvImportOpen(false)}
-        onImported={(playlistId, summary) => {
-          setStatusMessage(summary);
-          setSelectedPlaylistId(playlistId);
-          void refreshLibrary();
-        }}
-      />
+      {csvImportOpen && (
+        <Suspense fallback={null}>
+          <CsvImportModal
+            open={csvImportOpen}
+            onClose={() => setCsvImportOpen(false)}
+            onImported={(playlistId, summary) => {
+              setStatusMessage(summary);
+              setSelectedPlaylistId(playlistId);
+              void refreshLibrary();
+            }}
+          />
+        </Suspense>
+      )}
 
       <PlayerBar
         playback={playback}
