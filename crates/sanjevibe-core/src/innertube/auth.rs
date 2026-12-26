@@ -7,6 +7,19 @@ const KEYRING_SERVICE: &str = "com.sanjevibe.app";
 #[cfg(all(not(test), not(target_os = "android")))]
 const KEYRING_ACCOUNT: &str = "ytmusic-innertube-auth";
 
+#[cfg(all(not(test), not(target_os = "android")))]
+static KEYCHAIN_DISABLED_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables OS Keychain access during loopback integration tests so tests never read,
+/// overwrite, or block on the host machine's real credential store.
+pub fn set_keychain_disabled_for_tests(disabled: bool) {
+    #[cfg(all(not(test), not(target_os = "android")))]
+    KEYCHAIN_DISABLED_FOR_TESTS.store(disabled, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(any(test, target_os = "android"))]
+    let _ = disabled;
+}
+
 /// Extracts `SAPISID` (or `__Secure-3PAPISID` / `__Secure-1PAPISID`) from a raw cookie header.
 pub fn extract_sapisid(cookie_header: &str) -> Option<String> {
     let map = parse_cookies(cookie_header);
@@ -374,6 +387,9 @@ fn extract_video_id_from_url(url: &str) -> Option<String> {
 /// / Secret Service). Returns `Ok(())` on success or a descriptive error message on failure.
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn save_auth_to_keychain(state: &LocalAuthState) -> std::result::Result<(), String> {
+    if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Keychain disabled during tests".to_string());
+    }
     let json = serde_json::to_string(state).map_err(|e| format!("Keychain serialize failed: {e}"))?;
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| format!("Keychain entry error: {e}"))?;
@@ -385,8 +401,7 @@ pub fn save_auth_to_keychain(state: &LocalAuthState) -> std::result::Result<(), 
 #[cfg(any(test, target_os = "android"))]
 pub fn save_auth_to_keychain(_state: &LocalAuthState) -> std::result::Result<(), String> {
     Err(if cfg!(target_os = "android") {
-        "Android Keystore bridge is planned for v1.1.0; session cookies are not saved in plaintext."
-            .to_string()
+        "Android uses app-private 0600 session storage.".to_string()
     } else {
         "Keychain disabled during unit tests".to_string()
     })
@@ -395,6 +410,9 @@ pub fn save_auth_to_keychain(_state: &LocalAuthState) -> std::result::Result<(),
 /// Loads `LocalAuthState` from the OS keychain if available.
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn load_auth_from_keychain() -> std::result::Result<Option<LocalAuthState>, String> {
+    if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| format!("Keychain entry error: {e}"))?;
     match entry.get_password() {
@@ -414,6 +432,9 @@ pub fn load_auth_from_keychain() -> std::result::Result<Option<LocalAuthState>, 
 /// Deletes `LocalAuthState` from the OS keychain.
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn clear_auth_from_keychain() {
+    if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
         let _ = entry.delete_credential();
     }

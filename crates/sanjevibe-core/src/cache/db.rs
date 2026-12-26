@@ -930,6 +930,14 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Removes only the cached remote/computed `taste_profile` row on sign-out so stale
+    /// account metadata cannot linger while user library, playlists, and local history stay intact.
+    pub fn clear_cached_taste_profile(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM taste_profile WHERE id = 1", [])?;
+        Ok(())
+    }
+
     /// Exports top `limit` artist/genre weights for optional non-secret cloud sync.
     pub fn export_compact_taste_weights(
         &self,

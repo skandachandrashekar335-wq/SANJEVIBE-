@@ -1031,6 +1031,8 @@ pub fn build_personalized_explore(
         sections,
         global_sections,
         has_personalization,
+        epoch: 0,
+        account_scope: String::new(),
     }
 }
 

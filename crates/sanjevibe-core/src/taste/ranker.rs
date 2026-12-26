@@ -23,6 +23,16 @@ pub struct AutoPlayDiagnostics {
     pub transition_count: usize,
     pub junk_filtered: usize,
     pub deduped: usize,
+    #[serde(default)]
+    pub excluded_count: usize,
+    #[serde(default)]
+    pub crossover_count: usize,
+    #[serde(default)]
+    pub unique_artists: usize,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub language_distribution: std::collections::BTreeMap<String, usize>,
     pub language_coherence_pct: u8,
     pub final_count: usize,
     #[serde(default)]
@@ -174,10 +184,12 @@ pub fn fuse_dual_graph_mix(
     let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if blocked_ids.contains(&s.id) || snapshot.hard_blocked_ids.contains(&s.id) {
+                diag.excluded_count += 1;
                 continue;
             }
             let artist_lower = s.artist.to_lowercase();
             if excl_lower.iter().any(|e| !e.is_empty() && artist_lower.contains(e)) {
+                diag.excluded_count += 1;
                 continue;
             }
             if is_autoplay_junk(&s) {
@@ -241,6 +253,7 @@ pub fn fuse_dual_graph_mix(
             && (slot_num - 5).is_multiple_of(6)
         {
             let (_, pick) = crossover_pool.remove(0);
+            diag.crossover_count += 1;
             recent_movies.push(extract_movie_or_album_tag(&pick.title));
             recent_artists.push(primary_artist_key(&pick));
             final_list.push(pick);
@@ -309,6 +322,19 @@ pub fn fuse_dual_graph_mix(
         final_list.push(chosen);
     }
 
+    let mut unique_artist_set: HashSet<String> = HashSet::new();
+    for s in &final_list {
+        let a = primary_artist_key(s);
+        if !a.is_empty() {
+            unique_artist_set.insert(a);
+        }
+        let l = detect_track_language(&s.title, &s.artist);
+        *diag
+            .language_distribution
+            .entry(l.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+    diag.unique_artists = unique_artist_set.len();
     if !final_list.is_empty() && seed_lang != TrackLanguage::Unknown {
         let coherent = final_list
             .iter()
@@ -405,6 +431,9 @@ mod tests {
         );
         assert_eq!(diag.junk_filtered, 1);
         assert_eq!(diag.deduped, 1);
+        assert_eq!(diag.excluded_count, 1);
+        assert!(diag.unique_artists >= 2);
+        assert!(!diag.language_distribution.is_empty());
         assert!(diag.language_coherence_pct >= 75);
         assert!(!ranked.iter().any(|s| s.id == "d1"));
         assert!(!ranked.iter().any(|s| s.id == "j1"));

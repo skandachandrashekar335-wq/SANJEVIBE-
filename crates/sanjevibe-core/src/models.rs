@@ -700,6 +700,10 @@ pub struct ExploreSyncPayload {
     pub global_sections: Vec<BrowseSection>,
     #[serde(default)]
     pub has_personalization: bool,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub account_scope: String,
 }
 
 /// Full taste-synced Home response combining the hero card, ranked shelves, and auth diagnostics.

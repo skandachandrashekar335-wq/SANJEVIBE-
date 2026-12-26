@@ -140,8 +140,9 @@ impl InnerTubeClient {
     }
 
     /// Overrides the YouTube Music InnerTube base URL (e.g. `http://127.0.0.1:PORT/youtubei/v1`)
-    /// strictly for automated loopback integration tests.
+    /// strictly for automated loopback integration tests and isolates tests from host Keychain.
     pub async fn set_api_base_url_for_tests(&self, base_url: Option<String>) {
+        crate::innertube::auth::set_keychain_disabled_for_tests(base_url.is_some());
         *self.api_base_override.write().await = base_url;
     }
 
@@ -182,6 +183,7 @@ impl InnerTubeClient {
         // stream playback isolation is strictly preserved!
         *self.last_visitor_data.write().await = None;
         self.own_visitors.write().await.remove("WEB_REMIX");
+        self.search_cache.write().await.clear();
         self.cookie_backoff.lock().await.record_success();
     }
 
@@ -268,10 +270,11 @@ impl InnerTubeClient {
                 "context": self.build_context(&WEB_REMIX, false, None, None).await,
                 "input": query,
             });
+            let api_base = self.ytmusic_api_base().await;
             if let Ok(json) = self
                 .post_innertube(
                     &WEB_REMIX,
-                    &format!("{API_URL_YOUTUBE_MUSIC}/music/get_search_suggestions"),
+                    &format!("{api_base}/music/get_search_suggestions"),
                     body,
                     false,
                 )
@@ -491,9 +494,13 @@ impl InnerTubeClient {
             "videoId": video_id,
             "playlistId": radio_id,
         });
-        let json = self
-            .post_innertube(&WEB_REMIX, &format!("{API_URL_YOUTUBE_MUSIC}/next"), body, true)
-            .await?;
+        let api_base = self.ytmusic_api_base().await;
+        let json = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.post_innertube(&WEB_REMIX, &format!("{api_base}/next"), body, true),
+        )
+        .await
+        .map_err(|_| CoreError::NotFound("radio_mix timed out".into()))??;
         Ok(parse_songs(&json)
             .into_iter()
             .filter(|s| s.duration == 0 || s.duration <= 12 * 60)
@@ -720,10 +727,11 @@ impl InnerTubeClient {
             "videoId": video_id,
             "playlistId": rd_playlist,
         });
+        let web_base = self.youtube_web_api_base().await;
         let json = self
             .post_innertube(
                 &WEB,
-                &format!("{ORIGIN_YOUTUBE}/youtubei/v1/next"),
+                &format!("{web_base}/next"),
                 body,
                 has_login,
             )
@@ -1078,6 +1086,9 @@ impl InnerTubeClient {
     /// Attempts one silent `RotateCookies` call against Google's session rotation endpoint.
     /// Returns `true` only if new auth cookies were received and persisted.
     async fn try_silent_cookie_rotation(&self) -> bool {
+        if self.api_base_override.read().await.is_some() {
+            return false;
+        }
         let now = Instant::now();
         {
             let backoff = self.cookie_backoff.lock().await;
