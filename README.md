@@ -27,9 +27,9 @@ Cross-platform, ad-free YouTube Music client built on a single shared Rust core 
 
 Download the latest binaries from [GitHub Releases (`Latest`)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest).
 
-### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 18`)
+### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 19`)
 
-1. Download `SanjeVibe-v1.8.0-android.apk` from Releases.
+1. Download `SanjeVibe-v1.8.1-android.apk` from Releases.
 2. Open the downloaded file and allow **Install unknown apps** (`Allow from this source`) for your browser or file manager.
 3. If Google Play Protect prompts on sideload, tap **More details → Install anyway** (or **Install without scanning**).
 4. Releases are signed with the same persistent 2048-bit RSA release keystore so future updates install in place without uninstalling.
@@ -38,7 +38,7 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### macOS (Apple Silicon `arm64` `.dmg`)
 
-1. Download `SanjeVibe_1.8.0_aarch64.dmg` and verify its SHA-256 hash below.
+1. Download `SanjeVibe_1.8.1_aarch64.dmg` and verify its SHA-256 hash below.
 2. Open the `.dmg` and drag **SanjeVibe.app** into `/Applications`.
 3. Current free-tier releases are ad-hoc signed rather than Apple Developer ID notarized. On first launch, either:
    - Open **System Settings › Privacy & Security** and click **Open Anyway**, or
@@ -50,13 +50,13 @@ Download the latest binaries from [GitHub Releases (`Latest`)](https://github.co
 
 ### Windows (`x64` `.msi` / `.exe`)
 
-1. Download `SanjeVibe_1.8.0_x64-setup.exe` (NSIS) or `SanjeVibe_1.8.0_x64_en-US.msi`.
+1. Download `SanjeVibe_1.8.1_x64-setup.exe` (NSIS) or `SanjeVibe_1.8.1_x64_en-US.msi`.
 2. If Windows SmartScreen appears on an unsigned installer, click **More info → Run anyway**.
 3. Windows installers are built and verified natively on `windows-latest` CI via `cargo test --workspace` and headless `sanjevibe-desktop.exe --self-check`.
 
 ### iOS (unsigned `.ipa`, experimental)
 
-1. Sideload `SanjeVibe-v1.8.0-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
+1. Sideload `SanjeVibe-v1.8.1-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
 2. See [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) for platform caveats.
 
 ### Verify Downloads (SHA-256)
@@ -68,7 +68,7 @@ Download `SHA256SUMS.txt` alongside your installer into the same folder, then ve
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 # Windows (PowerShell)
-Get-FileHash .\SanjeVibe_1.8.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\SanjeVibe_1.8.1_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
@@ -88,7 +88,7 @@ No manual cookie copying is required in normal usage. The app also runs complete
 
 ## Why Rust Drives SanjeVibe
 
-All core streaming, caching, DSP, artwork, `svthumb://` disk caching, taste scoring, AutoPlay fusion, auth classification, EQ curve evaluation, queue/search helpers, IPC parameter sanitization, and CSV/release parsing live in `crates/sanjevibe-core`, leaving React/TypeScript strictly as a thin view layer over Tauri v2 IPC. Across tracked `.rs` / `.ts(x)` / `.py` / `.css` / `.sh` / `.html` source files (excluding docs, images, lockfiles, and manifests), the codebase split is **Rust 58.7% (895,338 B) / TypeScript 39.0% (594,728 B) / Python + CSS + Shell + HTML 2.3% (34,683 B)**.
+All core streaming, caching, DSP, artwork, `svthumb://` disk caching, taste scoring, AutoPlay fusion, auth classification, EQ curve evaluation, queue/search helpers, IPC parameter sanitization, and CSV/release parsing live in `crates/sanjevibe-core`, leaving React/TypeScript strictly as a thin view layer over Tauri v2 IPC. Across tracked `.rs` / `.ts(x)` / `.py` / `.css` / `.sh` / `.html` source files (excluding docs, images, lockfiles, and manifests), the codebase split is **Rust 58.7% (908,208 B) / TypeScript 38.9% (601,377 B) / Python + CSS + Shell + HTML 2.5% (38,130 B)**.
 
 ---
 
@@ -149,6 +149,10 @@ Android APKs and iOS `.ipa` archives build cleanly via GitHub Actions (`.github/
 - [CHANGELOG.md](CHANGELOG.md) — release history
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Rust core and Tauri bridge design
 - [docs/youtube-algorithm-study.md](docs/youtube-algorithm-study.md) — sanitized YouTube Mix & Watch-Next study
+- [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) — automated and device verification matrix
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — measured bundle and RAM benchmarks
+- [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) — current platform limitations and pending hardware checks
+- [docs/RELEASE_AUDIT_v1.8.1.md](docs/RELEASE_AUDIT_v1.8.1.md) — v1.8.1 release readiness audit
 - [docs/INSTALL-MAC.md](docs/INSTALL-MAC.md) — macOS Gatekeeper guide
 - [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) — sideload & distribution notes
 - [PRIVACY.md](PRIVACY.md) — local storage and optional Firebase scope

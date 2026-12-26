@@ -22,7 +22,7 @@ SanjeVibe splits UI, OS integration, and audio/data logic into three layers:
 All authenticated YouTube Music InnerTube requests (`FEmusic_home`, `FEmusic_explore`, `FEmusic_history`, `FEmusic_liked_playlists`, `VLLM`, `search`, and `WEB_REMIX` `/next` radio) share `InnerTubeClient::post_innertube_with_visitor` in `crates/sanjevibe-core/src/innertube/mod.rs`.
 
 - **Session import (`import_ytmusic_session`):** `parse_ytmusic_cookie_input()` in `crates/sanjevibe-core/src/innertube/auth.rs` accepts either a raw `Cookie` header or Netscape `cookies.txt` (including `#HttpOnly_` entries), restricts Netscape rows to `youtube.com` / `google.com`, and requires at least one of `SAPISID`, `__Secure-1PAPISID`, or `__Secure-3PAPISID`.
-- **Credential storage:** `save_auth_to_keychain()` / `load_auth_from_keychain()` / `clear_auth_from_keychain()` use `keyring` (macOS Keychain, Windows Credential Manager, Linux Secret Service). On `import_ytmusic_session()`, cookies are written only to the OS Keychain; if Keychain write fails, the call returns an error instead of falling back to plaintext SQLite. `get_auth_diagnostics()` exposes sorted cookie key names and item counts (`historyCount`, `likedSongsCount`, `likedPlaylistsCount`) only — never secret values.
+- **Credential storage:** `save_auth_to_keychain()` / `load_auth_from_keychain()` / `clear_auth_from_keychain()` use `keyring` (macOS Keychain, Windows Credential Manager, Linux Secret Service), falling back to an atomic `0600` app-private `.ytmusic_session.json` file on platforms without a desktop keyring daemon (e.g., Android with `android:allowBackup="false"`). `get_auth_diagnostics()` exposes sorted cookie key names and item counts (`historyCount`, `likedSongsCount`, `likedPlaylistsCount`, `rdmmCount`) only — never secret values. `clear_auth()` purges the cached `taste_profile` row and `search_cache` while keeping local playlists, likes, and downloads intact.
 - **Authorization header (`crates/sanjevibe-core/src/innertube/client.rs`):** Computes all three SHA-1 variants in one header:
   - `SAPISIDHASH <unix_ts>_<sha1>`
   - `SAPISID1PHASH <unix_ts>_<sha1>`
@@ -88,10 +88,12 @@ Managed by `LibraryDb` in `crates/sanjevibe-core/src/cache/db.rs` (WAL mode, for
   3. Else clear `active_manual_track` and advance `index + 1` in `items`.
   4. Else if `repeat_mode == RepeatMode::All`: wrap `index` to `0`.
   5. Else if `autoplay_similar_songs == true`: trigger `spawn_autoplay_find_and_play()`.
-- **AutoPlay pre-fetch & fallback:**
-  - Single-track plays (`play_song`) and queue positions with `<= 2` remaining tracks (while `repeat_mode == RepeatMode::Off`) immediately call `innertube.up_next_mix()` (`RDAMVM<id>` on `WEB_REMIX` with `WEB` `RD<id>` fallback).
-  - If the queue runs empty at track end with AutoPlay enabled, `autoplay_finding` flips to `true`, `/next` runs with a 10-second timeout, and if empty/timed out it falls back to `innertube.search_similar_tracks()`.
-  - `filter_autoplay_candidates()` (`crates/sanjevibe-core/src/taste/mod.rs`) deduplicates against `excluded_track_ids`, `excluded_artist_names`, active queue IDs, and a rolling 30-track `recent_played_ids` ring (`VecDeque`).
+- **AutoPlay pre-fetch & dual-graph Mix engine:**
+  - Single-track plays (`play_song`) immediately create a named `Mix - <Seed>` queue; any queue position with `<= 5` remaining tracks (`should_trigger_autoplay()`) while `repeat_mode == RepeatMode::Off` calls `innertube.up_next_dual_graph()` (`WEB` `RD<id>` + `RDMM` My Mix fused with `WEB_REMIX` `RDAMVM<id>` + `"Related"` tab + local SQLite transitions).
+  - Manual queue head changes (`remove_manual_queue_at(0)`, `move_manual_queue` involving index `0`) invalidate `next_prepared`, cancel scheduled AutoMix transitions, and re-prefetch immediately.
+  - `previous_track()` clears `active_manual_track` and returns to the active context cursor `items[index]` before stepping back.
+  - If the queue runs empty at track end with AutoPlay enabled, `autoplay_finding` flips to `true`, `/next` runs with a 10-second timeout, and if empty/timed out it falls back to `innertube.search_similar_tracks()` (and a language-safe retry query that executes the same load/analysis/prefetch path).
+  - `fuse_dual_graph_mix()` (`crates/sanjevibe-core/src/taste/ranker.rs`) applies junk filtering (allowing official `Visualizer` / `Lyric Video`), artist-aware canonical dedupe, movie/album + artist interleaving, controlled ~1-in-6 multi-language `RDMM` crossover only when user history spans >= 2 languages, and populates `AutoPlayDiagnostics` (`excluded_count`, `crossover_count`, `unique_artists`, `latency_ms`, `language_distribution`).
 
 ## Taste-Synced Home & Explore Pipeline
 

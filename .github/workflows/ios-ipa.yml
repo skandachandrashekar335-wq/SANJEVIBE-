@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.8.0"
+        default: "v1.8.1"
         type: string
 
 permissions:
@@ -85,7 +85,7 @@ jobs:
             cp -R "$APP" /tmp/ipa/Payload/
             (cd /tmp/ipa && zip -r "${GITHUB_WORKSPACE}/artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" Payload)
           fi
-          unzip -l "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" | grep -E "Payload/.*\.app/(Info\.plist|sanjevibe)"
+          unzip -l "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" | grep -Ei "Payload/.*\.app/(Info\.plist|SanjeVibe)$"
           ls -lh "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa"
       - name: Check out packaging tools
         uses: actions/checkout@v4
