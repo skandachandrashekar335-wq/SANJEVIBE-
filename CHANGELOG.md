@@ -2,6 +2,19 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.8.0] - 2026-12-26
+
+### Added
+- **Dual-Graph YouTube Mix Engine (`crates/sanjevibe-core/src/innertube/`, `taste/`):** Fuses main YouTube `WEB` (`RD<seed>` + `RDMM` My Mix via `youtubei/v1/next`) with `WEB_REMIX` (`RDAMVM<seed>` + `"Related"` tab) and local listening transitions, keeping `VISIONOS` / `ANDROID_VR` / `IOS` stream clients strictly isolated (`login_supported: false`, `own_visitor_id: true`). Includes read-only structural study notes in `docs/youtube-algorithm-study.md`.
+- **2026 Watch-Next Parser & Content Rules (`parser.rs`, `filter.rs`, `ranker.rs`):** Added `parse_youtube_web_mix` supporting `playlistPanelVideoRenderer`, `compactVideoRenderer`, and `lockupViewModel`; allowed official `Visualizer`, `Lyric Video`, `Video with Lyrics`, and `From "<Movie>"` releases while blocking spam (including `interview`); switched to artist-aware canonical deduplication; interleaved same-movie/album and artist tracks with gaps; and added controlled ~1-in-6 multi-language `RDMM` crossover when synced history spans multiple languages.
+- **Instant Named `Mix - <Seed>` Queue Across Desktop & Mobile:** Playing any single song immediately initializes a named `Mix - <Seed>` / `"Personalized mix made for your taste"` queue and refills endlessly when remaining tracks drop to `<= 5`, keeping Tier 1 `manual_queue` strictly pinned ahead of Tier 2 AutoPlay. Surfaced the unified mix header in both `SearchBrowseView.tsx` and `MobileNowPlaying.tsx`.
+- **Personalized Home `RDMM` Shelf, Explore Shelves & Diagnostics:** `sync_home_taste` now fetches `RDMM`, seeds Day-1 events with `RDMM`, adds `Your YouTube My Mix (RDMM)`, computes `explore_shelves` / `top_languages`, and exposes `rdmmCount` / `webRdCount` / `sourceLabel`. Added **Sync & Mix Diagnostics** in `MobileSettingsSubviews.tsx` and expanded AutoPlay diagnostics in `SettingsView.tsx`.
+
+### Fixed
+- **Authenticated `WEB` Mix Requests (`innertube/client.rs`):** Enabled `WEB.login_supported = true` so signed-in `RD<seed>` and `RDMM` requests send `Cookie` / `SAPISIDHASH` instead of dropping auth headers.
+- **Android Static Explore & Post-Login Refresh (`MobileHome.tsx`, `MobileShell.tsx`, `App.tsx`, `scripts/configure-android-release.py`):** Switched `MobileExplore` from raw unpersonalized `exploreFeed()` to `explorePersonalized()` re-fetching on `sessionValid` changes, and added an Android `onResume()` hook calling `window.__SANJEVIBE_ON_RESUME__` paired with `visibilitychange` reconciliation in `App.tsx`.
+- Bumped Android `versionCode` to `18` and version manifests to `1.8.0` (`117/117` Rust tests, `18/18` JS tests).
+
 ## [1.7.1] - 2026-12-26
 
 ### Added
