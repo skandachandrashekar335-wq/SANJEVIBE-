@@ -324,3 +324,22 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
     assert_ne!(account_scope_key(&auth_a), account_scope_key(&auth_b));
     assert_eq!(account_scope_key(&LocalAuthState::default()), "guest");
 }
+
+#[tokio::test]
+async fn reset_during_guest_fetch_cannot_repopulate_the_old_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = SanjeVibeCore::new_headless(dir.path()).unwrap();
+    let base = spawn_mock_innertube(Arc::new(Mutex::new(None)), Arc::new(Mutex::new(vec![])));
+    core.innertube.set_api_base_url_for_tests(Some(base)).await;
+    let pending = core.sync_home_taste();
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("unexpected synchronous fetch: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let epoch = core.current_home_epoch().await;
+    core.reset_taste_profile().await.unwrap();
+    assert!(core.current_home_epoch().await > epoch);
+    assert!(pending.await.unwrap_err().to_string().contains("superseded"));
+}

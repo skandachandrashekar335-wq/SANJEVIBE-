@@ -190,6 +190,7 @@ interface SearchBrowseViewProps {
   onNavigateSearch: () => void;
   onNavigateAutoMix: () => void;
   featuredSelection: FeaturedSelection | null;
+  feedRevision: string;
   homeSectionsSynced: BrowseSection[] | null;
   authDiagnostics: AuthDiagnostics | null;
   homeSyncing: boolean;
@@ -252,6 +253,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   onNavigateSearch,
   onNavigateAutoMix,
   featuredSelection,
+  feedRevision,
   homeSectionsSynced,
   authDiagnostics: _authDiagnostics,
   homeSyncing,
@@ -295,32 +297,29 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   const suppressSuggestionsRef = useRef(false);
   const liveSearchTimerRef = useRef<number | null>(null);
 
-  const cacheKey = `${_authDiagnostics?.sessionValid ? _authDiagnostics.accountLabel || "auth" : "guest"}:${mode}`;
+  const cacheKey = `${feedRevision}:${mode}`;
+  const syncedHome = mode === "home" ? homeSectionsSynced : null;
 
-  // Reflect live full-Home taste sync updates immediately without waiting for TTL cache
   useEffect(() => {
-    if (homeSectionsSynced && homeSectionsSynced.length > 0) {
-      feedCache.set(cacheKey, {
-        sections: homeSectionsSynced,
-        fetchedAt: Date.now(),
-      });
-      if (mode === "home") {
-        setSections(homeSectionsSynced);
-        setLoading(false);
-      }
-    }
-  }, [homeSectionsSynced, mode, cacheKey]);
+    // Retain only the current sync's Home and Explore entries.
+    feedCache.clear();
+  }, [feedRevision]);
 
   useEffect(() => {
     setOpenPage(null);
+    setSections([]);
+    setExploreCategories([]);
+    setExploreGlobalSections([]);
+    setExploreHasPersonalization(false);
+    setShowGlobalExplore(false);
     setError(null);
     if (mode !== "home" && mode !== "explore") {
       setLoading(false);
       return;
     }
 
-    if (mode === "home" && homeSectionsSynced && homeSectionsSynced.length > 0) {
-      setSections(homeSectionsSynced);
+    if (syncedHome?.length) {
+      setSections(syncedHome);
       setLoading(false);
       return;
     }
@@ -347,6 +346,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .explorePersonalized()
         .then((res) => {
+          if (cancelled) return;
           feedCache.set(cacheKey, {
             sections: res.sections,
             categories: res.categories,
@@ -373,10 +373,9 @@ export const SearchBrowseView = memo(function SearchBrowseView({
       sanjeVibeApi
         .homeFeed()
         .then((res) => {
+          if (cancelled) return;
           feedCache.set(cacheKey, { sections: res, fetchedAt: Date.now() });
-          if (!cancelled && (!homeSectionsSynced || homeSectionsSynced.length === 0)) {
-            setSections(res);
-          }
+          setSections(res);
         })
         .catch((e: unknown) => {
           if (!cancelled && !cached) {
@@ -390,7 +389,7 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     return () => {
       cancelled = true;
     };
-  }, [mode]);
+  }, [mode, cacheKey, syncedHome]);
 
   const recordRecentSearch = (term: string) => {
     const clean = term.trim();

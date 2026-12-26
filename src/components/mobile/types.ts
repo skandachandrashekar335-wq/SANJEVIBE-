@@ -57,6 +57,7 @@ export interface MobileShellProps {
   playlists: PlaylistRecord[];
   featuredSelection: FeaturedSelection | null;
   tasteProfile: TasteProfile | null;
+  feedRevision: string;
   homeSections: BrowseSection[];
   homeLoading: boolean;
   onRefreshHomeTaste: () => void;

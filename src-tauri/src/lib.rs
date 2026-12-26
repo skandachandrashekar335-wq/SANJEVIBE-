@@ -263,8 +263,9 @@ async fn set_auth_state(
 }
 
 #[tauri::command]
-async fn clear_auth_state(state: State<'_, AppState>) -> Result<(), String> {
-    state.core.clear_auth().await.map_err(map_err)
+async fn clear_auth_state(state: State<'_, AppState>) -> Result<u64, String> {
+    state.core.clear_auth().await.map_err(map_err)?;
+    Ok(state.core.current_home_epoch().await)
 }
 
 /// Extracts cookies across `music.youtube.com`, `www.google.com`, and `google.com` so secure /
@@ -411,8 +412,11 @@ async fn complete_google_signin(
         state.core.set_auth(auth.clone()).await.map_err(map_err)?;
         let _ = app.emit(AUTH_EVENT_NAME, &auth);
         let sync_core = state.core.clone();
+        let sync_app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = sync_core.sync_home_taste().await;
+            if let Ok(payload) = sync_core.sync_home_taste().await {
+                let _ = sync_app.emit(HOME_EVENT_NAME, &payload);
+            }
         });
         if let Some(w) = app.get_webview_window("google-signin") {
             let _ = w.close();

@@ -86,7 +86,7 @@ pub fn fuse_and_rank_autoplay(
 
 /// Dual-graph YouTube (`WEB` `RD<seed>` + `RDMM` My Mix) & YouTube Music (`WEB_REMIX` `RDAMVM`
 /// + `Related` tab) + local transition fusion engine calibrated against `docs/youtube-algorithm-study.md`:
-/// - `ExactYoutubeOrder`: preserves `RD<seed>` (or `RDAMVM` fallback) order verbatim minus dislikes.
+/// - `ExactYoutubeOrder`: preserves `RD<seed>` (or `RDAMVM` fallback) order after queue and user exclusions.
 /// - `AdaptiveTasteMix` / `BalancedMix`:
 ///   - Filters spam (`1 hour`, reactions, podcasts, karaoke, etc.) while keeping official
 ///     `Visualizer`, `Lyric Video`, `Video with Lyrics`, and `From "<Movie>"` releases.
@@ -130,6 +130,11 @@ pub fn fuse_dual_graph_mix(
         ..Default::default()
     };
 
+    let excl_lower: HashSet<String> = excluded_artists
+        .iter()
+        .map(|a| a.trim().to_lowercase())
+        .collect();
+
     if mode == RecommendationMode::ExactYoutubeOrder {
         let primary = if !web_rd_songs.is_empty() {
             web_rd_songs
@@ -143,6 +148,10 @@ pub fn fuse_dual_graph_mix(
                 s.id != seed_song.id
                     && !blocked_ids.contains(&s.id)
                     && !snapshot.hard_blocked_ids.contains(&s.id)
+                    && !recent_played_ids.contains(&s.id)
+                    && !excl_lower.iter().any(|artist| {
+                        !artist.is_empty() && s.artist.to_lowercase().contains(artist)
+                    })
                     && seen.insert(s.id.clone())
             })
             .take(limit)
@@ -154,11 +163,6 @@ pub fn fuse_dual_graph_mix(
 
     let seed_lang = detect_track_language(&seed_song.title, &seed_song.artist);
     let seed_movie = extract_movie_or_album_tag(&seed_song.title);
-    let excl_lower: HashSet<String> = excluded_artists
-        .iter()
-        .map(|a| a.trim().to_lowercase())
-        .collect();
-
     let mut seen_ids = HashSet::new();
     let mut seen_keys = HashSet::new();
     seen_ids.insert(seed_song.id.clone());
@@ -200,7 +204,10 @@ pub fn fuse_dual_graph_mix(
 
             let rank_prior = (source_base - (idx as f64) * rank_decay).max(0.0);
             let affinity = score_song_affinity(&s, snapshot);
-            if is_rdmm && is_cross_lang && allow_multilang_crossover {
+            if is_rdmm && is_cross_lang {
+                if !allow_multilang_crossover {
+                    continue;
+                }
                 crossover_pool.push((rank_prior + affinity * 0.6, s));
             } else {
                 let score = rank_prior + lang_bonus + affinity * 0.45;
@@ -240,12 +247,9 @@ pub fn fuse_dual_graph_mix(
             continue;
         }
 
+        // Never drain the remaining crossover pool into consecutive slots.
         if main_pool.is_empty() {
-            let (_, pick) = crossover_pool.remove(0);
-            recent_movies.push(extract_movie_or_album_tag(&pick.title));
-            recent_artists.push(primary_artist_key(&pick));
-            final_list.push(pick);
-            continue;
+            break;
         }
 
         let best_score = main_pool[0].0;
@@ -446,6 +450,43 @@ mod tests {
         assert_ne!(ranked[0].id, "a1");
         // Controlled crossover appears around slot 5 (index 4) when multilang history is true!
         assert_eq!(ranked[4].id, "en1");
+    }
+
+    #[test]
+    fn crossover_requires_history_and_cannot_fill_the_tail() {
+        let seed = song("seed", "தமிழ்", "Artist", 200);
+        let personal = vec![
+            song("x", "हिन्दी", "A", 200),
+            song("y", "संगीत", "B", 200),
+        ];
+        for allowed in [false, true] {
+            let main = (1..=4)
+                .map(|n| song(&n.to_string(), &format!("தமிழ் {n}"), &format!("Artist {n}"), 180))
+                .collect();
+            let (tracks, _) = fuse_dual_graph_mix(
+                main, vec![], vec![], personal.clone(), vec![], &seed,
+                RecommendationMode::AdaptiveTasteMix, &AdaptiveTasteSnapshot::default(),
+                &HashSet::new(), &HashSet::new(), &HashSet::new(), allowed, 20,
+            );
+            assert_eq!(tracks.len(), if allowed { 5 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn exact_order_refill_respects_queue_and_artist_exclusions() {
+        let (tracks, _) = fuse_dual_graph_mix(
+            vec![
+                song("queued", "Queued", "A", 200),
+                song("blocked", "Blocked", "B", 200),
+                song("first", "First", "C", 200),
+                song("second", "Second", "D", 200),
+            ],
+            vec![], vec![], vec![], vec![], &song("seed", "Seed", "E", 200),
+            RecommendationMode::ExactYoutubeOrder, &AdaptiveTasteSnapshot::default(),
+            &HashSet::new(), &HashSet::from(["queued".into()]),
+            &HashSet::from(["b".into()]), false, 20,
+        );
+        assert_eq!(tracks.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
     }
 
     #[test]
