@@ -145,7 +145,7 @@ async fn set_brand_account_page_id(
     page_id: Option<String>,
 ) -> Result<AuthDiagnostics, String> {
     let mut auth = state.core.innertube.auth_state().await;
-    auth.page_id = page_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    auth.page_id = sanjevibe_core::settings_schema::normalize_brand_page_id(page_id.as_deref());
     state.core.set_auth(auth).await.map_err(map_err)?;
     Ok(state.core.get_auth_diagnostics().await)
 }
@@ -567,7 +567,8 @@ async fn set_mixer_config(
     state: State<'_, AppState>,
     config: MixerConfig,
 ) -> Result<PlaybackStateEvent, String> {
-    let snap = state.core.set_mixer_config(config).await;
+    let clean = sanjevibe_core::settings_schema::sanitize_mixer_config(&config);
+    let snap = state.core.set_mixer_config(clean).await;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
@@ -640,7 +641,8 @@ async fn set_engineer_params(
     state: State<'_, AppState>,
     params: EngineerParams,
 ) -> Result<PlaybackStateEvent, String> {
-    let snap = state.core.set_engineer_params(params).await;
+    let clean = sanjevibe_core::settings_schema::sanitize_engineer_params(&params);
+    let snap = state.core.set_engineer_params(clean).await;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
@@ -663,14 +665,23 @@ async fn set_dj_deck_controls(
     bass_swap_enabled: Option<bool>,
     manual_active: Option<bool>,
 ) -> Result<PlaybackStateEvent, String> {
+    let clean = sanjevibe_core::settings_schema::sanitize_dj_controls(&DjDeckControls {
+        manual_active: manual_active.unwrap_or(false),
+        deck_a_gain,
+        deck_b_gain,
+        crossfade,
+        bass_swap_hz,
+        bass_swap_enabled: bass_swap_enabled.unwrap_or(true),
+        tempo_nudge,
+    });
     let snap = state
         .core
         .set_dj_deck_controls(
-            deck_a_gain,
-            deck_b_gain,
-            crossfade,
-            bass_swap_hz,
-            tempo_nudge,
+            clean.deck_a_gain,
+            clean.deck_b_gain,
+            clean.crossfade,
+            clean.bass_swap_hz,
+            clean.tempo_nudge,
             bass_swap_enabled,
             manual_active,
         )
