@@ -40,6 +40,8 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: npm run build
+      - run: node --experimental-strip-types --test src/lib/*.test.ts
+      - run: python3 scripts/configure-android-release.py --self-test
       - name: Run cargo-audit (advisory check)
         continue-on-error: true
         run: |
@@ -275,6 +277,9 @@ jobs:
           path: release-assets
           merge-multiple: true
       - name: Flatten release assets & generate SHA256SUMS.txt
+        id: assets
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -283,7 +288,11 @@ jobs:
           # Exclude CI-only test APK and emulator logs/screenshots from public release assets
           rm -f release-assets/*-x86_64-test.apk release-assets/emulator-api-*.png release-assets/crash-api-*.log release-assets/filtered-api-*.log
           if ls release-assets/SanjeVibe-v*-ios-unsigned.ipa >/dev/null 2>&1; then
-            cp altstore.json release-assets/altstore.json
+            python3 scripts/prepare-altstore.py release-assets "$RELEASE_TAG"
+            echo "ios=Unsigned IPA and AltStore feed included." >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::iOS build missing. Publishing Android, macOS and Windows only."
+            echo "ios=Unavailable for this release. No IPA or AltStore feed was generated." >> "$GITHUB_OUTPUT"
           fi
           cd release-assets
           rm -f SHA256SUMS.txt
@@ -313,5 +322,5 @@ jobs:
             - **macOS (`arm64` `.dmg`):** Unsigned/ad-hoc build — see [docs/INSTALL-MAC.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/INSTALL-MAC.md) (`System Settings → Privacy & Security → Open Anyway`).
             - **Windows (`x64` `.msi` / `.exe`):** Unsigned installer (click *More info → Run anyway* if SmartScreen prompts).
             - **Android (`.apk`, signed `v1`/`v2` release):** Signed with permanent release key (SHA-256 cert fingerprint: `38:C0:01:67:98:E0:14:D5:B4:E7:B0:99:EF:00:71:6A:A9:2D:07:F4:8C:CE:E3:13:AF:23:23:5F:E8:62:D8:C4`). If Google Play Protect prompts on sideload, tap **More details → Install anyway**.
-            - **iOS (unsigned `.ipa`, experimental for SideStore / AltStore):** Included when built cleanly on CI; see [docs/LEGAL_AND_STORE_NOTES.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/LEGAL_AND_STORE_NOTES.md) and `altstore.json`.
+            - **iOS (experimental)** — ${{ steps.assets.outputs.ios }}
             - **Checksums:** Verify downloads against `SHA256SUMS.txt`.

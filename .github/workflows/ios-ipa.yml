@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.8.0"
         type: string
 
 permissions:
@@ -18,6 +18,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -85,7 +87,19 @@ jobs:
           fi
           unzip -l "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" | grep -E "Payload/.*\.app/(Info\.plist|sanjevibe)"
           ls -lh "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa"
+      - name: Check out packaging tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: packaging-tools
+          sparse-checkout: scripts
+      - name: Verify IPA and create AltStore metadata
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 packaging-tools/scripts/prepare-altstore.py artifacts "$RELEASE_TAG"
       - uses: actions/upload-artifact@v4
         with:
           name: sanjevibe-ios-unsigned
-          path: artifacts/SanjeVibe-v*-ios-unsigned.ipa
+          path: |
+            artifacts/SanjeVibe-v*-ios-unsigned.ipa
+            artifacts/altstore.json
