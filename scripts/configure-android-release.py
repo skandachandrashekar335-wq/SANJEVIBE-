@@ -182,12 +182,18 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
         extra_imports = []
         for imp in (
             "import android.app.Dialog",
+            "import android.content.Context",
             "import android.graphics.Color",
             "import android.os.Bundle",
+            "import android.security.keystore.KeyGenParameterSpec",
+            "import android.security.keystore.KeyProperties",
+            "import android.util.Base64",
             "import android.view.Gravity",
             "import android.view.ViewGroup",
             "import android.webkit.CookieManager",
             "import android.webkit.JavascriptInterface",
+            "import android.webkit.WebResourceRequest",
+            "import android.webkit.WebSettings",
             "import android.webkit.WebView",
             "import android.webkit.WebViewClient",
             "import android.widget.Button",
@@ -199,6 +205,12 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
             "import androidx.credentials.GetCredentialRequest",
             "import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption",
             "import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential",
+            "import java.io.File",
+            "import java.security.KeyStore",
+            "import javax.crypto.Cipher",
+            "import javax.crypto.KeyGenerator",
+            "import javax.crypto.SecretKey",
+            "import javax.crypto.spec.GCMParameterSpec",
             "import kotlinx.coroutines.CoroutineScope",
             "import kotlinx.coroutines.Dispatchers",
             "import kotlinx.coroutines.launch",
@@ -248,14 +260,101 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
         # (never logs tokens, always JSONObject.quote()-escapes strings before evaluateJavascript)
         if "onWebViewCreate(" not in text and "NativeAuthBridge" not in text and text.rstrip().endswith("}"):
             bridge_block = (
-                "\n  private var svWebView: WebView? = null\n\n"
+                "\n  private var svWebView: WebView? = null\n"
+                '  private val SESSION_KEY_ALIAS = "sanjevibe_ytmusic_session_key_v1"\n'
+                '  private val SECURE_PREFS_NAME = "sanjevibe_secure_session"\n\n'
+                "  private fun getOrCreateSessionKey(): SecretKey {\n"
+                '    val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }\n'
+                "    val existing = ks.getKey(SESSION_KEY_ALIAS, null)\n"
+                "    if (existing is SecretKey) return existing\n"
+                '    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")\n'
+                "    val spec = KeyGenParameterSpec.Builder(\n"
+                "      SESSION_KEY_ALIAS,\n"
+                "      KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT\n"
+                "    )\n"
+                "      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)\n"
+                "      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)\n"
+                "      .setKeySize(256)\n"
+                "      .setRandomizedEncryptionRequired(true)\n"
+                "      .build()\n"
+                "    gen.init(spec)\n"
+                "    return gen.generateKey()\n"
+                "  }\n\n"
+                "  private fun saveEncryptedSession(cookie: String, authUser: String?): Boolean {\n"
+                "    return try {\n"
+                "      val payload = JSONObject().apply {\n"
+                '        put("cookie", cookie)\n'
+                '        if (!authUser.isNullOrBlank()) put("authUser", authUser)\n'
+                "      }.toString()\n"
+                '      val cipher = Cipher.getInstance("AES/GCM/NoPadding")\n'
+                "      cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSessionKey())\n"
+                "      val ct = cipher.doFinal(payload.toByteArray(Charsets.UTF_8))\n"
+                "      val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)\n"
+                "      val ctB64 = Base64.encodeToString(ct, Base64.NO_WRAP)\n"
+                "      getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)\n"
+                "        .edit()\n"
+                '        .putString("iv", ivB64)\n'
+                '        .putString("ct", ctB64)\n'
+                "        .commit()\n"
+                "    } catch (_: Exception) {\n"
+                "      false\n"
+                "    }\n"
+                "  }\n\n"
+                "  private fun loadEncryptedSession(): JSONObject? {\n"
+                "    return try {\n"
+                "      val prefs = getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)\n"
+                '      val ivB64 = prefs.getString("iv", null) ?: return null\n'
+                '      val ctB64 = prefs.getString("ct", null) ?: return null\n'
+                '      val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }\n'
+                "      val key = ks.getKey(SESSION_KEY_ALIAS, null) as? SecretKey ?: return null\n"
+                "      val iv = Base64.decode(ivB64, Base64.NO_WRAP)\n"
+                "      val ct = Base64.decode(ctB64, Base64.NO_WRAP)\n"
+                '      val cipher = Cipher.getInstance("AES/GCM/NoPadding")\n'
+                "      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))\n"
+                "      val plain = String(cipher.doFinal(ct), Charsets.UTF_8)\n"
+                "      JSONObject(plain)\n"
+                "    } catch (_: Exception) {\n"
+                "      null\n"
+                "    }\n"
+                "  }\n\n"
+                "  private fun deleteLegacyPlaintextSession() {\n"
+                "    try {\n"
+                '      File(filesDir, ".ytmusic_session.json").delete()\n'
+                '      File(filesDir, ".ytmusic_session.json.tmp").delete()\n'
+                "    } catch (_: Exception) {}\n"
+                "  }\n\n"
+                "  private fun migrateLegacyPlaintextSession() {\n"
+                "    try {\n"
+                '      val legacy = File(filesDir, ".ytmusic_session.json")\n'
+                "      if (!legacy.exists()) return\n"
+                "      val obj = JSONObject(legacy.readText(Charsets.UTF_8))\n"
+                '      val cookie = obj.optString("cookie", "")\n'
+                '      val authUser = if (obj.isNull("authUser")) null else obj.optString("authUser", "")\n'
+                "      if (cookie.isNotBlank() && saveEncryptedSession(cookie, authUser)) {\n"
+                "        deleteLegacyPlaintextSession()\n"
+                "      }\n"
+                "    } catch (_: Exception) {}\n"
+                "  }\n\n"
+                "  private fun clearEncryptedSession() {\n"
+                "    try {\n"
+                "      getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()\n"
+                '      val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }\n'
+                "      if (ks.containsAlias(SESSION_KEY_ALIAS)) ks.deleteEntry(SESSION_KEY_ALIAS)\n"
+                "    } catch (_: Exception) {}\n"
+                "    deleteLegacyPlaintextSession()\n"
+                "    try {\n"
+                "      CookieManager.getInstance().removeAllCookies(null)\n"
+                "      CookieManager.getInstance().flush()\n"
+                "    } catch (_: Exception) {}\n"
+                "  }\n\n"
                 "  override fun onWebViewCreate(webView: WebView) {\n"
                 "    super.onWebViewCreate(webView)\n"
+                "    migrateLegacyPlaintextSession()\n"
                 "    svWebView = webView\n"
                 '    webView.addJavascriptInterface(NativeAuthBridge(), "SanjeVibeAndroidAuth")\n'
                 "    webView.post {\n"
                 "      webView.evaluateJavascript(\n"
-                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});},signInYouTubeMusic:function(){return new Promise(function(res,rej){window.__svYtResolve=res;window.__svYtReject=rej;window.SanjeVibeAndroidAuth.signInYouTubeMusic();});}};void 0;",\n'
+                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});},signInYouTubeMusic:function(){return new Promise(function(res,rej){window.__svYtResolve=res;window.__svYtReject=rej;window.SanjeVibeAndroidAuth.signInYouTubeMusic();});},loadSecureSession:function(){return new Promise(function(res){window.__svLoadResolve=res;window.SanjeVibeAndroidAuth.loadSecureSession();});},clearSecureSession:function(){window.SanjeVibeAndroidAuth.clearSecureSession();}};void 0;",\n'
                 "        null\n"
                 "      )\n"
                 "    }\n"
@@ -270,10 +369,35 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "    }\n"
                 "  }\n\n"
                 "  private inner class NativeAuthBridge {\n"
+                "    private fun isTrustedAppOrigin(wv: WebView): Boolean {\n"
+                '      val cur = wv.url ?: return false\n'
+                '      return cur.startsWith("http://tauri.localhost") || cur.startsWith("https://tauri.localhost") || cur.startsWith("tauri://localhost")\n'
+                "    }\n\n"
+                "    private fun isAllowedLoginUrl(rawUrl: String): Boolean {\n"
+                "      val uri = try { android.net.Uri.parse(rawUrl) } catch (_: Exception) { return false }\n"
+                '      if (!"https".equals(uri.scheme, ignoreCase = true)) return false\n'
+                '      val host = (uri.host ?: "").trimEnd(\'.\').lowercase()\n'
+                "      if (host.isEmpty()) return false\n"
+                '      val okSuffix = listOf("youtube.com", "youtube-nocookie.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "ggpht.com")\n'
+                '        .any { host == it || host.endsWith(".$it") }\n'
+                "      if (okSuffix) return true\n"
+                '      val parts = host.split(".")\n'
+                '      val gIdx = parts.lastIndexOf("google")\n'
+                "      if (gIdx < 0) return false\n"
+                "      val tail = parts.subList(gIdx + 1, parts.size)\n"
+                '      return tail == listOf("com")\n'
+                "        || (tail.size == 1 && tail[0].length == 2 && tail[0].all { it in 'a'..'z' })\n"
+                '        || (tail.size == 2 && (tail[0] == "co" || tail[0] == "com") && tail[1].length == 2 && tail[1].all { it in \'a\'..\'z\' })\n'
+                "    }\n\n"
                 "    @JavascriptInterface\n"
                 "    fun signIn() {\n"
                 "      val wv = svWebView ?: return\n"
                 "      CoroutineScope(Dispatchers.Main).launch {\n"
+                "        if (!isTrustedAppOrigin(wv)) {\n"
+                '          val quotedErr = JSONObject.quote("Blocked sign-in request from untrusted origin.")\n'
+                '          wv.evaluateJavascript("window.__svAuthReject&&window.__svAuthReject(new Error($quotedErr))", null)\n'
+                "          return@launch\n"
+                "        }\n"
                 "        try {\n"
                 "          val webClientId = getString(R.string.default_web_client_id)\n"
                 "          val option = GetSignInWithGoogleOption.Builder(webClientId).build()\n"
@@ -299,8 +423,24 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "    fun signInYouTubeMusic() {\n"
                 "      val wv = svWebView ?: return\n"
                 "      runOnUiThread {\n"
+                "        if (!isTrustedAppOrigin(wv)) {\n"
+                '          val quotedErr = JSONObject.quote("Blocked sign-in request from untrusted origin.")\n'
+                '          wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null)\n'
+                "          return@runOnUiThread\n"
+                "        }\n"
                 "        var settled = false\n"
                 "        val dialog = Dialog(this@MainActivity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)\n"
+                "        var loginWvRef: WebView? = null\n"
+                "        val cleanupLoginWv: () -> Unit = {\n"
+                "          loginWvRef?.let { lwv ->\n"
+                "            lwv.stopLoading()\n"
+                '            lwv.loadUrl("about:blank")\n'
+                "            (lwv.parent as? ViewGroup)?.removeView(lwv)\n"
+                "            lwv.removeAllViews()\n"
+                "            lwv.destroy()\n"
+                "          }\n"
+                "          loginWvRef = null\n"
+                "        }\n"
                 "        val root = LinearLayout(this@MainActivity).apply {\n"
                 "          orientation = LinearLayout.VERTICAL\n"
                 '          setBackgroundColor(Color.parseColor("#0B0F14"))\n'
@@ -325,6 +465,7 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 '              val quotedErr = JSONObject.quote("YouTube Music sign-in cancelled.")\n'
                 '              wv.post { wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null) }\n'
                 "            }\n"
+                "            cleanupLoginWv()\n"
                 "            dialog.dismiss()\n"
                 "          }\n"
                 "        }\n"
@@ -334,12 +475,22 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "          layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)\n"
                 "          settings.javaScriptEnabled = true\n"
                 "          settings.domStorageEnabled = true\n"
+                "          settings.allowFileAccess = false\n"
+                "          settings.allowContentAccess = false\n"
+                "          settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW\n"
+                "          settings.javaScriptCanOpenWindowsAutomatically = false\n"
+                "          settings.setSupportMultipleWindows(false)\n"
                 '          settings.userAgentString = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"\n'
                 "          CookieManager.getInstance().setAcceptCookie(true)\n"
                 "          CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)\n"
                 "          webViewClient = object : WebViewClient() {\n"
+                "            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {\n"
+                "              return !isAllowedLoginUrl(request.url.toString())\n"
+                "            }\n"
                 "            override fun onPageFinished(view: WebView, url: String) {\n"
-                '              if (settled || !url.startsWith("https://music.youtube.com")) return\n'
+                "              val parsed = try { android.net.Uri.parse(url) } catch (_: Exception) { null }\n"
+                '              val onYtMusic = parsed != null && "https".equals(parsed.scheme, ignoreCase = true) && "music.youtube.com".equals(parsed.host, ignoreCase = true)\n'
+                "              if (settled || !onYtMusic) return\n"
                 '              val ytMusicCookie = CookieManager.getInstance().getCookie("https://music.youtube.com") ?: ""\n'
                 '              val ytWwwCookie = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""\n'
                 '              val ytBareCookie = CookieManager.getInstance().getCookie("https://youtube.com") ?: ""\n'
@@ -362,27 +513,66 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "                settled = true\n"
                 "                CookieManager.getInstance().flush()\n"
                 '                val merged = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }\n'
-                '                val quoted = JSONObject.quote(merged)\n'
-                '                val authUserParam = try { android.net.Uri.parse(url).getQueryParameter("authuser") } catch (_: Exception) { null }\n'
+                '                val authUserParam = try { parsed?.getQueryParameter("authuser") } catch (_: Exception) { null }\n'
+                "                val persisted = saveEncryptedSession(merged, authUserParam)\n"
+                "                if (persisted) deleteLegacyPlaintextSession()\n"
+                "                val quoted = JSONObject.quote(merged)\n"
                 '                val authUser = if (!authUserParam.isNullOrBlank()) JSONObject.quote(authUserParam) else "null"\n'
-                '                wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted,authUser:$authUser})", null) }\n'
+                '                if (persisted) {\n'
+                '                  wv.post { wv.evaluateJavascript("window.__svYtResolve&&window.__svYtResolve({cookie:$quoted,authUser:$authUser})", null) }\n'
+                "                } else {\n"
+                '                  val quotedErr = JSONObject.quote("Android Keystore could not encrypt your session safely.")\n'
+                '                  wv.post { wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null) }\n'
+                "                }\n"
+                "                cleanupLoginWv()\n"
                 "                dialog.dismiss()\n"
                 "              }\n"
                 "            }\n"
                 "          }\n"
                 '          loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://music.youtube.com")\n'
                 "        }\n"
+                "        loginWvRef = loginWv\n"
                 "        dialog.setOnCancelListener {\n"
                 "          if (!settled) {\n"
                 "            settled = true\n"
                 '            val quotedErr = JSONObject.quote("YouTube Music sign-in cancelled.")\n'
                 '            wv.post { wv.evaluateJavascript("window.__svYtReject&&window.__svYtReject(new Error($quotedErr))", null) }\n'
                 "          }\n"
+                "          cleanupLoginWv()\n"
                 "        }\n"
+                "        dialog.setOnDismissListener { cleanupLoginWv() }\n"
                 "        root.addView(bar)\n"
                 "        root.addView(loginWv)\n"
                 "        dialog.setContentView(root)\n"
                 "        dialog.show()\n"
+                "      }\n"
+                "    }\n\n"
+                "    @JavascriptInterface\n"
+                "    fun loadSecureSession() {\n"
+                "      val wv = svWebView ?: return\n"
+                "      runOnUiThread {\n"
+                "        if (!isTrustedAppOrigin(wv)) {\n"
+                '          wv.evaluateJavascript("window.__svLoadResolve&&window.__svLoadResolve(null)", null)\n'
+                "          return@runOnUiThread\n"
+                "        }\n"
+                "        val obj = loadEncryptedSession()\n"
+                '        val cookie = obj?.optString("cookie", "") ?: ""\n'
+                "        if (cookie.isBlank()) {\n"
+                '          wv.evaluateJavascript("window.__svLoadResolve&&window.__svLoadResolve(null)", null)\n'
+                "          return@runOnUiThread\n"
+                "        }\n"
+                '        val authUserStr = if (obj != null && !obj.isNull("authUser")) obj.optString("authUser", "") else ""\n'
+                "        val quotedCookie = JSONObject.quote(cookie)\n"
+                '        val quotedAuthUser = if (authUserStr.isNotBlank()) JSONObject.quote(authUserStr) else "null"\n'
+                '        wv.evaluateJavascript("window.__svLoadResolve&&window.__svLoadResolve({cookie:$quotedCookie,authUser:$quotedAuthUser})", null)\n'
+                "      }\n"
+                "    }\n\n"
+                "    @JavascriptInterface\n"
+                "    fun clearSecureSession() {\n"
+                "      val wv = svWebView ?: return\n"
+                "      runOnUiThread {\n"
+                "        if (!isTrustedAppOrigin(wv)) return@runOnUiThread\n"
+                "        clearEncryptedSession()\n"
                 "      }\n"
                 "    }\n"
                 "  }\n"
@@ -502,6 +692,24 @@ android {
         assert 'listOf("SID", "__Secure-1PSID", "__Secure-3PSID").any { cookieMap[it]?.isNotEmpty() == true }' in kt_out
         # No secret material may ever be written into the generated sources.
         assert "SAPISID=" not in kt_out
+        assert "isTrustedAppOrigin" in kt_out
+        assert "isAllowedLoginUrl" in kt_out
+        assert "shouldOverrideUrlLoading" in kt_out
+        assert "allowFileAccess = false" in kt_out
+        assert "MIXED_CONTENT_NEVER_ALLOW" in kt_out
+        assert "cleanupLoginWv()" in kt_out
+        assert '"music.youtube.com".equals(parsed.host, ignoreCase = true)' in kt_out
+        assert "AndroidKeyStore" in kt_out
+        assert "AES/GCM/NoPadding" in kt_out
+        assert "BLOCK_MODE_GCM" in kt_out
+        assert "ENCRYPTION_PADDING_NONE" in kt_out
+        assert "migrateLegacyPlaintextSession()" in kt_out
+        assert "clearEncryptedSession()" in kt_out
+        assert "deleteLegacyPlaintextSession()" in kt_out
+        assert "loadSecureSession()" in kt_out
+        assert "clearSecureSession()" in kt_out
+        assert "MODE_PRIVATE" in kt_out
+        assert "removeAllCookies" in kt_out
     print("configure-android-release.py self-test passed")
 
 

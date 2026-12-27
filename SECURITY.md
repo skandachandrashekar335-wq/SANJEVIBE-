@@ -21,8 +21,10 @@ We aim to acknowledge reports within **72 hours** and release a patched build as
 
 ## Security Architecture Highlights
 
-- **Least-Privilege Tauri v2 Capabilities:** Remote external windows (e.g. `google-signin`) receive **zero** Tauri window/IPC capabilities; `external-display` receives only close/event permissions.
-- **Strict Content Security Policy (CSP):** No `unsafe-eval`, no wildcard `script-src`, explicit HTTPS artwork/font/Firebase origins only.
-- **Path Traversal Prevention:** All cached and offline audio filenames are strictly validated via `sanitize_video_id()` (`[A-Za-z0-9_-]` only) with canonicalized directory containment checks on delete.
-- **TLS Enforcement:** Outbound HTTP uses `reqwest` with `rustls` TLS verification enabled (no `danger_accept_invalid_certs`); HLS segment parsing enforces `https://` outside unit tests.
-- **Dependency Advisories (`cargo-audit`):** `rusqlite` `0.44` (`libsqlite3-sys` `0.41.0`) and `ringbuf` `0.6.0` resolve `RUSTSEC-2026-0459` and `RUSTSEC-2026-0293`. `RUSTSEC-2026-0543` (`chrono` unmaintained informational notice) is documented in `audit.toml` pending upstream/future migration to `time` or `jiff`.
+- **Least-Privilege Tauri v2 Capabilities & Sanitized Auth IPC:** Remote external windows (e.g. `google-signin`) receive **zero** Tauri window/IPC capabilities and restrict navigation to HTTPS Google/YouTube origins; `external-display` receives only close/event permissions. Raw YouTube session cookies stay strictly inside Rust/OS Keychain (`AuthViewState` omits cookies and events target the `main` window only).
+- **Strict Content Security Policy (CSP):** `script-src 'self'`, `object-src 'none'`, `base-uri 'self'`, no `unsafe-eval`, explicit HTTPS artwork/font/Firebase origins only.
+- **Path Traversal & SSRF Prevention:** All cached and offline audio filenames are strictly validated via `sanitize_video_id()` (`[A-Za-z0-9_-]` only) with canonicalized directory containment checks. `svthumb://`, audio, and HLS downloaders enforce HTTPS-only Google/YouTube host allowlists, dimension checks, and byte/segment limits.
+- **Session & Local Database Protection:** Desktop sessions use OS Keychain (`keyring`); Android uses atomic `0600` app-private storage with `android:allowBackup="false"` and `usesCleartextTraffic="false"`. Plaintext SQLite fallback for new session writes is disabled, and `sanjevibe.sqlite` uses `0600` permissions on Unix.
+- **TLS & Redirect Enforcement:** Outbound HTTP uses `reqwest` with `rustls` TLS verification enabled (no `danger_accept_invalid_certs`) and bounded allowlisted redirects.
+- **Supply Chain & CI (`cargo-audit` / `npm audit`):** `release.yml` runs `cargo-audit` fail-closed (no `continue-on-error`), `verify.yml` runs `npm audit --omit=dev`, third-party actions are SHA-pinned, and `android-apk.yml` passes signing passwords via `env:`. `RUSTSEC-2026-0543` (`chrono` unmaintained informational notice) is documented in `audit.toml` pending upstream/future migration.
+- **More Details:** See [docs/SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md) and [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md).

@@ -14,13 +14,13 @@ import {
   sanjeVibeApi,
   type AuthDiagnostics,
   type AutoPlayDiagnostics,
-  type LocalAuthState,
+  type AuthViewState,
   type RecommendationMode,
   type TastePreferences,
 } from "../lib/sanjevibe-api";
 
 interface SettingsViewProps {
-  authState: LocalAuthState;
+  authState: AuthViewState;
   authDiagnostics: AuthDiagnostics | null;
   firebaseUser: FirebaseTasteUser | null;
   lastTasteSyncAt: string | null;

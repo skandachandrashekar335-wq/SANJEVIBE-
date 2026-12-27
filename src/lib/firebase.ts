@@ -227,7 +227,26 @@ export async function signOutFirebase(): Promise<void> {
  * Strips local filesystem fields and stores strictly the user's music taste payload
  * under `users/{uid}/taste/profile` in Cloud Firestore.
  */
+function sanitizeThumbnailUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
 function sanitizeTastePayload(backupJson: string): TasteSyncMetadata {
+  if (utf8ByteLength(backupJson) > 5_000_000) {
+    throw new Error("Music taste backup exceeds 5 MB safety limit.");
+  }
   const parsed = JSON.parse(backupJson) as {
     version?: number;
     exported?: string;
@@ -257,33 +276,33 @@ function sanitizeTastePayload(backupJson: string): TasteSyncMetadata {
     studioPresets?: unknown[];
   };
 
-  const tracks = (parsed.tracks ?? []).map((t) => ({
+  const tracks = (parsed.tracks ?? []).slice(0, 50_000).map((t) => ({
     song: {
       id: t.song.id,
       title: t.song.title,
       artist: t.song.artist,
-      thumbnail: t.song.thumbnail ?? null,
+      thumbnail: sanitizeThumbnailUrl(t.song.thumbnail),
       duration: t.song.duration ?? 0,
     },
     liked: Boolean(t.liked),
     likedAt: t.likedAt ?? null,
-    playCount: t.playCount ?? 0,
-    skipCount: t.skipCount ?? 0,
+    playCount: Math.max(0, Math.floor(t.playCount ?? 0)),
+    skipCount: Math.max(0, Math.floor(t.skipCount ?? 0)),
     lastPlayed: t.lastPlayed ?? null,
     disliked: Boolean(t.disliked),
-    listenedSeconds: t.listenedSeconds ?? 0,
+    listenedSeconds: Math.max(0, Number.isFinite(t.listenedSeconds) ? (t.listenedSeconds ?? 0) : 0),
     // Offline audio files stay strictly local on device, never uploaded to Firestore
     downloaded: false,
   }));
 
-  const playlists = (parsed.playlists ?? []).map((p) => ({
+  const playlists = (parsed.playlists ?? []).slice(0, 1_000).map((p) => ({
     name: p.name,
     createdAt: p.createdAt,
     trackIds: p.trackIds,
   }));
 
-  const mixerPresets = parsed.mixerPresets ?? [];
-  const studioPresets = parsed.studioPresets ?? [];
+  const mixerPresets = (parsed.mixerPresets ?? []).slice(0, 250);
+  const studioPresets = (parsed.studioPresets ?? []).slice(0, 250);
 
   const sanitizedJson = JSON.stringify({
     version: parsed.version ?? 1,
@@ -294,7 +313,7 @@ function sanitizeTastePayload(backupJson: string): TasteSyncMetadata {
     studioPresets,
   });
 
-  if (sanitizedJson.length > 900_000) {
+  if (utf8ByteLength(sanitizedJson) > 900_000) {
     throw new Error(
       "Music taste snapshot exceeds Firestore 1 MiB document limit. Trim old tracks or export locally."
     );
@@ -319,6 +338,9 @@ export async function pushTasteToCloud(
   const { auth, db } = getFirebaseInstances();
   const payload = sanitizeTastePayload(backupJson);
   if (tastePreferencesJson) {
+    if (utf8ByteLength(tastePreferencesJson) > 16_384) {
+      throw new Error("Taste preferences payload exceeds 16 KiB safety limit.");
+    }
     payload.tastePreferencesJson = tastePreferencesJson;
   }
   await withSilentIdTokenRefresh({

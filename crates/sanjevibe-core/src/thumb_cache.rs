@@ -521,11 +521,13 @@ impl ThumbCache {
             let Some(content_type) = sniff_image_content_type(&buf) else {
                 continue;
             };
-            if reject_placeholder {
-                if let Some((w, h)) = parse_image_dimensions(&buf) {
-                    if is_yt_placeholder_dimensions(w, h) {
-                        continue;
-                    }
+            if let Some((w, h)) = parse_image_dimensions(&buf) {
+                // Reject zero-sized or decompression-bomb dimensions before returning to WebView.
+                if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                    continue;
+                }
+                if reject_placeholder && is_yt_placeholder_dimensions(w, h) {
+                    continue;
                 }
             }
             let _ = self.put_bytes(key, &buf).await;

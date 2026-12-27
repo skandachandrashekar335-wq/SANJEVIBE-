@@ -188,8 +188,14 @@ fn split_csv_row(line: &str) -> Vec<String> {
     cells
 }
 
+const MAX_CSV_BYTES: usize = 5 * 1024 * 1024;
+const MAX_CSV_ROWS: usize = 5_000;
+
 /// Parses Spotify / Exportify / Apple Music / generic CSV playlists into deduplicated entries.
 pub fn parse_spotify_csv(csv_text: &str) -> Vec<CsvImportEntry> {
+    if csv_text.len() > MAX_CSV_BYTES {
+        return Vec::new();
+    }
     let cleaned = csv_text.trim_start_matches('\u{feff}').trim();
     if cleaned.is_empty() {
         return Vec::new();
@@ -224,7 +230,7 @@ pub fn parse_spotify_csv(csv_text: &str) -> Vec<CsvImportEntry> {
 
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for line in &lines[1..] {
+    for line in lines[1..].iter().take(MAX_CSV_ROWS) {
         let cols = split_csv_row(line);
         let title = cols.get(title_idx).map(|s| s.trim()).unwrap_or("");
         let raw_artist = cols.get(artist_idx).map(|s| s.trim()).unwrap_or("");
@@ -277,8 +283,9 @@ pub fn parse_github_releases(raw: &serde_json::Value) -> Vec<ReleaseSummary> {
             .get("html_url")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim()
             .to_string();
-        if tag.is_empty() || url.is_empty() {
+        if tag.is_empty() || !url.starts_with("https://github.com/") {
             continue;
         }
         let name = rec
@@ -490,8 +497,9 @@ mod tests {
         assert_eq!(rows[1].artist, "Sai Abhyankkar, Paal Dabba");
 
         let rel_json = serde_json::json!([
-            {"draft": true, "tag_name": "v9.9.9", "html_url": "https://example.com", "body": "- Hidden"},
-            {"draft": false, "tag_name": "v1.7.0", "name": "SanjeVibe v1.7.0", "published_at": "2026-12-25T10:00:00Z", "html_url": "https://example.com/r", "body": "- **Instant Play**\n- **Smart AutoPlay**", "assets": [{}, {}]}
+            {"draft": true, "tag_name": "v9.9.9", "html_url": "https://github.com/org/repo/releases/tag/v9.9.9", "body": "- Hidden"},
+            {"draft": false, "tag_name": "v1.6.9", "html_url": "https://evil.example/phish", "body": "- Blocked"},
+            {"draft": false, "tag_name": "v1.7.0", "name": "SanjeVibe v1.7.0", "published_at": "2026-12-25T10:00:00Z", "html_url": "https://github.com/org/repo/releases/tag/v1.7.0", "body": "- **Instant Play**\n- **Smart AutoPlay**", "assets": [{}, {}]}
         ]);
         let rels = parse_github_releases(&rel_json);
         assert_eq!(rels.len(), 1);

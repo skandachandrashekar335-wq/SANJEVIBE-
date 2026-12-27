@@ -6,11 +6,11 @@ mod desktop_oauth;
 mod media_controls;
 
 use sanjevibe_core::models::{
-    AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
-    DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
-    ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
-    RefKind, RepeatMode, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile,
-    TrackRecord,
+    AudioMode, AuthDiagnostics, AuthViewState, BrowsePage, BrowseSection, DjDeckControls,
+    DownloadProgressEvent, DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection,
+    HomeSyncPayload, ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent,
+    PlaylistRecord, RefKind, RepeatMode, SearchFilter, SearchPage, Song, StudioPreset, SyncState,
+    TasteProfile, TrackRecord,
 };
 use sanjevibe_core::SanjeVibeCore;
 use std::collections::HashMap;
@@ -42,6 +42,9 @@ async fn search(
     filter: SearchFilter,
     custom_params: Option<String>,
 ) -> Result<SearchPage, String> {
+    if query.chars().count() > 512 {
+        return Err("Search query exceeds 512-character limit.".into());
+    }
     state
         .core
         .search(&query, filter, custom_params.as_deref())
@@ -54,6 +57,9 @@ async fn search_suggestions(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<String>, String> {
+    if query.chars().count() > 256 {
+        return Ok(Vec::new());
+    }
     state.core.search_suggestions(&query).await.map_err(map_err)
 }
 
@@ -115,6 +121,9 @@ async fn import_takeout_history(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<usize, String> {
+    if raw_json.len() > 25 * 1024 * 1024 {
+        return Err("Takeout history JSON exceeds 25 MiB safety limit.".into());
+    }
     state.core.import_takeout_history(&raw_json).map_err(map_err)
 }
 
@@ -158,14 +167,17 @@ async fn import_ytmusic_session(
     account_label: Option<String>,
     auth_user: Option<String>,
 ) -> Result<HomeSyncPayload, String> {
+    if raw_input.len() > 256 * 1024 {
+        return Err("Session input exceeds 256 KiB safety limit.".into());
+    }
     let payload = state
         .core
         .import_ytmusic_session_with_user(&raw_input, account_label, auth_user)
         .await
         .map_err(map_err)?;
-    let auth = state.core.innertube.auth_state().await;
-    let _ = app.emit(AUTH_EVENT_NAME, &auth);
-    let _ = app.emit(HOME_EVENT_NAME, &payload);
+    let auth_view = AuthViewState::from(&state.core.innertube.auth_state().await);
+    let _ = app.emit_to("main", AUTH_EVENT_NAME, &auth_view);
+    let _ = app.emit_to("main", HOME_EVENT_NAME, &payload);
     Ok(payload)
 }
 
@@ -250,16 +262,8 @@ async fn browse_page(
 }
 
 #[tauri::command]
-async fn get_auth_state(state: State<'_, AppState>) -> Result<LocalAuthState, String> {
-    Ok(state.core.innertube.auth_state().await)
-}
-
-#[tauri::command]
-async fn set_auth_state(
-    state: State<'_, AppState>,
-    auth: LocalAuthState,
-) -> Result<(), String> {
-    state.core.set_auth(auth).await.map_err(map_err)
+async fn get_auth_state(state: State<'_, AppState>) -> Result<AuthViewState, String> {
+    Ok(AuthViewState::from(&state.core.innertube.auth_state().await))
 }
 
 #[tauri::command]
@@ -314,9 +318,44 @@ fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
     if header.is_empty() { None } else { Some(header) }
 }
 
+/// Validates that navigation inside the zero-capability `google-signin` WebView stays on
+/// HTTPS Google/YouTube origins (supporting regional `google.<tld>` and `google.co.<cc>`).
+#[cfg(any(desktop, test))]
+pub(crate) fn is_allowed_signin_url(url: &tauri::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    let is_suffix = |suffix: &str| host == suffix || host.ends_with(&format!(".{suffix}"));
+    if is_suffix("youtube.com")
+        || is_suffix("youtube-nocookie.com")
+        || is_suffix("gstatic.com")
+        || is_suffix("googleapis.com")
+        || is_suffix("googleusercontent.com")
+        || is_suffix("ggpht.com")
+    {
+        return true;
+    }
+    // Match google.com, *.google.com, and regional *.google.<cc> / *.google.co.<cc> / *.google.com.<cc>
+    let parts: Vec<&str> = host.split('.').collect();
+    if let Some(pos) = parts.iter().rposition(|p| *p == "google") {
+        let tail = &parts[pos + 1..];
+        let valid_tail = match tail {
+            ["com"] => true,
+            [cc] if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => true,
+            ["co" | "com", cc] if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => true,
+            _ => false,
+        };
+        return valid_tail;
+    }
+    false
+}
+
 /// Opens a native Google / YouTube Music sign-in window so users never have to paste raw cookies.
 /// Automatically captures session cookies once Google completes login, saves them only inside
-/// local SQLite, emits `sanjevibe://auth-updated`, and closes the window.
+/// OS Keychain / app-private `0600` storage, emits sanitized `AuthViewState` to `main`, and closes.
 #[tauri::command]
 async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(desktop)]
@@ -341,6 +380,7 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
         .resizable(true)
         .center()
         .visible(true)
+        .on_navigation(is_allowed_signin_url)
         .build()
         .map_err(map_err)?;
         let _ = win.set_focus();
@@ -357,9 +397,7 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
                 let landed = w
                     .url()
                     .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .as_deref()
-                    == Some("music.youtube.com");
+                    .is_some_and(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"));
                 if !landed {
                     continue;
                 }
@@ -369,9 +407,10 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
                         .await
                     {
                         if payload.diagnostics.session_valid {
-                            let auth = core_poll.innertube.auth_state().await;
-                            let _ = app_poll.emit(AUTH_EVENT_NAME, &auth);
-                            let _ = app_poll.emit(HOME_EVENT_NAME, &payload);
+                            let auth_view =
+                                AuthViewState::from(&core_poll.innertube.auth_state().await);
+                            let _ = app_poll.emit_to("main", AUTH_EVENT_NAME, &auth_view);
+                            let _ = app_poll.emit_to("main", HOME_EVENT_NAME, &payload);
                             if let Some(w_close) = app_poll.get_webview_window("google-signin") {
                                 let _ = w_close.close();
                             }
@@ -395,7 +434,7 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
 async fn complete_google_signin(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<LocalAuthState, String> {
+) -> Result<AuthViewState, String> {
     #[cfg(desktop)]
     {
         let cookie = extract_ytmusic_cookie_header(&app).ok_or_else(|| {
@@ -409,19 +448,20 @@ async fn complete_google_signin(
             auth_user: Some("0".to_string()),
             page_id: None,
         };
-        state.core.set_auth(auth.clone()).await.map_err(map_err)?;
-        let _ = app.emit(AUTH_EVENT_NAME, &auth);
+        let auth_view = AuthViewState::from(&auth);
+        state.core.set_auth(auth).await.map_err(map_err)?;
+        let _ = app.emit_to("main", AUTH_EVENT_NAME, &auth_view);
         let sync_core = state.core.clone();
         let sync_app = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Ok(payload) = sync_core.sync_home_taste().await {
-                let _ = sync_app.emit(HOME_EVENT_NAME, &payload);
+                let _ = sync_app.emit_to("main", HOME_EVENT_NAME, &payload);
             }
         });
         if let Some(w) = app.get_webview_window("google-signin") {
             let _ = w.close();
         }
-        Ok(auth)
+        Ok(auth_view)
     }
     #[cfg(not(desktop))]
     {
@@ -829,6 +869,12 @@ async fn create_playlist(
     name: String,
     songs: Vec<Song>,
 ) -> Result<PlaylistRecord, String> {
+    if name.chars().count() > 200 || name.trim().is_empty() {
+        return Err("Playlist name must be 1 to 200 characters.".into());
+    }
+    if songs.len() > 5_000 {
+        return Err("Playlist exceeds 5,000-track safety limit.".into());
+    }
     state.core.create_playlist(&name, &songs).map_err(map_err)
 }
 
@@ -850,6 +896,9 @@ async fn rename_playlist(
     id: i64,
     new_name: String,
 ) -> Result<(), String> {
+    if new_name.chars().count() > 200 || new_name.trim().is_empty() {
+        return Err("Playlist name must be 1 to 200 characters.".into());
+    }
     state.core.rename_playlist(id, &new_name).map_err(map_err)
 }
 
@@ -884,6 +933,9 @@ async fn import_backup_json(
     state: State<'_, AppState>,
     json: String,
 ) -> Result<ImportSummary, String> {
+    if json.len() > 5 * 1024 * 1024 {
+        return Err("Backup JSON exceeds 5 MiB safety limit.".into());
+    }
     let core = state.core.clone();
     tokio::task::spawn_blocking(move || core.import_backup_json(&json))
         .await
@@ -1473,7 +1525,6 @@ pub fn run() {
             remove_up_next_at,
             browse_page,
             get_auth_state,
-            set_auth_state,
             clear_auth_state,
             open_google_signin,
             complete_google_signin,
@@ -1549,4 +1600,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SanjeVibe application");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::is_allowed_signin_url;
+
+    #[test]
+    fn signin_navigation_guard_blocks_untrusted_and_non_https_urls() {
+        for ok in [
+            "https://accounts.google.com/ServiceLogin?service=youtube",
+            "https://music.youtube.com/",
+            "https://www.youtube.com/",
+            "https://accounts.google.co.in/ServiceLogin",
+            "https://ssl.gstatic.com/accounts/ui/logo.png",
+        ] {
+            let u: tauri::Url = ok.parse().unwrap();
+            assert!(is_allowed_signin_url(&u), "expected allowed: {ok}");
+        }
+        for bad in [
+            "http://accounts.google.com/",
+            "https://evil.example/accounts.google.com",
+            "https://google.evil.com/",
+            "https://accounts.google.com.evil.example/",
+            "https://notyoutube.com/",
+            "file:///etc/passwd",
+        ] {
+            let u: tauri::Url = bad.parse().unwrap();
+            assert!(!is_allowed_signin_url(&u), "expected blocked: {bad}");
+        }
+    }
 }

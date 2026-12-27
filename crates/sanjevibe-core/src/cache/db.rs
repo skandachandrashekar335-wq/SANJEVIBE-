@@ -21,14 +21,34 @@ pub struct LibraryDb {
 
 impl LibraryDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let conn = Connection::open(p)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
         let db = Self {
             conn: Mutex::new(conn),
         };
         db.migrate()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let target = if suffix.is_empty() {
+                    p.to_path_buf()
+                } else {
+                    std::path::PathBuf::from(format!("{}{}", p.to_string_lossy(), suffix))
+                };
+                if target.exists() {
+                    let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         db.seed_default_presets()?;
         db.seed_studio_presets()?;
         Ok(db)
@@ -1232,6 +1252,15 @@ impl LibraryDb {
     /// keeps higher play/skip/listened counts, preserves likes/dislikes from either side,
     /// and merges same-name playlists without duplicate track IDs.
     pub fn import_backup_json(&self, json_str: &str) -> Result<ImportSummary> {
+        const MAX_BACKUP_BYTES: usize = 5 * 1024 * 1024;
+        const MAX_BACKUP_TRACKS: usize = 5_000;
+        const MAX_BACKUP_PLAYLISTS: usize = 200;
+        const MAX_BACKUP_PRESETS: usize = 100;
+        if json_str.len() > MAX_BACKUP_BYTES {
+            return Err(CoreError::InvalidState(
+                "Backup JSON exceeds 5 MiB safety limit.".into(),
+            ));
+        }
         let backup: LibraryBackupFile = serde_json::from_str(json_str)?;
         let mut summary = ImportSummary {
             songs_imported: 0,
@@ -1240,7 +1269,10 @@ impl LibraryDb {
             tracks_to_download: Vec::new(),
         };
 
-        for rec in &backup.tracks {
+        for rec in backup.tracks.iter().take(MAX_BACKUP_TRACKS) {
+            if crate::cache::lru::sanitize_video_id(&rec.song.id).is_err() {
+                continue;
+            }
             let existing = self.get_track(&rec.song.id)?;
             self.upsert_song(&rec.song)?;
 
@@ -1312,7 +1344,7 @@ impl LibraryDb {
         }
 
         let existing_playlists = self.list_playlists()?;
-        for pl in &backup.playlists {
+        for pl in backup.playlists.iter().take(MAX_BACKUP_PLAYLISTS) {
             if let Some(found) = existing_playlists.iter().find(|p| p.name == pl.name) {
                 let mut merged = found.track_ids.clone();
                 for tid in &pl.track_ids {
@@ -1332,13 +1364,57 @@ impl LibraryDb {
             summary.playlists_imported += 1;
         }
 
-        for preset in &backup.mixer_presets {
-            self.save_mixer_preset(preset)?;
+        for preset in backup.mixer_presets.iter().take(MAX_BACKUP_PRESETS) {
+            let clean = crate::settings_schema::sanitize_mixer_config(preset);
+            self.save_mixer_preset(&clean)?;
             summary.presets_imported += 1;
         }
-        for sp in &backup.studio_presets {
-            if !sp.is_builtin && self.save_studio_preset(sp).is_ok() {
-                summary.presets_imported += 1;
+        for sp in backup.studio_presets.iter().take(MAX_BACKUP_PRESETS) {
+            if !sp.is_builtin {
+                let clean_eng = crate::settings_schema::sanitize_engineer_params(&crate::models::EngineerParams {
+                    eq_bands: sp.eq_bands,
+                    eq_q: sp.eq_q,
+                    preamp_db: sp.preamp_db,
+                    gain_db: sp.gain_db,
+                    stereo_width: sp.stereo_width,
+                    balance: sp.balance,
+                    bass_shelf_db: sp.bass_shelf_db,
+                    vocal_presence_db: sp.vocal_presence_db,
+                    vocal_hpf_hz: sp.vocal_hpf_hz,
+                    spatial_air_db: sp.spatial_air_db,
+                    tape_drive: sp.tape_drive,
+                    comp_threshold_db: sp.comp_threshold_db,
+                    comp_ratio: sp.comp_ratio,
+                    comp_attack_ms: sp.comp_attack_ms,
+                    comp_release_ms: sp.comp_release_ms,
+                    limiter_ceiling_db: sp.limiter_ceiling_db,
+                    crossfade_sec: sp.crossfade_sec,
+                    bass_swap_hz: sp.bass_swap_hz,
+                    automix_enabled: sp.automix_enabled,
+                    mode: sp.mode,
+                });
+                let mut clean_sp = sp.clone();
+                clean_sp.eq_bands = clean_eng.eq_bands;
+                clean_sp.eq_q = clean_eng.eq_q;
+                clean_sp.preamp_db = clean_eng.preamp_db;
+                clean_sp.gain_db = clean_eng.gain_db;
+                clean_sp.stereo_width = clean_eng.stereo_width;
+                clean_sp.balance = clean_eng.balance;
+                clean_sp.bass_shelf_db = clean_eng.bass_shelf_db;
+                clean_sp.vocal_presence_db = clean_eng.vocal_presence_db;
+                clean_sp.vocal_hpf_hz = clean_eng.vocal_hpf_hz;
+                clean_sp.spatial_air_db = clean_eng.spatial_air_db;
+                clean_sp.tape_drive = clean_eng.tape_drive;
+                clean_sp.comp_threshold_db = clean_eng.comp_threshold_db;
+                clean_sp.comp_ratio = clean_eng.comp_ratio;
+                clean_sp.comp_attack_ms = clean_eng.comp_attack_ms;
+                clean_sp.comp_release_ms = clean_eng.comp_release_ms;
+                clean_sp.limiter_ceiling_db = clean_eng.limiter_ceiling_db;
+                clean_sp.crossfade_sec = clean_eng.crossfade_sec;
+                clean_sp.bass_swap_hz = clean_eng.bass_swap_hz;
+                if self.save_studio_preset(&clean_sp).is_ok() {
+                    summary.presets_imported += 1;
+                }
             }
         }
 
@@ -1596,6 +1672,65 @@ pub fn default_studio_presets() -> Vec<StudioPreset> {
             mode: AudioMode::Engineer,
         },
     ]
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn backup_import_enforces_size_cap_validates_ids_and_clamps_presets() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let huge = format!("\"{}\"", "x".repeat(5 * 1024 * 1024 + 10));
+        assert!(db.import_backup_json(&huge).is_err());
+
+        let mut bad_mixer = MixerConfig {
+            preset_name: "Crafted".into(),
+            gain_db: 999.0,
+            ..Default::default()
+        };
+        bad_mixer.bands[0].gain_db = -999.0;
+        let payload = serde_json::json!({
+            "version": 1,
+            "exported": "2026-12-27T00:00:00Z",
+            "tracks": [
+                {
+                    "song": { "id": "../../etc/passwd", "title": "Bad", "artist": "X", "thumbnail": null, "duration": 100 },
+                    "liked": true, "likedAt": null, "playCount": 1, "skipCount": 0, "lastPlayed": null, "disliked": false, "listenedSeconds": 10.0, "downloaded": false
+                },
+                {
+                    "song": { "id": "validId1234", "title": "Good", "artist": "Y", "thumbnail": null, "duration": 180 },
+                    "liked": true, "likedAt": null, "playCount": 2, "skipCount": 0, "lastPlayed": null, "disliked": false, "listenedSeconds": 50.0, "downloaded": false
+                }
+            ],
+            "playlists": [],
+            "mixerPresets": [bad_mixer],
+            "studioPresets": []
+        });
+        let summary = db.import_backup_json(&payload.to_string()).unwrap();
+        assert_eq!(summary.songs_imported, 1);
+        assert!(db.get_track("../../etc/passwd").unwrap().is_none());
+        assert!(db.get_track("validId1234").unwrap().is_some());
+        let saved = db
+            .list_mixer_presets()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.preset_name == "Crafted")
+            .unwrap();
+        assert_eq!(saved.gain_db, 12.0);
+        assert_eq!(saved.bands[0].gain_db, -12.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_database_file_uses_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        let db_path = td.path().join("sanjevibe.sqlite");
+        let _db = LibraryDb::open(&db_path).unwrap();
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
 
 #[cfg(test)]

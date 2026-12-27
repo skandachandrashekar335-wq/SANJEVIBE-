@@ -29,7 +29,6 @@ use crate::innertube::auth::{
     account_scope_key, clear_auth_from_keychain, clear_auth_from_private_file, cookie_key_names,
     extract_sapisid, load_auth_from_keychain, load_auth_from_private_file,
     parse_takeout_watch_history, parse_ytmusic_cookie_input, save_auth_to_keychain,
-    save_auth_to_private_file,
 };
 use crate::innertube::InnerTubeClient;
 use crate::lyrics::LyricsClient;
@@ -301,34 +300,47 @@ impl SanjeVibeCore {
     }
 
     pub async fn restore_auth(&self) -> Result<LocalAuthState> {
+        #[cfg(target_os = "android")]
+        let auth = {
+            // Android persists sessions strictly in AndroidKeyStore AES-256-GCM via MainActivity.kt.
+            // Never read or retain plaintext `.ytmusic_session.json` or SQLite `auth_state` rows.
+            let _ = self.cache.db.clear_auth_state();
+            *self.keychain_status.lock().await = "android-keystore".to_string();
+            LocalAuthState::default()
+        };
+
+        #[cfg(not(target_os = "android"))]
         let auth = match load_auth_from_keychain() {
             Ok(Some(kc)) => {
+                // Clean up any leftover legacy plaintext records once Keychain owns the session.
+                clear_auth_from_private_file(&self.cache.data_dir);
+                let _ = self.cache.db.clear_auth_state();
                 *self.keychain_status.lock().await = "os-keychain".to_string();
                 kc
             }
             Ok(None) => {
-                if let Some(priv_auth) = load_auth_from_private_file(&self.cache.data_dir) {
-                    *self.keychain_status.lock().await = "app-private-0600".to_string();
-                    priv_auth
-                } else {
-                    let db_auth = self.cache.db.load_auth_state()?;
-                    *self.keychain_status.lock().await = if db_auth.cookie.is_some() {
-                        "sqlite-fallback".to_string()
+                // Safe one-time migration of legacy plaintext session files / SQLite rows into OS Keychain.
+                let legacy = load_auth_from_private_file(&self.cache.data_dir)
+                    .or_else(|| self.cache.db.load_auth_state().ok().filter(|a| a.cookie.is_some()));
+                if let Some(leg_auth) = legacy {
+                    if save_auth_to_keychain(&leg_auth).is_ok() {
+                        clear_auth_from_private_file(&self.cache.data_dir);
+                        let _ = self.cache.db.clear_auth_state();
+                        *self.keychain_status.lock().await = "os-keychain".to_string();
                     } else {
-                        "ready".to_string()
-                    };
-                    db_auth
+                        // Never silently rewrite plaintext disk; keep only in memory for this run.
+                        *self.keychain_status.lock().await = "keychain-unavailable-memory".to_string();
+                    }
+                    leg_auth
+                } else {
+                    *self.keychain_status.lock().await = "ready".to_string();
+                    LocalAuthState::default()
                 }
             }
             Err(err) => {
-                if let Some(priv_auth) = load_auth_from_private_file(&self.cache.data_dir) {
-                    *self.keychain_status.lock().await = "app-private-0600".to_string();
-                    priv_auth
-                } else {
-                    *self.keychain_status.lock().await = format!("keychain-error: {err}");
-                    *self.last_auth_error.lock().await = Some(err);
-                    self.cache.db.load_auth_state()?
-                }
+                *self.keychain_status.lock().await = "keychain-unavailable".to_string();
+                *self.last_auth_error.lock().await = Some(err);
+                LocalAuthState::default()
             }
         };
         self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
@@ -338,32 +350,31 @@ impl SanjeVibeCore {
 
     pub async fn set_auth(&self, state: LocalAuthState) -> Result<()> {
         self.innertube.set_app_dir(self.cache.data_dir.clone()).await;
-        self.innertube.set_auth(state.clone()).await;
+        #[cfg(target_os = "android")]
+        {
+            // Android encrypted persistence lives in AndroidKeyStore (MainActivity.kt); never write plaintext.
+            let _ = self.cache.db.clear_auth_state();
+            *self.keychain_status.lock().await = "android-keystore-memory".to_string();
+            *self.last_auth_error.lock().await = None;
+            self.innertube.set_auth(state.clone()).await;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            save_auth_to_keychain(&state).map_err(|kc_err| {
+                crate::error::CoreError::InvalidState(format!(
+                    "OS Keychain unavailable — refusing to persist session in plaintext: {kc_err}"
+                ))
+            })?;
+            clear_auth_from_private_file(&self.cache.data_dir);
+            let _ = self.cache.db.clear_auth_state();
+            *self.keychain_status.lock().await = "os-keychain".to_string();
+            *self.last_auth_error.lock().await = None;
+            self.innertube.set_auth(state.clone()).await;
+        }
         if state.cookie.is_some() {
-            // Bump epoch & drop any cached pre-auth (guest/seasonal) Home feed & hero so a stale
-            // guest response can never mask the first authenticated sync.
             self.home_epoch.fetch_add(1, Ordering::SeqCst);
             *self.home_sections_cache.lock().await = None;
             *self.featured_selection.lock().await = None;
-        }
-        match save_auth_to_keychain(&state) {
-            Ok(()) => {
-                *self.keychain_status.lock().await = "os-keychain".to_string();
-                *self.last_auth_error.lock().await = None;
-                let _ = self.cache.db.clear_auth_state();
-            }
-            Err(_kc_err) => match save_auth_to_private_file(&self.cache.data_dir, &state) {
-                Ok(()) => {
-                    *self.keychain_status.lock().await = "app-private-0600".to_string();
-                    *self.last_auth_error.lock().await = None;
-                    let _ = self.cache.db.clear_auth_state();
-                }
-                Err(file_err) => {
-                    *self.keychain_status.lock().await = "sqlite-fallback".to_string();
-                    *self.last_auth_error.lock().await = Some(file_err);
-                    self.cache.db.save_auth_state(&state)?;
-                }
-            },
         }
         Ok(())
     }
@@ -424,18 +435,24 @@ impl SanjeVibeCore {
             auth_user: Some(normalized_user),
             page_id: None,
         };
-        let storage_mode = match save_auth_to_keychain(&auth) {
-            Ok(()) => "os-keychain".to_string(),
-            Err(_kc_err) => {
-                save_auth_to_private_file(&self.cache.data_dir, &auth).map_err(|e| {
-                    crate::error::CoreError::InvalidState(format!(
-                        "Could not store session securely: {e}"
-                    ))
-                })?;
-                "app-private-0600".to_string()
-            }
+        #[cfg(target_os = "android")]
+        let storage_mode = {
+            // Encrypted persistence is handled in AndroidKeyStore (MainActivity.kt).
+            // Never write plaintext session cookies to disk or SQLite on Android.
+            let _ = self.cache.db.clear_auth_state();
+            "android-keystore-memory".to_string()
         };
-        let _ = self.cache.db.clear_auth_state();
+        #[cfg(not(target_os = "android"))]
+        let storage_mode = {
+            save_auth_to_keychain(&auth).map_err(|kc_err| {
+                crate::error::CoreError::InvalidState(format!(
+                    "OS Keychain unavailable — refusing to persist session in plaintext: {kc_err}"
+                ))
+            })?;
+            clear_auth_from_private_file(&self.cache.data_dir);
+            let _ = self.cache.db.clear_auth_state();
+            "os-keychain".to_string()
+        };
         *self.keychain_status.lock().await = storage_mode;
         *self.last_auth_error.lock().await = None;
         // Bump epoch and drop any stale guest/seasonal Home feed cached before this login so
@@ -2713,16 +2730,20 @@ mod tests {
         assert!(core.toggle_like(&song).unwrap());
         core.create_playlist("Favorites", std::slice::from_ref(&song))
             .unwrap();
-        core.set_auth(LocalAuthState {
+        // In unit tests, OS Keychain is disabled; confirm set_auth fails closed without writing plaintext,
+        // then populate in-memory auth directly for the settings-reset check.
+        let sample_auth = LocalAuthState {
             cookie: Some("SAPISID=test".into()),
             visitor_data: None,
             data_sync_id: None,
             account_name: Some("Skanda".into()),
             auth_user: Some("0".into()),
             page_id: None,
-        })
-        .await
-        .unwrap();
+        };
+        assert!(core.set_auth(sample_auth.clone()).await.is_err());
+        assert!(!core.cache.data_dir.join(".ytmusic_session.json").exists());
+        assert!(core.cache.db.load_auth_state().unwrap().cookie.is_none());
+        core.innertube.set_auth(sample_auth).await;
 
         // Mutate audio/DSP/DJ/volume/preset settings
         core.set_volume(0.42).await;

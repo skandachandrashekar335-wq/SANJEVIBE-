@@ -1,10 +1,61 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Only the signed-in owner can read, update, or delete their own synced music taste.
-    // SanjeVibe stores only song taste (likes, playlists, play/skip history, dislikes, presets).
+    // Only the signed-in owner can read, create, update, or delete their own synced music taste.
+    // SanjeVibe stores only song taste metadata (no audio files, no YouTube session cookies).
     match /users/{userId}/taste/{docId} {
-      allow read, write, delete: if request.auth != null && request.auth.uid == userId;
+      allow read, delete: if request.auth != null
+        && request.auth.uid == userId
+        && docId == 'profile';
+
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && docId == 'profile'
+        && request.resource.data.keys().hasAll([
+          'version',
+          'updatedAt',
+          'trackCount',
+          'likedCount',
+          'playlistCount',
+          'presetCount',
+          'backupJson'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'version',
+          'updatedAt',
+          'trackCount',
+          'likedCount',
+          'playlistCount',
+          'presetCount',
+          'backupJson',
+          'tastePreferencesJson'
+        ])
+        && request.resource.data.version is int
+        && request.resource.data.version >= 1
+        && request.resource.data.version <= 10
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 64
+        && request.resource.data.trackCount is int
+        && request.resource.data.trackCount >= 0
+        && request.resource.data.trackCount <= 50000
+        && request.resource.data.likedCount is int
+        && request.resource.data.likedCount >= 0
+        && request.resource.data.likedCount <= 50000
+        && request.resource.data.playlistCount is int
+        && request.resource.data.playlistCount >= 0
+        && request.resource.data.playlistCount <= 1000
+        && request.resource.data.presetCount is int
+        && request.resource.data.presetCount >= 0
+        && request.resource.data.presetCount <= 500
+        && request.resource.data.backupJson is string
+        && request.resource.data.backupJson.size() <= 950000
+        && (
+          !('tastePreferencesJson' in request.resource.data)
+          || (
+            request.resource.data.tastePreferencesJson is string
+            && request.resource.data.tastePreferencesJson.size() <= 16384
+          )
+        );
     }
 
     // Deny access to everything else by default.

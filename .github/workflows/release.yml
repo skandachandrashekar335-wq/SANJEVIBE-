@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build and publish (e.g. v1.0.0)"
         required: true
-        default: "v1.8.1"
+        default: "v1.8.2"
         type: string
 
 permissions:
@@ -20,15 +20,15 @@ jobs:
     name: Security, Test & Lint Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
       - name: Install Linux audio/WebKit dev libraries
@@ -37,31 +37,54 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libdbus-1-dev
       - run: npm ci
       - run: npm audit --omit=dev
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: npm run build
       - run: node --experimental-strip-types --test src/lib/*.test.ts
       - run: python3 scripts/configure-android-release.py --self-test
-      - name: Run cargo-audit (advisory check)
-        continue-on-error: true
+      - name: Run cargo-audit (fail-closed advisory gate)
         run: |
           cargo install --locked cargo-audit
           cargo audit
 
+  firestore-rules:
+    name: Firestore Rules Emulator Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Run synthetic Firestore rules emulator tests
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sv-rules-test
+          cp firestore.rules firebase.json tests/firestore.rules.test.mjs /tmp/sv-rules-test/
+          npm --prefix /tmp/sv-rules-test install --no-audit --no-fund firebase-tools@16.0.1 firebase@13.5.1 @firebase/rules-unit-testing@6.0.0
+          cd /tmp/sv-rules-test
+          ./node_modules/.bin/firebase emulators:exec \
+            --project demo-sanjevibe \
+            --only firestore \
+            "node --test firestore.rules.test.mjs"
+
   release-macos:
     name: Build macOS (arm64 .dmg)
-    needs: security-check
+    needs: [security-check, firestore-rules]
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
       - run: npm ci
@@ -91,7 +114,9 @@ jobs:
           OUT="artifacts"
           DMG="${OUT}/SanjeVibe_${VERSION}_aarch64.dmg"
           STAGE="$(mktemp -d)"
-          trap 'rm -rf "$STAGE"' EXIT
+          KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+          trap 'rm -rf "$STAGE" "$CERT_PATH" "$KEYCHAIN_PATH"' EXIT
           mkdir -p "$OUT"
           cp -R "$APP" "$STAGE/"
           xattr -cr "$STAGE/SanjeVibe.app"
@@ -130,25 +155,26 @@ jobs:
             hdiutil create -volname "SanjeVibe" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           fi
           hdiutil verify "$DMG"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sanjevibe-macos
           path: artifacts/SanjeVibe_*_aarch64.dmg
+          retention-days: 14
 
   release-windows:
     name: Build Windows (x64 .msi / .exe)
-    needs: security-check
+    needs: [security-check, firestore-rules]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
       - run: npm ci
@@ -169,21 +195,43 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Windows --self-check failed with exit code $($proc.ExitCode)" }
           $json = Get-Content $outFile -Raw | ConvertFrom-Json
           if (-not $json.ok) { throw "Windows --self-check JSON did not report ok=true" }
-      - uses: actions/upload-artifact@v4
+      - name: Scan built Windows installers for unexpected files or private credentials
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem "target/release/bundle/nsis/*.exe" | Select-Object -First 1).FullName
+          $msi = (Get-ChildItem "target/release/bundle/msi/*.msi" | Select-Object -First 1).FullName
+          if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) { throw "7z unavailable for Windows package inspection" }
+          foreach ($pkg in @($exe, $msi)) {
+            $tmp = Join-Path $env:TEMP ("sv-pkg-" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $tmp | Out-Null
+            try {
+              & 7z x -y "-o$tmp" "$pkg" | Out-Null
+              $bad = Get-ChildItem -Path $tmp -Recurse -File | Where-Object { $_.Name -match '(\.env|\.jks|\.keystore|keystore\.properties|google-services\.json|\.p12|\.pem|\.db$|\.sqlite$|\.map$)' }
+              if ($bad) { throw "Unexpected sensitive file found in $pkg" }
+            } finally {
+              Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sanjevibe-windows
           path: |
             target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
+          retention-days: 14
 
   release-android:
     name: Build & Emulator-Verify Android (.apk)
-    needs: security-check
+    needs: [security-check, firestore-rules]
     uses: ./.github/workflows/android-apk.yml
-    secrets: inherit
+    secrets:
+      ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
     with:
       tag: ${{ inputs.tag || github.ref_name }}
-      version_code: 19
+      version_code: 20
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)
@@ -191,15 +239,15 @@ jobs:
     continue-on-error: true
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-ios
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
       - run: npm ci
@@ -258,10 +306,11 @@ jobs:
             (cd /tmp/ipa && zip -r "${GITHUB_WORKSPACE}/artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa" Payload)
           fi
           ls -lh "artifacts/SanjeVibe-v${VERSION}-ios-unsigned.ipa"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sanjevibe-ios-experimental
           path: artifacts/SanjeVibe-v*-ios-unsigned.ipa
+          retention-days: 14
 
   publish-release:
     name: Publish GitHub Release + SHA256SUMS
@@ -271,8 +320,8 @@ jobs:
     if: ${{ !cancelled() && needs.release-macos.result == 'success' && needs.release-windows.result == 'success' && needs.release-android.result == 'success' && startsWith(inputs.tag || github.ref_name, 'v') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -302,7 +351,7 @@ jobs:
           echo "=== SHA256SUMS.txt ==="
           cat SHA256SUMS.txt
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

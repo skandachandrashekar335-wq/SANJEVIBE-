@@ -11,11 +11,20 @@ const KEYRING_ACCOUNT: &str = "ytmusic-innertube-auth";
 static KEYCHAIN_DISABLED_FOR_TESTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Disables OS Keychain access during loopback integration tests so tests never read,
-/// overwrite, or block on the host machine's real credential store.
+#[cfg(all(not(test), not(target_os = "android")))]
+static TEST_KEYCHAIN_SLOT: std::sync::Mutex<Option<LocalAuthState>> = std::sync::Mutex::new(None);
+
+/// Redirects OS Keychain calls to an in-memory slot during loopback integration tests so tests
+/// never read, overwrite, or block on the host machine's real credential store while still
+/// enforcing zero plaintext disk fallback.
 pub fn set_keychain_disabled_for_tests(disabled: bool) {
     #[cfg(all(not(test), not(target_os = "android")))]
-    KEYCHAIN_DISABLED_FOR_TESTS.store(disabled, std::sync::atomic::Ordering::SeqCst);
+    {
+        KEYCHAIN_DISABLED_FOR_TESTS.store(disabled, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut slot) = TEST_KEYCHAIN_SLOT.lock() {
+            *slot = None;
+        }
+    }
     #[cfg(any(test, target_os = "android"))]
     let _ = disabled;
 }
@@ -30,17 +39,36 @@ pub fn extract_sapisid(cookie_header: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+const MAX_COOKIE_INPUT_BYTES: usize = 256 * 1024;
+const MAX_TAKEOUT_JSON_BYTES: usize = 25 * 1024 * 1024;
+const MAX_TAKEOUT_SONGS: usize = 5_000;
+
+fn is_google_or_youtube_domain(raw_domain: &str) -> bool {
+    let clean = raw_domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    clean == "youtube.com"
+        || clean.ends_with(".youtube.com")
+        || clean == "google.com"
+        || clean.ends_with(".google.com")
+}
+
 /// Parses either a raw HTTP `Cookie` header (`SID=...; SAPISID=...`) OR a Netscape `cookies.txt`
 /// export into a normalized `name=value; ...` cookie header strictly for Google / YouTube Music
 /// domains. Never logs cookie values.
 pub fn parse_ytmusic_cookie_input(raw: &str) -> std::result::Result<String, String> {
+    if raw.len() > MAX_COOKIE_INPUT_BYTES {
+        return Err("Session input exceeds 256 KiB safety limit.".into());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Please paste a YouTube Music Cookie header or Netscape cookies.txt content.".into());
     }
     let looks_netscape = trimmed.lines().any(|line| {
         let l = line.trim();
-        !l.is_empty() && !l.starts_with('#') && l.split('\t').count() >= 7
+        !l.is_empty() && (!l.starts_with('#') || l.starts_with("#HttpOnly_")) && l.split('\t').count() >= 7
     });
 
     let header = if looks_netscape {
@@ -57,7 +85,7 @@ pub fn parse_ytmusic_cookie_input(raw: &str) -> std::result::Result<String, Stri
                 continue;
             }
             let domain = cols[0].to_lowercase();
-            if !domain.contains("youtube.com") && !domain.contains("google.com") {
+            if !is_google_or_youtube_domain(&domain) {
                 continue;
             }
             let name = cols[5].trim();
@@ -255,6 +283,18 @@ pub fn save_auth_to_private_file(
     let json = serde_json::to_string(state).map_err(|e| format!("Auth serialize failed: {e}"))?;
     let tmp = app_dir.join(".ytmusic_session.json.tmp");
     {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("Auth temp file create failed: {e}"))?
+        };
+        #[cfg(not(unix))]
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| format!("Auth temp file create failed: {e}"))?;
         f.write_all(json.as_bytes())
@@ -309,11 +349,17 @@ pub fn clear_auth_from_private_file(app_dir: &std::path::Path) {
 /// Parses Google Takeout `watch-history.json` (YouTube / YouTube Music) into deduplicated `Song`
 /// records so users can seed real listening history locally in one tap.
 pub fn parse_takeout_watch_history(raw_json: &str) -> std::result::Result<Vec<crate::models::Song>, String> {
+    if raw_json.len() > MAX_TAKEOUT_JSON_BYTES {
+        return Err("Takeout watch-history.json exceeds 25 MiB safety limit.".into());
+    }
     let arr: Vec<Value> = serde_json::from_str(raw_json)
         .map_err(|e| format!("Invalid Takeout watch-history.json: {e}"))?;
     let mut seen = std::collections::HashSet::new();
     let mut songs = Vec::new();
     for item in arr {
+        if songs.len() >= MAX_TAKEOUT_SONGS {
+            break;
+        }
         let url = item
             .get("titleUrl")
             .and_then(|v| v.as_str())
@@ -367,15 +413,25 @@ pub fn parse_takeout_watch_history(raw_json: &str) -> std::result::Result<Vec<cr
     Ok(songs)
 }
 
-fn extract_video_id_from_url(url: &str) -> Option<String> {
-    if !url.contains("youtube.com") && !url.contains("youtu.be") {
+fn extract_video_id_from_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return None;
     }
-    let query = url.split('?').nth(1)?;
-    for pair in query.split('&') {
-        if let Some(v) = pair.strip_prefix("v=") {
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let valid_host = host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be";
+    if !valid_host {
+        return None;
+    }
+    for (k, v) in parsed.query_pairs() {
+        if k == "v" {
             let clean = v.trim();
-            if !clean.is_empty() && clean.len() <= 20 && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            if !clean.is_empty()
+                && clean.len() <= 20
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
                 return Some(clean.to_string());
             }
         }
@@ -388,7 +444,10 @@ fn extract_video_id_from_url(url: &str) -> Option<String> {
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn save_auth_to_keychain(state: &LocalAuthState) -> std::result::Result<(), String> {
     if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Keychain disabled during tests".to_string());
+        if let Ok(mut slot) = TEST_KEYCHAIN_SLOT.lock() {
+            *slot = Some(state.clone());
+        }
+        return Ok(());
     }
     let json = serde_json::to_string(state).map_err(|e| format!("Keychain serialize failed: {e}"))?;
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
@@ -411,7 +470,7 @@ pub fn save_auth_to_keychain(_state: &LocalAuthState) -> std::result::Result<(),
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn load_auth_from_keychain() -> std::result::Result<Option<LocalAuthState>, String> {
     if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
-        return Ok(None);
+        return Ok(TEST_KEYCHAIN_SLOT.lock().ok().and_then(|s| s.clone()));
     }
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| format!("Keychain entry error: {e}"))?;
@@ -433,6 +492,9 @@ pub fn load_auth_from_keychain() -> std::result::Result<Option<LocalAuthState>, 
 #[cfg(all(not(test), not(target_os = "android")))]
 pub fn clear_auth_from_keychain() {
     if KEYCHAIN_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Ok(mut slot) = TEST_KEYCHAIN_SLOT.lock() {
+            *slot = None;
+        }
         return;
     }
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
@@ -514,5 +576,70 @@ fn contains_logged_out_message(val: &Value) -> bool {
         }
         Value::Array(arr) => arr.iter().any(contains_logged_out_message),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn netscape_cookie_domain_and_takeout_host_reject_spoofed_domains() {
+        assert!(is_google_or_youtube_domain(".music.youtube.com"));
+        assert!(is_google_or_youtube_domain("youtube.com"));
+        assert!(is_google_or_youtube_domain(".google.com"));
+        assert!(!is_google_or_youtube_domain("evil-youtube.com"));
+        assert!(!is_google_or_youtube_domain("youtube.com.evil.example"));
+        assert!(!is_google_or_youtube_domain("notgoogle.com"));
+
+        assert_eq!(
+            extract_video_id_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://evil-youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://evil.example/?next=youtube.com&v=abc123"),
+            None
+        );
+        assert_eq!(
+            extract_video_id_from_url("javascript:youtube.com/?v=abc123"),
+            None
+        );
+    }
+
+    #[test]
+    fn cookie_input_and_takeout_enforce_size_limits() {
+        let huge_cookie = "A".repeat(MAX_COOKIE_INPUT_BYTES + 1);
+        assert!(parse_ytmusic_cookie_input(&huge_cookie).is_err());
+
+        let netscape = "\
+#HttpOnly_.evil-youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tevilval
+#HttpOnly_.music.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tgoodval
+";
+        let header = parse_ytmusic_cookie_input(netscape).expect("valid netscape");
+        assert!(header.contains("SAPISID=goodval"));
+        assert!(!header.contains("evilval"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_auth_file_uses_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        let st = LocalAuthState {
+            cookie: Some("SAPISID=test; SID=test".into()),
+            ..Default::default()
+        };
+        save_auth_to_private_file(td.path(), &st).unwrap();
+        let mode = std::fs::metadata(td.path().join(".ytmusic_session.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        clear_auth_from_private_file(td.path());
     }
 }

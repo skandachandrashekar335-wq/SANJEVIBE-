@@ -5,8 +5,7 @@ pub mod parser;
 use crate::error::{CoreError, Result};
 use crate::innertube::auth::{
     extract_sapisid, is_innertube_response_logged_out, is_innertube_response_signed_in,
-    merge_set_cookie_headers, normalize_auth_state,
-    save_auth_to_keychain, save_auth_to_private_file,
+    merge_set_cookie_headers, normalize_auth_state, save_auth_to_keychain,
 };
 use crate::innertube::client::{
     compute_sapisidhash_header, ANDROID_VR, API_URL_YOUTUBE_MUSIC, IOS, ORIGIN_YOUTUBE,
@@ -100,14 +99,51 @@ pub struct InnerTubeClient {
     api_base_override: RwLock<Option<String>>,
 }
 
+fn is_allowed_innertube_redirect(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    const SUFFIXES: &[&str] = &[
+        "youtube.com",
+        "google.com",
+        "googlevideo.com",
+        "googleapis.com",
+        "youtube-nocookie.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+fn truncate_error_body(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 impl InnerTubeClient {
     pub fn new() -> Result<Self> {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_allowed_innertube_redirect(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(12))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(6)
             .tcp_nodelay(true)
+            .redirect(redirect_policy)
             .gzip(true)
             .deflate(true)
             .build()?;
@@ -1074,12 +1110,15 @@ impl InnerTubeClient {
     }
 
     async fn persist_rotated_auth(&self, state: &LocalAuthState) {
-        // Atomic persistence without logging any cookie values.
-        if save_auth_to_keychain(state).is_ok() {
-            return;
+        // Never silently downgrade rotated session cookies to plaintext files or SQLite.
+        // Desktop & iOS persist strictly to OS Keychain; Android holds rotated cookies in RAM.
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = save_auth_to_keychain(state);
         }
-        if let Some(dir) = self.app_dir.get() {
-            let _ = save_auth_to_private_file(dir, state);
+        #[cfg(target_os = "android")]
+        {
+            let _ = state;
         }
     }
 
@@ -1279,7 +1318,7 @@ impl InnerTubeClient {
             }
             return Err(CoreError::Http {
                 status: code,
-                message: text,
+                message: truncate_error_body(&text, 512),
             });
         }
         if has_login_cookie {

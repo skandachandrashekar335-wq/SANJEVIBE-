@@ -2,6 +2,24 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [1.8.2] - 2026-12-27
+
+### Security Hardening
+- **Sanitized Auth IPC & Scoped Events (`src-tauri/src/lib.rs`, `models.rs`, `sanjevibe-api.ts`, `App.tsx`):** Replaced raw `LocalAuthState` returned to React and emitted globally with cookie-free `AuthViewState` (`hasCookie`, `accountName`, `authUser`, `pageId`); removed unused `set_auth_state` command; scoped `AUTH_EVENT_NAME` and `HOME_EVENT_NAME` to `"main"` via `app.emit_to("main", ...)` so `external-display` never receives auth/home payloads.
+- **OS-Backed Session Storage & Zero Plaintext Fallback (`crates/sanjevibe-core/src/lib.rs`, `innertube/auth.rs`, `innertube/mod.rs`, `scripts/configure-android-release.py`):**
+  - **Android:** Added pure-Kotlin `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit key) encrypted session storage inside `MODE_PRIVATE` `SharedPreferences` (`allowBackup="false"`), automatic migration & deletion of legacy `.ytmusic_session.json`, and full Keystore + `CookieManager` wipe on logout.
+  - **macOS / Windows / Linux / iOS:** Enforced `keyring` OS Keychain storage (`apple-native` on macOS/iOS, `windows-native` on Windows, Secret Service on Linux) with one-time migration and deletion of legacy plaintext `.ytmusic_session.json` / SQLite `auth_state`; removed silent plaintext downgrade on `set_auth()` and `persist_rotated_auth()`.
+  - Set `mode(0o600)` at file creation for test/helper private files and `0600` permissions on `sanjevibe.sqlite` (+ `-wal`/`-shm`) on Unix.
+- **WebView & Desktop OAuth Hardening (`configure-android-release.py`, `src-tauri/src/lib.rs`, `desktop_oauth.rs`, `tauri.conf.json`):**
+  - Android `signInYouTubeMusic`: replaced prefix `startsWith` check with exact `Uri` scheme/host check (`https://music.youtube.com`), added `shouldOverrideUrlLoading` allowlist, disabled file/content access and mixed content, added `WebView.destroy()` cleanup, and verified Tauri app origin in `NativeAuthBridge`.
+  - Desktop `google-signin`: added `.on_navigation(is_allowed_signin_url)` HTTPS Google/YouTube origin guard.
+  - Desktop OAuth (`desktop_oauth.rs`): replaced Windows `cmd /C start` with `rundll32 url.dll,FileProtocolHandler` (avoiding `&` metacharacter hazards), tightened `GET /callback` matching, added constant-time `state` comparison, capped loopback accepts (`25`), disabled token-exchange redirects (`Policy::none()`), and truncated error descriptions.
+  - Tightened CSP to `script-src 'self'` (removed unused `https://apis.google.com`).
+- **Firestore Rules & Client Payload Validation (`firestore.rules`, `src/lib/firebase.ts`, `tests/firestore.rules.test.mjs`):** Restricted rules to `docId == 'profile'`, required/allowed keys, integer bounds, and size limits (`backupJson <= 950000`, `tastePreferencesJson <= 16384`), added UTF-8 byte checks and `https://` thumbnail filtering in `firebase.ts`, and added isolated emulator rules tests (`demo-sanjevibe`) wired into CI.
+- **Network, Media & Import Limits (`downloader.rs`, `cache/mod.rs`, `db.rs`, `innertube/mod.rs`, `lyrics/mod.rs`, `thumb_cache.rs`, `view_models.rs`):** Added HTTPS host allowlists, `200 MiB` audio / `2 MiB` range & manifest / `1000` HLS segment / `8 MiB` segment / `1 MiB` lyrics / `4096 px` artwork / `25 MiB` Takeout / `5 MiB` backup & CSV caps; canonical containment in `resolve_offline_file`; strict Netscape/Takeout domain host checks (plus `#HttpOnly_`-only Netscape parsing fix); DSP clamping on backup import; `https://github.com/` check on release links; and bounded HTTP error bodies.
+- **Supply Chain & CI Hardening (`.github/workflows/*.yml`, `dependabot.yml`, `Cargo.lock`):** SHA-pinned all 11 GitHub Actions, made `cargo-audit` fail-closed, added `npm audit --omit=dev` and Firestore emulator tests to CI, replaced `secrets: inherit` with explicit Android secrets, passed `apksigner` passwords via `env:`, moved macOS temp cert cleanup into `trap`, bounded artifact retention (`7–14` days), added weekly grouped Dependabot config, and updated yanked Rust crates (`serde` `1.0.229` -> `1.0.230`, `pin-project-lite` `0.2.17` -> `0.2.19`).
+- **Documentation & Tests:** Added `docs/SECURITY_ARCHITECTURE.md`, `docs/SECURITY_TESTS.md`, `.env.example`, and `src/lib/security-hardening.test.ts`; updated `SECURITY.md` and `PRIVACY.md`. Bumped Android `versionCode` to `20`.
+
 ## [1.8.1] - 2026-12-26
 
 ### Fixed
