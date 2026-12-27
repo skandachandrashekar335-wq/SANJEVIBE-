@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y openjdk-21-jre-headless
           mkdir -p /tmp/sv-rules-test
           cp firestore.rules firebase.json tests/firestore.rules.test.mjs /tmp/sv-rules-test/
-          npm --prefix /tmp/sv-rules-test install --no-audit --no-fund --silent firebase-tools@14 firebase@13 @firebase/rules-unit-testing@4
+          npm --prefix /tmp/sv-rules-test install --no-audit --no-fund firebase-tools@16.0.1 firebase@13.5.1 @firebase/rules-unit-testing@6.0.0
           cd /tmp/sv-rules-test
           ./node_modules/.bin/firebase emulators:exec \
             --project demo-sanjevibe \
