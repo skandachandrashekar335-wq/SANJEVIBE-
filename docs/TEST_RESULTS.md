@@ -23,5 +23,5 @@ All results below reflect commands actually executed during the `v1.8.1` release
 | macOS Apple Silicon (`arm64`) | Native release `.app` build + ad-hoc `codesign` + `--self-check` + CI `.dmg` | Verified locally and in CI |
 | Windows (`x64`) | Native `windows-latest` CI build (`.msi`/`.exe`) + Rust workspace tests + `--self-check` | CI verified (no physical Windows PC available) |
 | Android (`arm64-v8a` + `armeabi-v7a`, `vc19`) | Signed APK (`v2`/`v3`, `16 KB` ELF) + API 34 & API 35 emulator smoke tests | CI/emulator verified |
-| Samsung Galaxy A73 (`R5CT42Y701R`) | Physical USB device test | **NOT TESTED** (`adb devices -l` empty during session) |
+| Samsung Galaxy A73 | Physical USB device test | **NOT TESTED** (`adb devices -l` empty during session) |
 | iOS (`arm64` unsigned `.ipa`) | CI `macos-15` archive + `scripts/prepare-altstore.py` bundle/plist/size check | CI metadata verified (no physical iPhone sideload test in session) |

@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a reproducible problem with SanjeVibe
+body:
+  - type: markdown
+    attributes:
+      value: "This report is public. For security concerns, follow [SECURITY.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/SECURITY.md). Remove cookies, emails, local paths, device IDs and personal data."
+  - type: input
+    id: environment
+    attributes:
+      label: App version, OS version and architecture
+      placeholder: v1.8.2, Android 15, ARM64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include whether this happens in guest mode.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What did you expect and what happened instead?
+    validations:
+      required: true

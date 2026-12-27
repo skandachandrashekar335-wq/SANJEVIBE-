@@ -48,3 +48,15 @@ google-services.json
 # OS / Editor
 .DS_Store
 *.swp
+
+# Local credentials and private audit notes
+*.pfx
+*.key
+*.pem
+*.p8
+*.mobileconfig
+*firebase-adminsdk*.json
+service-account*.json
+serviceAccount*.json
+.ytmusic_session.json
+security-audit-private*.md
