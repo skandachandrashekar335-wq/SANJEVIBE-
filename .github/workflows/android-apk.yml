@@ -13,6 +13,15 @@ on:
         required: false
         default: 20
         type: number
+    secrets:
+      ANDROID_KEY_BASE64:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
+      ANDROID_GOOGLE_SERVICES_JSON_BASE64:
+        required: true
   workflow_dispatch:
     inputs:
       tag:
