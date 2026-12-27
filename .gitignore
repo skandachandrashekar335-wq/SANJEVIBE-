@@ -30,6 +30,7 @@ stitch-export/
 # Environment, local databases, caches, cookies & auth files
 .env
 .env.*
+!.env.example
 *.db
 *.db*
 *.sqlite
