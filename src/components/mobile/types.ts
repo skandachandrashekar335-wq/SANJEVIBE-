@@ -7,7 +7,7 @@ import type {
   DjDeckControls,
   EngineerParams,
   FeaturedSelection,
-  LocalAuthState,
+  AuthViewState,
   MixerConfig,
   PageRef,
   PlaybackStateEvent,
@@ -65,7 +65,7 @@ export interface MobileShellProps {
   engineerParams: EngineerParams;
   djControls: DjDeckControls;
   studioPresets: StudioPreset[];
-  authState: LocalAuthState | null;
+  authState: AuthViewState | null;
   authDiagnostics: AuthDiagnostics | null;
   firebaseUser: FirebaseTasteUser | null;
   statusMessage: string | null;

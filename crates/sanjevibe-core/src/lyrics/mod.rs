@@ -16,7 +16,9 @@ const LYRICSPLUS_SERVERS: &[&str] = &[
     "https://lyricsplus.binimum.org",
     "https://lyricsplus.prjktla.my.id",
 ];
-const USER_AGENT_STR: &str = "SanjeVibe/0.1 (https://github.com/sanjevibe)";
+const USER_AGENT_STR: &str =
+    "SanjeVibe/1.8 (https://github.com/skandachandrashekar335-wq/SANJEVIBE-)";
+const MAX_LYRICS_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB cap
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +28,22 @@ struct LrclibResult {
     plain_lyrics: Option<String>,
 }
 
+async fn read_capped_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(16 * 1024);
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
+}
+
 /// Async lyrics client: LyricsPlus primary (word-synced) -> LRCLIB fallback -> romanization.
 pub struct LyricsClient {
     http: reqwest::Client,
@@ -33,9 +51,17 @@ pub struct LyricsClient {
 
 impl LyricsClient {
     pub fn new() -> Result<Self> {
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 || attempt.url().scheme() != "https" {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(12))
+            .redirect(redirect)
             .user_agent(USER_AGENT_STR)
             .build()?;
         Ok(Self { http })
@@ -94,7 +120,7 @@ impl LyricsClient {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = resp.bytes().await else {
+            let Some(bytes) = read_capped_bytes(resp, MAX_LYRICS_RESPONSE_BYTES).await else {
                 continue;
             };
             let parsed = parse_lyrics_plus(&bytes);
@@ -126,7 +152,13 @@ impl LyricsClient {
             let Ok(resp) = self.http.get(url).send().await else {
                 continue;
             };
-            let Ok(mut results) = resp.json::<Vec<LrclibResult>>().await else {
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Some(bytes) = read_capped_bytes(resp, MAX_LYRICS_RESPONSE_BYTES).await else {
+                continue;
+            };
+            let Ok(mut results) = serde_json::from_slice::<Vec<LrclibResult>>(&bytes) else {
                 continue;
             };
 

@@ -74,7 +74,7 @@ import {
   type EngineerParams,
   type FeaturedSelection,
   type HomeSyncPayload,
-  type LocalAuthState,
+  type AuthViewState,
   type MixerConfig,
   type PlaybackStateEvent,
   type PlaylistRecord,
@@ -162,10 +162,8 @@ export default function App() {
   const [libraryTracks, setLibraryTracks] = useState<TrackRecord[]>([]);
   const [downloads, setDownloads] = useState<TrackRecord[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistRecord[]>([]);
-  const [authState, setAuthState] = useState<LocalAuthState>({
-    cookie: null,
-    visitorData: null,
-    dataSyncId: null,
+  const [authState, setAuthState] = useState<AuthViewState>({
+    hasCookie: false,
     accountName: null,
   });
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -521,6 +519,34 @@ export default function App() {
         .then((fn) => {
           unlistenDownload = fn;
         });
+
+      // Android: restore encrypted session once from Android Keystore into Rust memory
+      // (never stored in React state or localStorage; cleared from JS scope immediately).
+      if (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent)) {
+        const win = window as unknown as {
+          __SANJEVIBE_NATIVE_AUTH__?: {
+            loadSecureSession?: () => Promise<{ cookie: string; authUser?: string | null } | null>;
+          };
+        };
+        const loader = win.__SANJEVIBE_NATIVE_AUTH__?.loadSecureSession;
+        if (loader) {
+          void loader()
+            .then(async (session) => {
+              if (!session?.cookie) return;
+              const payload = await sanjeVibeApi.importYtmusicSession(
+                session.cookie,
+                undefined,
+                session.authUser ?? undefined
+              );
+              if (applyHomePayload(payload)) {
+                void refreshLibrary();
+              }
+            })
+            .catch(() => {
+              // Keystore empty or unavailable — remain cleanly in Guest mode
+            });
+        }
+      }
       if (!isVinylMode) {
         void refreshLibrary();
         // Fast local hero preview first, then live InnerTube full-Home taste sync in background
@@ -1029,6 +1055,18 @@ export default function App() {
 
   const handleSignOutYouTubeMusic = useCallback(() => {
     if (!isTauriRuntime()) return;
+    if (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent)) {
+      const win = window as unknown as {
+        __SANJEVIBE_NATIVE_AUTH__?: {
+          clearSecureSession?: () => void;
+        };
+      };
+      try {
+        win.__SANJEVIBE_NATIVE_AUTH__?.clearSecureSession?.();
+      } catch {
+        // Non-fatal; Rust clear_auth_state still runs below
+      }
+    }
     void sanjeVibeApi
       .clearAuthState()
       .then(async (epoch) => {
@@ -1039,9 +1077,7 @@ export default function App() {
         setFeaturedSelection(null);
         setTasteProfile(null);
         setAuthState({
-          cookie: null,
-          visitorData: null,
-          dataSyncId: null,
+          hasCookie: false,
           accountName: null,
           authUser: null,
           pageId: null,
@@ -1712,7 +1748,7 @@ export default function App() {
               homeSectionsSynced={homeSectionsSynced}
               authDiagnostics={authDiagnostics}
               homeSyncing={homeSyncing}
-              hasYtCookie={Boolean(authState.cookie)}
+              hasYtCookie={Boolean(authState.hasCookie)}
               onSyncTasteNow={() => void refreshTasteSelection(true)}
               onReconnectYtMusic={handleOpenAuthModal}
               onAutoMixQueue={handleAutoMixQueue}

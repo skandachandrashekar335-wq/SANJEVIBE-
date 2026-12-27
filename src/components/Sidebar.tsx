@@ -21,7 +21,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import type { FirebaseTasteUser } from "../lib/firebase";
 import type {
   AuthDiagnostics,
-  LocalAuthState,
+  AuthViewState,
   PlaylistRecord,
 } from "../lib/sanjevibe-api";
 
@@ -51,7 +51,7 @@ interface SidebarProps {
   onExportBackup: () => void;
   onImportBackup: (json: string) => void;
   onOpenCsvImport?: () => void;
-  authState: LocalAuthState;
+  authState: AuthViewState;
   authDiagnostics: AuthDiagnostics | null;
   firebaseUser: FirebaseTasteUser | null;
   onOpenAuthModal: () => void;

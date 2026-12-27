@@ -667,6 +667,28 @@ pub struct LocalAuthState {
     pub page_id: Option<String>,
 }
 
+/// Sanitized authentication view model safe for frontend IPC and window events.
+/// Never carries raw session cookies, visitor tokens, or `data_sync_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthViewState {
+    pub has_cookie: bool,
+    pub account_name: Option<String>,
+    pub auth_user: Option<String>,
+    pub page_id: Option<String>,
+}
+
+impl From<&LocalAuthState> for AuthViewState {
+    fn from(s: &LocalAuthState) -> Self {
+        Self {
+            has_cookie: s.cookie.as_deref().is_some_and(|c| !c.trim().is_empty()),
+            account_name: s.account_name.clone(),
+            auth_user: s.auth_user.clone(),
+            page_id: s.page_id.clone(),
+        }
+    }
+}
+
 /// Safe auth diagnostics payload (cookie key names & sync counts only — zero secret values).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

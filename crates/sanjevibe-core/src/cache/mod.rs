@@ -307,11 +307,24 @@ impl CacheManager {
     }
 
     /// Always checks the dedicated SQLite `downloads` table first, then legacy `tracks.local_file`,
-    /// returning a path only if the file still exists and is non-empty (true offline priority).
+    /// returning a path only if it resolves strictly inside `data_dir` and is non-empty.
     pub fn resolve_offline_file(&self, video_id: &str) -> Option<PathBuf> {
+        let base = std::fs::canonicalize(&self.data_dir).ok()?;
+        let verify_inside = |raw: String| -> Option<PathBuf> {
+            let p = PathBuf::from(raw);
+            let canonical = std::fs::canonicalize(&p).ok()?;
+            if canonical.starts_with(&base)
+                && std::fs::metadata(&canonical)
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false)
+            {
+                Some(p)
+            } else {
+                None
+            }
+        };
         if let Ok(Some(rec)) = self.db.get_download_record(video_id) {
-            let p = PathBuf::from(&rec.local_path);
-            if p.exists() && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false) {
+            if let Some(p) = verify_inside(rec.local_path) {
                 return Some(p);
             }
         }
@@ -320,8 +333,7 @@ impl CacheManager {
             .ok()
             .flatten()
             .and_then(|t| t.local_path)
-            .map(PathBuf::from)
-            .filter(|p| p.exists() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+            .and_then(verify_inside)
     }
 
     /// Saves a track permanently to `downloads/` for offline playback outside LRU eviction.

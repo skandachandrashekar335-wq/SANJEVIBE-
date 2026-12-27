@@ -194,10 +194,8 @@ export interface ImportSummary {
   tracksToDownload: Song[];
 }
 
-export interface LocalAuthState {
-  cookie: string | null;
-  visitorData: string | null;
-  dataSyncId: string | null;
+export interface AuthViewState {
+  hasCookie: boolean;
   accountName: string | null;
   authUser?: string | null;
   pageId?: string | null;
@@ -467,12 +465,11 @@ export const sanjeVibeApi = {
   browsePage: (kind: RefKind, id: string, params?: string) =>
     call<BrowsePage>("browse_page", { kind, id, params: params ?? null }),
 
-  // Local-Only Google Auth
-  getAuthState: () => call<LocalAuthState>("get_auth_state"),
-  setAuthState: (auth: LocalAuthState) => call<void>("set_auth_state", { auth }),
+  // Local-Only Google Auth (sanitized view model — raw cookies stay inside Rust/Keychain)
+  getAuthState: () => call<AuthViewState>("get_auth_state"),
   clearAuthState: () => call<number>("clear_auth_state"),
   openGoogleSignIn: () => call<void>("open_google_signin"),
-  completeGoogleSignIn: () => call<LocalAuthState>("complete_google_signin"),
+  completeGoogleSignIn: () => call<AuthViewState>("complete_google_signin"),
   desktopGoogleSignIn: () => call<string>("desktop_google_sign_in"),
   importYtmusicSession: (
     rawInput: string,
@@ -646,12 +643,12 @@ export const sanjeVibeApi = {
   },
 
   onAuthUpdated: async (
-    handler: (auth: LocalAuthState) => void
+    handler: (auth: AuthViewState) => void
   ): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) {
       return () => {};
     }
-    return listen<LocalAuthState>(AUTH_EVENT_NAME, (event) => {
+    return listen<AuthViewState>(AUTH_EVENT_NAME, (event) => {
       handler(event.payload);
     });
   },

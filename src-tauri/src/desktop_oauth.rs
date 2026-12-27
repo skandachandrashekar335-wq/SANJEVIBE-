@@ -76,9 +76,29 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = (ab.len() != bb.len()) as u8;
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn parse_callback_query(request_line: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let path = request_line.split_whitespace().nth(1)?;
-    let query = path.split('?').nth(1)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?;
+    if method != "GET" {
+        return None;
+    }
+    let path_and_query = parts.next()?;
+    let (path, query) = path_and_query.split_once('?')?;
+    if path != "/callback" {
+        return None;
+    }
     let mut code = None;
     let mut state = None;
     let mut error = None;
@@ -96,11 +116,25 @@ fn parse_callback_query(request_line: &str) -> Option<(Option<String>, Option<St
     Some((code, state, error))
 }
 
+fn is_callback_request_line(request_line: &str) -> bool {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_and_query = parts.next().unwrap_or("");
+    let path = path_and_query.split('?').next().unwrap_or("");
+    method == "GET" && path == "/callback"
+}
+
 fn open_system_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?") {
+        return Err("Refusing to open unexpected OAuth authorization URL.".into());
+    }
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(url).status();
+    // Avoid `cmd.exe /C start` where unquoted `&` query separators act as shell command chains.
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", url]).status();
+    let status = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .status();
     #[cfg(target_os = "linux")]
     let status = Command::new("xdg-open").arg(url).status();
 
@@ -174,15 +208,21 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
             .set_nonblocking(true)
             .map_err(|e| format!("Failed to set loopback nonblocking: {e}"))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(CALLBACK_TIMEOUT_SECS);
+        let mut attempts: u32 = 0;
+        const MAX_LOOPBACK_CONNECTIONS: u32 = 25;
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    attempts += 1;
+                    if attempts > MAX_LOOPBACK_CONNECTIONS {
+                        return Err("Too many loopback requests during OAuth callback.".into());
+                    }
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
-                    if !first_line.contains("/callback") {
+                    if !is_callback_request_line(first_line) {
                         respond_html(
                             &mut stream,
                             "404 Not Found",
@@ -202,15 +242,19 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
                         return Err("Malformed OAuth callback query.".into());
                     };
                     if let Some(err) = maybe_err {
+                        let safe_err: String = err.chars().take(64).collect();
                         respond_html(
                             &mut stream,
                             "200 OK",
                             "Sign-in cancelled",
                             "You can close this tab and return to SanjeVibe.",
                         );
-                        return Err(format!("Google sign-in cancelled or failed: {err}"));
+                        return Err(format!("Google sign-in cancelled or failed: {safe_err}"));
                     }
-                    if maybe_state.as_deref() != Some(expected_state.as_str()) {
+                    if !maybe_state
+                        .as_deref()
+                        .is_some_and(|s| constant_time_eq(s, &expected_state))
+                    {
                         respond_html(
                             &mut stream,
                             "400 Bad Request",
@@ -262,6 +306,7 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
@@ -270,13 +315,20 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("Token exchange network error: {e}"))?;
+    let status = resp.status();
     let parsed: TokenResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid token response from Google: {e}"))?;
+        .map_err(|e| format!("Invalid token response from Google (HTTP {status}): {e}"))?;
 
-    if let Some(err) = parsed.error {
-        let desc = parsed.error_description.unwrap_or_default();
+    if !status.is_success() || parsed.error.is_some() {
+        let err = parsed.error.unwrap_or_else(|| format!("HTTP {status}"));
+        let desc: String = parsed
+            .error_description
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
         return Err(format!("Google token exchange failed: {err} {desc}").trim().to_string());
     }
     parsed
@@ -302,5 +354,11 @@ mod tests {
         assert_eq!(code.as_deref(), Some("4/abc123"));
         assert_eq!(state.as_deref(), Some("xyz789"));
         assert!(err.is_none());
+        assert!(!is_callback_request_line("POST /callback?code=1&state=2 HTTP/1.1"));
+        assert!(!is_callback_request_line("GET /other?x=/callback HTTP/1.1"));
+        assert!(is_callback_request_line("GET /callback?code=1&state=2 HTTP/1.1"));
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc", "abcd"));
     }
 }

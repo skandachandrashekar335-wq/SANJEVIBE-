@@ -7,8 +7,62 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024; // 256 KiB fast initial burst for quick first PCM
 pub const CHUNK_BYTES: u64 = 512 * 1024; // 512 KiB sequential chunks (well under 4 MB RAM cap)
+pub const MAX_AUDIO_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB hard download cap
+const MAX_RANGE_MEM_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard in-memory range chunk cap
+const MAX_HLS_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HLS_SEGMENTS: usize = 1000;
+const MAX_HLS_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_CHUNKS: usize = 1; // Sequential paced requests prevent CDN burst 403s
 const CHUNK_PACE_MS: u64 = 15;
+
+pub fn is_allowed_media_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+        return false;
+    };
+    if cfg!(test) && (host == "127.0.0.1" || host == "localhost") && parsed.scheme() == "http" {
+        return true;
+    }
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return false;
+        }
+    }
+    const ALLOWED_MEDIA_SUFFIXES: &[&str] = &[
+        "googlevideo.com",
+        "youtube.com",
+        "googleapis.com",
+        "ytimg.com",
+    ];
+    ALLOWED_MEDIA_SUFFIXES
+        .iter()
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            return Err(CoreError::InvalidState(format!(
+                "response exceeded size limit ({cl} > {max_bytes})"
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::InvalidState(format!(
+                "response body exceeded size limit ({max_bytes})"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 /// Downloads a remote audio stream using default headers (kept for compatibility).
 pub async fn download_range_parallel(
@@ -43,6 +97,11 @@ pub async fn download_with_headers(
     dest: &Path,
     on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
 ) -> Result<()> {
+    if !is_allowed_media_url(url) {
+        return Err(CoreError::InvalidState(
+            "audio stream URL rejected by media host allowlist".into(),
+        ));
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -70,11 +129,18 @@ pub async fn download_with_headers(
 
     // If server ignored Range (200 whole body) or total fits inside chunk 0, write directly.
     let total = match total_opt {
+        Some(t) if t > MAX_AUDIO_FILE_BYTES => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(CoreError::InvalidState(format!(
+                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+            )));
+        }
         Some(t) if t > first_bytes.len() as u64 => t,
         _ => {
             let mut file = tokio::fs::File::create(&part_path).await?;
             file.write_all(&first_bytes).await?;
             file.flush().await?;
+            let _ = file.sync_all().await;
             tokio::fs::rename(&part_path, dest).await?;
             if let Some(cb) = on_progress {
                 cb(1.0);
@@ -133,6 +199,7 @@ pub async fn download_with_headers(
     }
 
     file.flush().await?;
+    let _ = file.sync_all().await;
     drop(file);
     tokio::fs::rename(&part_path, dest).await?;
     Ok(())
@@ -194,7 +261,7 @@ async fn fetch_range_once(
                                 None
                             }
                         });
-                    let bytes = resp.bytes().await?.to_vec();
+                    let bytes = read_response_capped(resp, MAX_RANGE_MEM_BYTES).await?;
                     if bytes.is_empty() && from > 0 {
                         return Err(CoreError::InvalidState(format!(
                             "empty range response for {from}-{to}"
@@ -255,10 +322,22 @@ async fn download_streaming_get(
     }
 
     let total = resp.content_length().unwrap_or(0);
+    if total > MAX_AUDIO_FILE_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "streaming audio exceeds max size cap ({total} > {MAX_AUDIO_FILE_BYTES})"
+        )));
+    }
     let mut file = tokio::fs::File::create(part_path).await?;
     let mut written: u64 = 0;
 
     while let Some(chunk) = resp.chunk().await? {
+        if written.saturating_add(chunk.len() as u64) > MAX_AUDIO_FILE_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(CoreError::InvalidState(
+                "streaming audio exceeded max size cap".into(),
+            ));
+        }
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
         if total > 0 {
@@ -274,6 +353,7 @@ async fn download_streaming_get(
     }
 
     file.flush().await?;
+    let _ = file.sync_all().await;
     drop(file);
     tokio::fs::rename(part_path, dest).await?;
     if let Some(cb) = on_progress {
@@ -381,7 +461,7 @@ pub fn parse_hls_audio_playlist_url(master_m3u8: &str) -> Option<String> {
         let Some((uri, _)) = after_uri.split_once('"') else {
             continue;
         };
-        if uri.is_empty() || uri.contains("hls_timedtext") {
+        if !is_allowed_media_url(uri) || uri.contains("hls_timedtext") {
             continue;
         }
         if trimmed.contains("GROUP-ID=\"234\"") || uri.contains("/itag/234/") {
@@ -404,11 +484,8 @@ pub fn parse_hls_segment_urls(media_m3u8: &str) -> Vec<String> {
     media_m3u8
         .lines()
         .map(str::trim)
-        .filter(|l| {
-            l.starts_with("https://")
-                || (cfg!(test) && l.starts_with("http://127.0.0.1"))
-                || (cfg!(test) && l.starts_with("http://localhost"))
-        })
+        .filter(|l| is_allowed_media_url(l))
+        .take(MAX_HLS_SEGMENTS)
         .map(|s| s.to_string())
         .collect()
 }
@@ -423,6 +500,11 @@ pub async fn download_hls_audio(
     dest: &Path,
     on_progress: Option<Arc<dyn Fn(f64) + Send + Sync>>,
 ) -> Result<()> {
+    if !is_allowed_media_url(master_url) {
+        return Err(CoreError::InvalidState(
+            "HLS master manifest URL rejected by allowlist".into(),
+        ));
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -442,7 +524,8 @@ pub async fn download_hls_audio(
             message: format!("HLS master manifest failed ({diag})"),
         });
     }
-    let master_text = master_resp.text().await?;
+    let master_bytes = read_response_capped(master_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let master_text = String::from_utf8_lossy(&master_bytes);
     let audio_pl_url = parse_hls_audio_playlist_url(&master_text).ok_or_else(|| {
         CoreError::NotFound("No audio-only playlist found in HLS master manifest".into())
     })?;
@@ -460,7 +543,8 @@ pub async fn download_hls_audio(
             message: format!("HLS audio playlist failed ({diag})"),
         });
     }
-    let pl_text = pl_resp.text().await?;
+    let pl_bytes = read_response_capped(pl_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let pl_text = String::from_utf8_lossy(&pl_bytes);
     let segments = parse_hls_segment_urls(&pl_text);
     if segments.is_empty() {
         return Err(CoreError::NotFound("HLS audio playlist contained 0 segments".into()));
@@ -483,7 +567,7 @@ pub async fn download_hls_audio(
                 Ok(resp) => {
                     let s = resp.status().as_u16();
                     if s == 200 || s == 206 {
-                        seg_bytes = Some(resp.bytes().await?.to_vec());
+                        seg_bytes = Some(read_response_capped(resp, MAX_HLS_SEGMENT_BYTES).await?);
                         break;
                     }
                     let diag = format_response_diag(resp.headers());
@@ -506,6 +590,13 @@ pub async fn download_hls_audio(
             return Err(last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into())));
         };
         let stripped = strip_leading_id3v2(&raw);
+        if written.saturating_add(stripped.len() as u64) > MAX_AUDIO_FILE_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(CoreError::InvalidState(
+                "HLS audio download exceeded max size cap".into(),
+            ));
+        }
         file.write_all(stripped).await?;
         written += stripped.len() as u64;
         if let Some(ref cb) = on_progress {
@@ -520,6 +611,7 @@ pub async fn download_hls_audio(
     }
 
     file.flush().await?;
+    let _ = file.sync_all().await;
     drop(file);
     tokio::fs::rename(&part_path, dest).await?;
     tracing::info!("Downloaded HLS ADTS AAC ({} segments, {written} bytes)", segments.len());
@@ -695,5 +787,16 @@ mod tests {
         // Synthetic ID3v2 header of 4 bytes payload (size=4) followed by ADTS syncword 0xFF 0xF1
         let seg = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1, 0x50];
         assert_eq!(strip_leading_id3v2(&seg), &[0xff, 0xf1, 0x50]);
+    }
+
+    #[test]
+    fn media_url_allowlist_blocks_untrusted_and_non_https_hosts() {
+        assert!(is_allowed_media_url("https://rr1---sn.googlevideo.com/videoplayback?itag=140"));
+        assert!(is_allowed_media_url("https://manifest.googlevideo.com/api/manifest/hls_playlist/x"));
+        assert!(!is_allowed_media_url("https://evil.example/googlevideo.com/audio.m4a"));
+        assert!(!is_allowed_media_url("https://user:pass@rr1.googlevideo.com/a"));
+        assert!(!is_allowed_media_url("https://rr1.googlevideo.com:8443/a"));
+        assert!(!is_allowed_media_url("http://rr1.googlevideo.com/a"));
+        assert!(!is_allowed_media_url("file:///etc/passwd"));
     }
 }
