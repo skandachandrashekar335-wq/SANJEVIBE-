@@ -3,24 +3,108 @@ name: Release (4-Platform Public Pipeline)
 on:
   push:
     tags:
-      - "v*"
+      # Strict SemVer stable tags only; pre-release tags (*-alpha*, *-beta*, *-rc*) NEVER trigger stable publish.
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "!v*-*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.0.0)"
+        description: "Exact SemVer release tag (e.g. v2.0.0 or v2.0.0-rc2)"
         required: true
-        default: "v1.8.2"
+        default: "v2.0.0"
         type: string
+      mode:
+        description: "Execution mode (verify_only never publishes)"
+        required: true
+        default: "verify_only"
+        type: choice
+        options:
+          - verify_only
+          - prerelease
+          - stable
+      expected_commit:
+        description: "Optional commit SHA to assert against tag and checkout"
+        required: false
+        default: ""
+        type: string
+      version_code:
+        description: "Android versionCode (must exceed previous release)"
+        required: false
+        default: 21
+        type: number
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  classify:
+    name: Classify & Validate Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.cls.outputs.tag }}
+      base_version: ${{ steps.cls.outputs.base_version }}
+      channel: ${{ steps.cls.outputs.channel }}
+      mode: ${{ steps.cls.outputs.mode }}
+      should_publish: ${{ steps.cls.outputs.should_publish }}
+      prerelease: ${{ steps.cls.outputs.prerelease }}
+      make_latest: ${{ steps.cls.outputs.make_latest }}
+      version_code: ${{ steps.cls.outputs.version_code }}
+    steps:
+      - name: Check out target tag/ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+      - name: Check out release classifier from current workflow commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: scripts
+      - name: Test classifier and validate release metadata
+        id: cls
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+          REL_MODE: ${{ inputs.mode || 'auto' }}
+          REL_EVENT: ${{ github.event_name }}
+          REL_EXPECTED_COMMIT: ${{ inputs.expected_commit || '' }}
+          REL_VERSION_CODE: ${{ inputs.version_code || 21 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 release-tools/scripts/test_release_classifier.py
+          CHECKOUT_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-list -n 1 "refs/tags/${REL_TAG}" 2>/dev/null || echo "$CHECKOUT_SHA")"
+          EXISTING_ASSETS="[]"
+          if [ "$REL_MODE" != "verify_only" ]; then
+            EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${REL_TAG}" --jq '[.assets[].name]' 2>/dev/null || echo '[]')"
+          fi
+          python3 release-tools/scripts/classify-release.py \
+            --tag "$REL_TAG" \
+            --mode "$REL_MODE" \
+            --event "$REL_EVENT" \
+            --package-json package.json \
+            --tag-commit "$TAG_SHA" \
+            --checkout-commit "$CHECKOUT_SHA" \
+            --expected-commit "$REL_EXPECTED_COMMIT" \
+            --existing-assets-json "$EXISTING_ASSETS" \
+            --version-code "$REL_VERSION_CODE" \
+            --github-output "$GITHUB_OUTPUT"
+          echo "version_code=${REL_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
   security-check:
     name: Security, Test & Lint Gate
+    needs: [classify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -42,6 +126,7 @@ jobs:
       - run: npm run build
       - run: node --experimental-strip-types --test src/lib/*.test.ts
       - run: python3 scripts/configure-android-release.py --self-test
+      - run: python3 scripts/test_release_classifier.py
       - name: Run cargo-audit (fail-closed advisory gate)
         run: |
           cargo install --locked cargo-audit
@@ -49,9 +134,12 @@ jobs:
 
   firestore-rules:
     name: Firestore Rules Emulator Tests
+    needs: [classify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -73,10 +161,12 @@ jobs:
 
   release-macos:
     name: Build macOS (arm64 .dmg)
-    needs: [security-check, firestore-rules]
+    needs: [classify, security-check, firestore-rules]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -99,7 +189,7 @@ jobs:
           set -euo pipefail
           APP_BIN="target/aarch64-apple-darwin/release/bundle/macos/SanjeVibe.app/Contents/MacOS/sanjevibe-desktop"
           "$APP_BIN" --self-check
-      - name: Package & verify macOS DMG (optional Developer ID notarization, bypasses Finder AppleScript -10006)
+      - name: Package & verify macOS DMG (optional Developer ID notarization)
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -122,9 +212,7 @@ jobs:
           xattr -cr "$STAGE/SanjeVibe.app"
           if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
             echo "Importing Apple Developer ID certificate for signing & notarization..."
-            KEYCHAIN_PATH="${RUNNER_TEMP}/signing.keychain-db"
             KEYCHAIN_PASS="$(openssl rand -base64 24)"
-            CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
             printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -148,7 +236,7 @@ jobs:
             fi
             rm -f "$CERT_PATH" "$KEYCHAIN_PATH"
           else
-            echo "APPLE_CERTIFICATE not set — signing ad-hoc for local/Gatekeeper Open Anyway install"
+            echo "APPLE_CERTIFICATE not set — signing ad-hoc"
             codesign --force --deep --sign - --timestamp=none "$STAGE/SanjeVibe.app"
             codesign --verify --deep --strict --verbose=2 "$STAGE/SanjeVibe.app"
             ln -s /Applications "$STAGE/Applications"
@@ -163,10 +251,12 @@ jobs:
 
   release-windows:
     name: Build Windows (x64 .msi / .exe)
-    needs: [security-check, firestore-rules]
+    needs: [classify, security-check, firestore-rules]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -222,7 +312,7 @@ jobs:
 
   release-android:
     name: Build & Emulator-Verify Android (.apk)
-    needs: [security-check, firestore-rules]
+    needs: [classify, security-check, firestore-rules]
     uses: ./.github/workflows/android-apk.yml
     secrets:
       ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
@@ -230,16 +320,19 @@ jobs:
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
       ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
     with:
-      tag: ${{ inputs.tag || github.ref_name }}
-      version_code: 20
+      tag: ${{ needs.classify.outputs.tag }}
+      version_code: ${{ fromJSON(needs.classify.outputs.version_code) }}
+      ref: ${{ needs.classify.outputs.tag }}
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)
-    needs: [security-check, release-macos]
+    needs: [classify, security-check, release-macos]
     continue-on-error: true
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -312,15 +405,17 @@ jobs:
           path: artifacts/SanjeVibe-v*-ios-unsigned.ipa
           retention-days: 14
 
-  publish-release:
-    name: Publish GitHub Release + SHA256SUMS
+  publish-prerelease:
+    name: Publish GitHub Pre-Release + SHA256SUMS
     permissions:
       contents: write
-    needs: [release-macos, release-windows, release-android, release-ios]
-    if: ${{ !cancelled() && needs.release-macos.result == 'success' && needs.release-windows.result == 'success' && needs.release-android.result == 'success' && startsWith(inputs.tag || github.ref_name, 'v') }}
+    needs: [classify, release-macos, release-windows, release-android, release-ios]
+    if: ${{ !cancelled() && needs.classify.outputs.should_publish == 'true' && needs.classify.outputs.channel == 'prerelease' && needs.classify.outputs.prerelease == 'true' && needs.classify.outputs.make_latest == 'false' && needs.release-macos.result == 'success' && needs.release-windows.result == 'success' && needs.release-android.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
@@ -328,13 +423,75 @@ jobs:
       - name: Flatten release assets & generate SHA256SUMS.txt
         id: assets
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.classify.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           find release-assets -mindepth 2 -type f -exec mv -f -t release-assets {} +
           find release-assets -mindepth 1 -type d -empty -delete
-          # Exclude CI-only test APK and emulator logs/screenshots from public release assets
+          rm -f release-assets/*-x86_64-test.apk release-assets/emulator-api-*.png release-assets/crash-api-*.log release-assets/filtered-api-*.log
+          # Rename Android APK to include exact pre-release tag so it never collides with final stable filename
+          for f in release-assets/SanjeVibe-v*-android.apk; do
+            if [ -f "$f" ] && [ "$f" != "release-assets/SanjeVibe-${RELEASE_TAG}-android.apk" ]; then
+              mv "$f" "release-assets/SanjeVibe-${RELEASE_TAG}-android.apk"
+            fi
+          done
+          if ls release-assets/SanjeVibe-v*-ios-unsigned.ipa >/dev/null 2>&1; then
+            python3 scripts/prepare-altstore.py release-assets "$RELEASE_TAG"
+            echo "ios=Unsigned IPA and AltStore feed included." >> "$GITHUB_OUTPUT"
+          else
+            echo "ios=Unavailable for this pre-release." >> "$GITHUB_OUTPUT"
+          fi
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name "SHA256SUMS.txt" -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Pre-Release (never latest, never overwrites existing assets)
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.classify.outputs.tag }}
+          name: "SanjeVibe ${{ needs.classify.outputs.tag }} (Pre-Release)"
+          draft: false
+          prerelease: true
+          make_latest: "false"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: release-assets/*
+          body: |
+            > **Pre-Release Beta (${{ needs.classify.outputs.tag }})** — Not marked as Latest stable. Verify your package against `SHA256SUMS.txt` before installing.
+
+            - **Android** — Signed ARM APK (`38:C0:01:67:98:E0:14:D5:B4:E7:B0:99:EF:00:71:6A:A9:2D:07:F4:8C:CE:E3:13:AF:23:23:5F:E8:62:D8:C4`).
+            - **macOS** — Apple Silicon DMG. See [docs/INSTALL-MAC.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/INSTALL-MAC.md).
+            - **Windows** — Unsigned x64 installers (EXE / MSI).
+            - **iOS (experimental)** — ${{ steps.assets.outputs.ios }}
+
+  publish-stable:
+    name: Publish Stable GitHub Release + SHA256SUMS
+    permissions:
+      contents: write
+    needs: [classify, release-macos, release-windows, release-android, release-ios]
+    if: ${{ !cancelled() && needs.classify.outputs.should_publish == 'true' && needs.classify.outputs.channel == 'stable' && needs.classify.outputs.prerelease == 'false' && needs.classify.outputs.make_latest == 'true' && !contains(needs.classify.outputs.tag, '-') && needs.release-macos.result == 'success' && needs.release-windows.result == 'success' && needs.release-android.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.classify.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Flatten release assets & generate SHA256SUMS.txt
+        id: assets
+        env:
+          RELEASE_TAG: ${{ needs.classify.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          find release-assets -mindepth 2 -type f -exec mv -f -t release-assets {} +
+          find release-assets -mindepth 1 -type d -empty -delete
           rm -f release-assets/*-x86_64-test.apk release-assets/emulator-api-*.png release-assets/crash-api-*.log release-assets/filtered-api-*.log
           if ls release-assets/SanjeVibe-v*-ios-unsigned.ipa >/dev/null 2>&1; then
             python3 scripts/prepare-altstore.py release-assets "$RELEASE_TAG"
@@ -346,23 +503,20 @@ jobs:
           cd release-assets
           rm -f SHA256SUMS.txt
           find . -maxdepth 1 -type f ! -name "SHA256SUMS.txt" -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
-          echo "=== Release Assets ==="
-          ls -lh
-          echo "=== SHA256SUMS.txt ==="
           cat SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Publish Stable GitHub Release (never overwrites existing assets)
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "SanjeVibe ${{ inputs.tag || github.ref_name }}"
+          tag_name: ${{ needs.classify.outputs.tag }}
+          name: "SanjeVibe ${{ needs.classify.outputs.tag }}"
           draft: false
           prerelease: false
           make_latest: "true"
           generate_release_notes: true
           fail_on_unmatched_files: true
-          overwrite_files: true
+          overwrite_files: false
           files: release-assets/*
           body: |
             > **Unofficial, independent, open-source client (GPL-3.0).** Not affiliated with YouTube, Google, Spotify, or Apple. See [DISCLAIMER.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/DISCLAIMER.md) and [PRIVACY.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/PRIVACY.md).

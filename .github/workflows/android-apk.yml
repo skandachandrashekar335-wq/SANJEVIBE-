@@ -6,13 +6,18 @@ on:
       tag:
         description: "Release tag (e.g. v1.2.1)"
         required: false
-        default: "v1.8.2"
+        default: "v2.0.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 20
+        default: 21
         type: number
+      ref:
+        description: "Optional git ref/tag to check out"
+        required: false
+        default: ""
+        type: string
     secrets:
       ANDROID_KEY_BASE64:
         required: true
@@ -25,15 +30,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.8.2)"
+        description: "Release tag (e.g. v2.0.0-rc2)"
         required: true
-        default: "v1.8.2"
+        default: "v2.0.0"
         type: string
       version_code:
         description: "Android versionCode"
         required: false
-        default: 20
+        default: 21
         type: number
+      ref:
+        description: "Optional git ref/tag to check out"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -44,6 +54,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -106,7 +118,7 @@ jobs:
           } > src-tauri/gen/android/keystore.properties
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          VERSION_CODE="${{ inputs.version_code || 20 }}"
+          VERSION_CODE="${{ inputs.version_code || 21 }}"
           python3 scripts/configure-android-release.py --version-code "$VERSION_CODE" --version-name "$VERSION"
       - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash
@@ -203,6 +215,8 @@ jobs:
         api-level: [34, 35]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sanjevibe-android-x86_64-test

@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.8.2"
+        default: "v2.0.0"
         type: string
 
 permissions:
@@ -93,10 +93,13 @@ jobs:
           ref: ${{ github.sha }}
           path: packaging-tools
           sparse-checkout: scripts
-      - name: Verify IPA and create AltStore metadata
+      - name: Validate release tag, verify IPA, and create AltStore metadata
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-        run: python3 packaging-tools/scripts/prepare-altstore.py artifacts "$RELEASE_TAG"
+        run: |
+          set -euo pipefail
+          python3 packaging-tools/scripts/classify-release.py --tag "$RELEASE_TAG" --mode verify_only
+          python3 packaging-tools/scripts/prepare-altstore.py artifacts "$RELEASE_TAG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sanjevibe-ios-unsigned
