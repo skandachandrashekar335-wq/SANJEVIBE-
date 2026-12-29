@@ -64,6 +64,8 @@ pub struct SharedAtomics {
 
     // Lock-free telemetry back to UI / Vinyl Display
     pub telemetry_rms_bits: AtomicU32,
+    pub underrun_count: AtomicU64,
+    pub host_running: AtomicBool,
 }
 
 impl SharedAtomics {
@@ -136,6 +138,8 @@ impl SharedAtomics {
             dj_bass_swap_hz_bits: AtomicU32::new((default_dj.bass_swap_hz as f32).to_bits()),
             dj_tempo_nudge_bits: AtomicU32::new((default_dj.tempo_nudge as f32).to_bits()),
             telemetry_rms_bits: AtomicU32::new(0.0_f32.to_bits()),
+            underrun_count: AtomicU64::new(0),
+            host_running: AtomicBool::new(false),
         });
         atomics.write_mixer_config(&default_cfg);
         atomics.write_engineer_params(&default_eng);
@@ -447,12 +451,22 @@ impl AudioCallbackProcessor {
 
         let mut consumed_a: u64 = 0;
         let mut consumed_b: u64 = 0;
+        let mut underruns: u64 = 0;
         let mut sq_sum: f64 = 0.0;
         let mut frame_count: u64 = 0;
+        let active_eof = self.atomics.deck_eof_reached[active].load(Ordering::Acquire);
 
         for frame in output.chunks_exact_mut(channels) {
             let (al, ar) = if active_playing {
-                Self::pop_stereo_frame(&mut self.consumers[active], &mut consumed_a)
+                match Self::pop_stereo_frame(&mut self.consumers[active], &mut consumed_a) {
+                    Some(pair) => pair,
+                    None => {
+                        if !active_eof {
+                            underruns += 1;
+                        }
+                        (0.0, 0.0)
+                    }
+                }
             } else {
                 (0.0, 0.0)
             };
@@ -461,6 +475,7 @@ impl AudioCallbackProcessor {
                 && incoming_playing
             {
                 Self::pop_stereo_frame(&mut self.consumers[incoming], &mut consumed_b)
+                    .unwrap_or((0.0, 0.0))
             } else {
                 (0.0, 0.0)
             };
@@ -508,6 +523,9 @@ impl AudioCallbackProcessor {
         if consumed_b > 0 {
             self.atomics.deck_frames_consumed[incoming].fetch_add(consumed_b, Ordering::Relaxed);
         }
+        if underruns > 0 {
+            self.atomics.underrun_count.fetch_add(underruns, Ordering::Relaxed);
+        }
 
         // 3. Notify controller if a deck drained after reaching decoder EOF
         for idx in 0..2 {
@@ -530,14 +548,14 @@ impl AudioCallbackProcessor {
     }
 
     #[inline(always)]
-    fn pop_stereo_frame(cons: &mut HeapCons<f32>, frames_counter: &mut u64) -> (f64, f64) {
+    fn pop_stereo_frame(cons: &mut HeapCons<f32>, frames_counter: &mut u64) -> Option<(f64, f64)> {
         let mut pair = [0.0f32; 2];
         let popped = cons.pop_slice(&mut pair);
         if popped == 2 {
             *frames_counter += 1;
-            (pair[0] as f64, pair[1] as f64)
+            Some((pair[0] as f64, pair[1] as f64))
         } else {
-            (0.0, 0.0)
+            None
         }
     }
 }

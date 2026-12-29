@@ -163,6 +163,12 @@ impl InnerTubeClient {
         })
     }
 
+    /// Returns a clone of the pooled `reqwest::Client` so audio downloads share DNS/TCP/TLS
+    /// connections warmed by InnerTube API requests.
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Background startup pre-warm: warms DNS/TLS to `music.youtube.com` and mints the
     /// `VISIONOS` `visitorData` token so cold first-play avoids 2–5s of handshake overhead.
     pub async fn prewarm(&self) {
@@ -828,12 +834,28 @@ impl InnerTubeClient {
 
     /// Resolves a playable audio stream while skipping clients that already failed (e.g., HTTP 403).
     /// Prioritizes direct-stream clients that don't require signature deciphering or `poToken`:
-    /// `ANDROID_VR`, `IOS`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `VISIONOS`.
+    /// `VISIONOS`, `ANDROID_VR`, `IOS`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`.
     pub async fn resolve_stream_excluding(
         &self,
         video_id: &str,
         excluded_clients: &[&str],
     ) -> Result<ResolvedStream> {
+        let cancel = crate::perf::CancelToken::new();
+        self.resolve_stream_excluding_with_cancel(video_id, excluded_clients, &cancel)
+            .await
+    }
+
+    /// Cancellation-aware stream resolver with tight per-client timeouts (4s) and zero redundant
+    /// byte-1MiB probe RTT on `VISIONOS` (which bypasses the byte-1MiB 403 gate directly).
+    pub async fn resolve_stream_excluding_with_cancel(
+        &self,
+        video_id: &str,
+        excluded_clients: &[&str],
+        cancel: &crate::perf::CancelToken,
+    ) -> Result<ResolvedStream> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+        }
         if excluded_clients.is_empty() {
             let cache = self.stream_cache.read().await;
             if let Some(entry) = cache.get(video_id) {
@@ -847,11 +869,19 @@ impl InnerTubeClient {
         // currently enforced on ANDROID_VR / IOS direct URLs.
         let clients = [&VISIONOS, &ANDROID_VR, &IOS, &TVHTML5_SIMPLY_EMBEDDED_PLAYER];
         for profile in clients {
+            if cancel.is_cancelled() {
+                return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+            }
             if excluded_clients.contains(&profile.client_name) {
                 continue;
             }
             let visitor = if profile.own_visitor_id {
-                self.mint_visitor_id(profile).await.ok()
+                tokio::select! {
+                    r = tokio::time::timeout(Duration::from_secs(3), self.mint_visitor_id(profile)) => {
+                        r.ok().and_then(std::result::Result::ok)
+                    }
+                    _ = cancel.cancelled() => return Err(CoreError::InvalidState("stream resolution cancelled".into())),
+                }
             } else {
                 None
             };
@@ -867,8 +897,8 @@ impl InnerTubeClient {
                 "racyCheckOk": true,
             });
             let url = format!("{}/youtubei/v1/player", profile.api_origin);
-            let json = match tokio::time::timeout(
-                Duration::from_secs(6),
+            let player_fut = tokio::time::timeout(
+                Duration::from_secs(4),
                 self.post_innertube_with_visitor(
                     profile,
                     &url,
@@ -876,9 +906,11 @@ impl InnerTubeClient {
                     profile.login_supported,
                     visitor.as_deref(),
                 ),
-            )
-            .await
-            {
+            );
+            let json = match tokio::select! {
+                res = player_fut => res,
+                _ = cancel.cancelled() => return Err(CoreError::InvalidState("stream resolution cancelled".into())),
+            } {
                 Ok(Ok(j)) => j,
                 Ok(Err(e)) => {
                     tracing::warn!(
@@ -889,7 +921,7 @@ impl InnerTubeClient {
                 }
                 Err(_) => {
                     tracing::warn!(
-                        "InnerTube player request timed out (>6s) for video={video_id} client={}",
+                        "InnerTube player request timed out (>4s) for video={video_id} client={}",
                         profile.client_name
                     );
                     continue;
@@ -911,11 +943,20 @@ impl InnerTubeClient {
                     hls_manifest_url.is_some()
                 );
             }
+            let skip_probe = profile.client_name == VISIONOS.client_name;
             for cand in candidates {
-                if self
-                    .probe_stream_url(&cand.url, profile.user_agent, origin, profile.client_name)
-                    .await
-                {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+                }
+                let ok = if skip_probe {
+                    true
+                } else {
+                    tokio::select! {
+                        p = self.probe_stream_url(&cand.url, profile.user_agent, origin, profile.client_name) => p,
+                        _ = cancel.cancelled() => return Err(CoreError::InvalidState("stream resolution cancelled".into())),
+                    }
+                };
+                if ok {
                     let resolved = ResolvedStream {
                         url: cand.url.clone(),
                         hls_manifest_url: hls_manifest_url.clone(),
@@ -930,9 +971,10 @@ impl InnerTubeClient {
                         .and_then(|u| u.host_str().map(|s| s.to_string()))
                         .unwrap_or_else(|| "unknown".into());
                     tracing::info!(
-                        "Resolved stream for video={video_id} via client={} mime={} host={host}",
+                        "Resolved stream for video={video_id} via client={} mime={} host={host} probed={}",
                         profile.client_name,
-                        resolved.mime_type
+                        resolved.mime_type,
+                        !skip_probe
                     );
                     let ttl = parse_expire_ttl(&cand.url);
                     let mut cache = self.stream_cache.write().await;
@@ -1350,7 +1392,7 @@ impl InnerTubeClient {
             .get(url)
             .headers(headers)
             .header("Range", "bytes=1048576-1048577")
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_millis(2500))
             .send()
             .await
         else {

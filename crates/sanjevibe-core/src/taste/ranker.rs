@@ -6,7 +6,9 @@
 
 use crate::models::Song;
 use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
-use crate::taste::filter::{canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk};
+use crate::taste::filter::{
+    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk, is_unwanted_remix,
+};
 use crate::taste::{detect_track_language, split_artists, TrackLanguage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -216,13 +218,18 @@ pub fn fuse_dual_graph_mix(
 
             let rank_prior = (source_base - (idx as f64) * rank_decay).max(0.0);
             let affinity = score_song_affinity(&s, snapshot);
+            let remix_penalty = if is_unwanted_remix(&s, snapshot.prefers_remixes_or_live) {
+                -2.5
+            } else {
+                0.0
+            };
             if is_rdmm && is_cross_lang {
                 if !allow_multilang_crossover {
                     continue;
                 }
-                crossover_pool.push((rank_prior + affinity * 0.6, s));
+                crossover_pool.push((rank_prior + affinity * 0.6 + remix_penalty, s));
             } else {
-                let score = rank_prior + lang_bonus + affinity * 0.45;
+                let score = rank_prior + lang_bonus + affinity * 0.45 + remix_penalty;
                 main_pool.push((score, s));
             }
         }
@@ -280,26 +287,40 @@ pub fn fuse_dual_graph_mix(
             .filter_map(|m| m.as_deref())
             .collect();
 
-        let is_well_spaced = |(sc, s): &(f64, Song)| {
+        // Lightweight Maximal Marginal Relevance (MMR) selection over top candidate slice:
+        // balances relevance score against artist, movie/album, and language redundancy.
+        let lambda = (1.0 - snapshot.exploration_ratio.clamp(0.0, 0.5)).clamp(0.55, 0.90);
+        let search_limit = main_pool.len().min(32);
+        let mut best_mmr_idx: Option<usize> = None;
+        let mut best_mmr_val = f64::NEG_INFINITY;
+        for (i, (sc, s)) in main_pool.iter().take(search_limit).enumerate() {
             if *sc < best_score - 2.5 {
-                return false;
+                continue;
             }
             if seed_lang != TrackLanguage::Unknown {
                 let l = detect_track_language(&s.title, &s.artist);
                 if l != TrackLanguage::Unknown && l != seed_lang {
-                    return false;
+                    continue;
                 }
             }
             let a = primary_artist_key(s);
-            let artist_ok = a.is_empty() || !window_artists.contains(a.as_str());
             let mv = extract_movie_or_album_tag(&s.title);
-            let movie_ok = mv.as_deref().is_none_or(|m| !window_movies.contains(m));
-            artist_ok && movie_ok
-        };
+            let mut max_sim = 0.0f64;
+            if !a.is_empty() && window_artists.contains(a.as_str()) {
+                max_sim = max_sim.max(0.85);
+            }
+            if mv.as_deref().is_some_and(|m| window_movies.contains(m)) {
+                max_sim = max_sim.max(0.90);
+            }
+            // Penalize candidates that share identical artist/movie with any recent pick
+            let mmr = lambda * (*sc) - (1.0 - lambda) * (max_sim * 4.5);
+            if max_sim < 0.5 && mmr > best_mmr_val {
+                best_mmr_val = mmr;
+                best_mmr_idx = Some(i);
+            }
+        }
 
-        let pick_idx = main_pool
-            .iter()
-            .position(is_well_spaced)
+        let pick_idx = best_mmr_idx
             .or_else(|| {
                 // Relax movie gap first, still avoid consecutive identical artist/movie
                 let last_artist = recent_artists.last().map(String::as_str).unwrap_or("");

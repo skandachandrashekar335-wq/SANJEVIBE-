@@ -72,6 +72,10 @@ impl CacheLru {
         Ok(Self { dir, limit_bytes })
     }
 
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

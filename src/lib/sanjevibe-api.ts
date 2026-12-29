@@ -345,6 +345,7 @@ export interface TastePreferences {
   autoFollowSessionLanguage: boolean;
   homeRecommendationMode?: RecommendationMode;
   radioRecommendationMode?: RecommendationMode;
+  explorationRatio?: number;
 }
 
 export interface TasteProfile {
@@ -374,6 +375,30 @@ export interface FeaturedSelection {
   lastSyncedAt: string | null;
 }
 
+export type PlaybackPhase =
+  | "idle"
+  | "resolving"
+  | "connecting"
+  | "buffering"
+  | "playing"
+  | "paused"
+  | "seeking"
+  | "transitioning"
+  | "recovering"
+  | "failed";
+
+export interface PlaybackTelemetryEvent {
+  generation: number;
+  positionSec: number;
+  durationSec: number;
+  rmsAmplitude: number;
+  beatPulse: number;
+  isPlaying: boolean;
+  isMixing: boolean;
+  bufferRatio: number;
+  phase: PlaybackPhase;
+}
+
 export interface PlaybackStateEvent {
   track: Song | null;
   artworkUrl: string | null;
@@ -401,6 +426,10 @@ export interface PlaybackStateEvent {
   mixTitle?: string | null;
   mixSubtitle?: string | null;
   mixSourceLabel?: string | null;
+  phase?: PlaybackPhase;
+  generation?: number;
+  bufferRatio?: number;
+  underruns?: number;
   error: string | null;
 }
 
@@ -507,6 +536,7 @@ export const sanjeVibeApi = {
   previousTrack: () => call<PlaybackStateEvent>("previous_track"),
   setVolume: (volume: number) => call<PlaybackStateEvent>("set_volume", { volume }),
   getPlaybackState: () => call<PlaybackStateEvent>("get_playback_state"),
+  getPerfSnapshot: () => call<Record<string, unknown>>("get_perf_snapshot"),
 
   // Real-Time DSP & Custom Mixer
   setAudioMode: (mode: AudioMode) =>
@@ -638,6 +668,17 @@ export const sanjeVibeApi = {
       return () => {};
     }
     return listen<PlaybackStateEvent>(PLAYBACK_EVENT_NAME, (event) => {
+      handler(event.payload);
+    });
+  },
+
+  onPlaybackTelemetry: async (
+    handler: (telemetry: PlaybackTelemetryEvent) => void
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<PlaybackTelemetryEvent>("sanjevibe://playback-telemetry", (event) => {
       handler(event.payload);
     });
   },

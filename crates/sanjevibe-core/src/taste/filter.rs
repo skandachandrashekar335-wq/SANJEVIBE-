@@ -48,11 +48,24 @@ const JUNK_PHRASES: &[&str] = &[
     "nightcore",
     "chipmunk version",
     "bass boosted loop",
+    "how to ",
+    "tutorial",
+    "audiobook",
+    "full movie",
+    "stand up comedy",
+    "stand-up comedy",
+    "asmr ",
+    "white noise",
+    "brown noise",
+    "pink noise",
+    "sleep sounds",
+    "lofi study stream",
+    "live news",
+    "breaking news",
 ];
 
-/// Returns `true` when a track looks like non-music or low-quality AutoPlay pollution.
-/// Official `"Visualizer"`, `"Lyric Video"`, `"Video with Lyrics"`, `"Music Video"`, and
-/// `"From \"<Movie>\""` singles always pass cleanly.
+/// Returns `true` when a track looks like non-music, tutorial, podcast, or spam pollution.
+/// When `allow_remix_and_live` is `false`, fan remix spam is penalized/filtered gently via ranker.
 pub fn is_autoplay_junk(song: &Song) -> bool {
     if song.duration > 0 && (song.duration < MIN_AUTOPLAY_SECS || song.duration > MAX_AUTOPLAY_SECS) {
         return true;
@@ -74,8 +87,20 @@ pub fn is_autoplay_junk(song: &Song) -> bool {
             || tokens.contains("reaction")
             || tokens.contains("reactions")
             || tokens.contains("interview")
+            || tokens.contains("tutorial")
+            || tokens.contains("audiobook")
             || (tokens.contains("shorts") && tokens.contains("yt"))
     )
+}
+
+/// Detects alternate remix/mashup uploads when the user hasn't shown remix affinity.
+pub fn is_unwanted_remix(song: &Song, prefers_remixes_or_live: bool) -> bool {
+    if prefers_remixes_or_live {
+        return false;
+    }
+    let lower = song.title.to_lowercase();
+    const REMIX_TAGS: &[&str] = &["dj remix", "mashup", "club mix", "bootleg", "bass boosted", "reverb remix"];
+    REMIX_TAGS.iter().any(|t| lower.contains(t))
 }
 
 /// Extracts a normalized movie / album soundtrack tag for Mix interleaving

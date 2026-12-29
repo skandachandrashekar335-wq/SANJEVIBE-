@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub const PLAYBACK_EVENT_NAME: &str = "sanjevibe://playback-state";
+pub const PLAYBACK_TELEMETRY_EVENT_NAME: &str = "sanjevibe://playback-telemetry";
 pub const AUTH_EVENT_NAME: &str = "sanjevibe://auth-updated";
 pub const HOME_EVENT_NAME: &str = "sanjevibe://home-updated";
 pub const TASTE_EVENT_NAME: &str = "sanjevibe://taste-updated";
@@ -592,6 +593,13 @@ async fn set_volume(
 #[tauri::command]
 async fn get_playback_state(state: State<'_, AppState>) -> Result<PlaybackStateEvent, String> {
     Ok(state.core.snapshot().await)
+}
+
+#[tauri::command]
+async fn get_perf_snapshot(
+    state: State<'_, AppState>,
+) -> Result<sanjevibe_core::perf::PerfSnapshot, String> {
+    Ok(state.core.perf_snapshot())
 }
 
 #[tauri::command]
@@ -1479,21 +1487,46 @@ pub fn run() {
                 PLAYBACK_EVENT_NAME,
             );
 
-            // 60 Hz internal engine step + immediate coarse-change / ~15 Hz telemetry broadcaster
+            // Adaptive event-driven engine driver:
+            // - 16 ms stepping while actively playing or AutoMix-transitioning
+            // - 80 ms stepping while resolving/buffering/seeking
+            // - 250 ms idle sleep (woken instantaneously by `PlaybackCoordinator::tick_notify()`)
+            // Emits full `sanjevibe://playback-state` ONLY on coarse state changes and compact
+            // ~120 B `sanjevibe://playback-telemetry` at ~12.5 Hz only during active playback/mixing.
             let tick_core = core.clone();
+            let tick_notify = core.tick_notify();
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(16));
                 let mut tick_count: u64 = 0;
                 loop {
-                    interval.tick().await;
+                    let phase = tick_core.coordinator.phase();
+                    let active = tick_core.audio.is_playing() || tick_core.audio.is_mixing();
+                    let sleep_dur = if active {
+                        Duration::from_millis(16)
+                    } else if matches!(
+                        phase,
+                        sanjevibe_core::models::PlaybackPhase::Resolving
+                            | sanjevibe_core::models::PlaybackPhase::Connecting
+                            | sanjevibe_core::models::PlaybackPhase::Buffering
+                            | sanjevibe_core::models::PlaybackPhase::Seeking
+                            | sanjevibe_core::models::PlaybackPhase::Transitioning
+                            | sanjevibe_core::models::PlaybackPhase::Recovering
+                    ) {
+                        Duration::from_millis(80)
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                        _ = tick_notify.notified() => {}
+                    }
                     tick_count = tick_count.wrapping_add(1);
-                    if let Some(snap) = tick_core
-                        .tick_60hz_throttled(tick_count.is_multiple_of(4))
-                        .await
-                    {
+                    if let Some(snap) = tick_core.step_coarse_only().await {
                         let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
                         media_controls::sync_snapshot(&app_handle, &snap, false);
+                    } else if active && tick_count.is_multiple_of(5) {
+                        let tel = tick_core.telemetry_snapshot().await;
+                        let _ = app_handle.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
                     }
                 }
             });
@@ -1539,6 +1572,7 @@ pub fn run() {
             previous_track,
             set_volume,
             get_playback_state,
+            get_perf_snapshot,
             set_audio_mode,
             set_mixer_config,
             get_mixer_config,

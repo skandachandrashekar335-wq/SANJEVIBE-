@@ -1,11 +1,17 @@
 use crate::error::{CoreError, Result};
+use crate::cache::progressive::ProgressiveBuffer;
+use crate::perf::{jittered_backoff_ms, CancelToken, PlaybackMetrics};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT};
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 pub const FIRST_CHUNK_BYTES: u64 = 256 * 1024; // 256 KiB fast initial burst for quick first PCM
+pub const INITIAL_PLAYABLE_MIN_BYTES: u64 = 128 * 1024; // Adaptive floor for immediate Symphonia start
+pub const PREFETCH_BUDGET_BYTES: u64 = 256 * 1024; // Bounded P1 prebuffer (never wastes whole tracks)
 pub const CHUNK_BYTES: u64 = 512 * 1024; // 512 KiB sequential chunks (well under 4 MB RAM cap)
 pub const MAX_AUDIO_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB hard download cap
 const MAX_RANGE_MEM_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard in-memory range chunk cap
@@ -13,7 +19,20 @@ const MAX_HLS_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HLS_SEGMENTS: usize = 1000;
 const MAX_HLS_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_CHUNKS: usize = 1; // Sequential paced requests prevent CDN burst 403s
-const CHUNK_PACE_MS: u64 = 15;
+const CHUNK_PACE_MS: u64 = 6; // Reduced pacing after initial burst prevents 403s without stalling startup
+const SINGLE_GET_FLUSH_INTERVAL: u64 = 32 * 1024;
+
+/// Computes an adaptive initial buffer threshold (`128..=256 KiB`) from measured throughput
+/// and connection stability without bloating RAM or delaying cold startup.
+pub fn adaptive_initial_buffer_bytes(throughput_bps: f64, constrained: bool) -> u64 {
+    if constrained || (throughput_bps > 0.0 && throughput_bps < 500_000.0) {
+        FIRST_CHUNK_BYTES
+    } else if throughput_bps >= 2_000_000.0 {
+        INITIAL_PLAYABLE_MIN_BYTES
+    } else {
+        192 * 1024
+    }
+}
 
 pub fn is_allowed_media_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
@@ -80,6 +99,572 @@ pub async fn download_range_parallel(
         on_progress,
     )
     .await
+}
+
+/// Progressively downloads a remote audio stream directly into `buf`'s `.part` file,
+/// publishing bytes immediately after chunk 0 (or every 32 KiB on single-GET) so Symphonia
+/// begins decoding before the full track finishes downloading.
+///
+/// Respects `cancel` cooperatively at every request, read, and pacing delay, and caps
+/// total bytes via `max_bytes_override` when used for bounded P1 prefetching.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_progressive_with_headers(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+    start_offset: u64,
+    byte_budget: Option<u64>,
+) -> Result<u64> {
+    if !is_allowed_media_url(url) {
+        return Err(CoreError::InvalidState(
+            "audio stream URL rejected by media host allowlist".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(CoreError::InvalidState("download cancelled".into()));
+    }
+    if let Some(parent) = buf.part_path().parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let mut offset = start_offset;
+    let first_end = if offset == 0 {
+        let cap = byte_budget.unwrap_or(FIRST_CHUNK_BYTES).min(FIRST_CHUNK_BYTES);
+        cap.saturating_sub(1)
+    } else {
+        offset + CHUNK_BYTES - 1
+    };
+
+    if offset == 0 {
+        let _ = tokio::fs::remove_file(buf.part_path()).await;
+    }
+
+    if let Some(m) = metrics {
+        m.network_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let chunk_t0 = Instant::now();
+    let first_res = fetch_chunk_with_fallback_cancel(
+        http,
+        url,
+        user_agent,
+        origin,
+        offset,
+        first_end,
+        &cancel,
+        metrics,
+    )
+    .await;
+
+    let (first_bytes, total_opt) = match first_res {
+        Ok(res) => res,
+        Err(CoreError::Http { status: 403, message }) => {
+            if cancel.is_cancelled() {
+                return Err(CoreError::InvalidState("download cancelled".into()));
+            }
+            tracing::warn!(
+                "Range {offset} failed with 403 ({message}); trying progressive single-GET fallback"
+            );
+            return download_streaming_get_progressive(
+                http,
+                url,
+                user_agent,
+                origin,
+                buf,
+                cancel,
+                metrics,
+                byte_budget,
+            )
+            .await;
+        }
+        Err(e) => return Err(e),
+    };
+
+    if let Some(t) = total_opt {
+        if t > MAX_AUDIO_FILE_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+            )));
+        }
+        buf.set_total(t);
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(buf.part_path())
+        .await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    file.write_all(&first_bytes).await?;
+    file.flush().await?;
+    offset = offset.saturating_add(first_bytes.len() as u64);
+    buf.record_written(offset);
+
+    let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
+    let _measured_bps = first_bytes.len() as f64 / elapsed_s;
+
+    let total = match total_opt {
+        Some(t) if t > offset => t,
+        _ => {
+            if offset == first_bytes.len() as u64 && start_offset == 0 {
+                let _ = file.sync_all().await;
+                drop(file);
+                buf.mark_complete();
+                return Ok(offset);
+            }
+            buf.total_bytes()
+        }
+    };
+
+    if let Some(budget) = byte_budget {
+        if offset >= budget {
+            drop(file);
+            return Ok(offset);
+        }
+    }
+
+    // Sequential gently paced chunk loop (`MAX_CONCURRENT_CHUNKS == 1`)
+    debug_assert_eq!(MAX_CONCURRENT_CHUNKS, 1);
+    let mut chunk_idx = 1usize;
+    while total == 0 || offset < total {
+        if cancel.is_cancelled() {
+            drop(file);
+            return Err(CoreError::InvalidState("download cancelled".into()));
+        }
+        if let Some(budget) = byte_budget {
+            if offset >= budget {
+                drop(file);
+                return Ok(offset);
+            }
+        }
+        let target_chunk = byte_budget
+            .map(|b| b.saturating_sub(offset).min(CHUNK_BYTES))
+            .unwrap_or(CHUNK_BYTES);
+        if target_chunk == 0 {
+            break;
+        }
+        let end = if total > 0 {
+            (offset + target_chunk).min(total) - 1
+        } else {
+            offset + target_chunk - 1
+        };
+
+        // Keep initial ~1 MiB unthrottled for instant playback headroom; pace gently afterward.
+        if chunk_idx >= 2 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(CHUNK_PACE_MS)) => {}
+                _ = cancel.cancelled() => {
+                    drop(file);
+                    return Err(CoreError::InvalidState("download cancelled".into()));
+                }
+            }
+        }
+
+        if let Some(m) = metrics {
+            m.network_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        match fetch_chunk_with_fallback_cancel(
+            http,
+            url,
+            user_agent,
+            origin,
+            offset,
+            end,
+            &cancel,
+            metrics,
+        )
+        .await
+        {
+            Ok((bytes, maybe_total)) => {
+                if let Some(t) = maybe_total {
+                    if t <= MAX_AUDIO_FILE_BYTES {
+                        buf.set_total(t);
+                    }
+                }
+                if bytes.is_empty() {
+                    break;
+                }
+                file.seek(SeekFrom::Start(offset)).await?;
+                file.write_all(&bytes).await?;
+                file.flush().await?;
+                offset = offset.saturating_add(bytes.len() as u64);
+                buf.record_written(offset);
+                chunk_idx += 1;
+            }
+            Err(CoreError::Http { status: 403, message }) => {
+                drop(file);
+                if byte_budget.is_some() || start_offset > 0 {
+                    return Err(CoreError::Http { status: 403, message });
+                }
+                tracing::warn!(
+                    "Range {offset}-{end} returned 403 ({message}); escalating for client recovery"
+                );
+                return Err(CoreError::Http {
+                    status: 403,
+                    message: format!("range {offset}-{end} failed: {message}"),
+                });
+            }
+            Err(e) => {
+                drop(file);
+                return Err(e);
+            }
+        }
+    }
+
+    let _ = file.sync_all().await;
+    drop(file);
+    buf.mark_complete();
+    Ok(offset)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_streaming_get_progressive(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+    byte_budget: Option<u64>,
+) -> Result<u64> {
+    if let Some(m) = metrics {
+        m.network_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let send_fut = http
+        .get(url)
+        .headers(build_media_headers(user_agent, origin))
+        .timeout(Duration::from_secs(12))
+        .send();
+    let mut resp = tokio::select! {
+        r = send_fut => r?,
+        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+    };
+
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        let diag = format_response_diag(resp.headers());
+        return Err(CoreError::Http {
+            status,
+            message: format!("single-GET fallback failed ({diag})"),
+        });
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    if total > MAX_AUDIO_FILE_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "streaming audio exceeds max size cap ({total} > {MAX_AUDIO_FILE_BYTES})"
+        )));
+    }
+    if total > 0 {
+        buf.set_total(total);
+    }
+
+    let mut file = tokio::fs::File::create(buf.part_path()).await?;
+    let mut written: u64 = 0;
+    let mut since_flush: u64 = 0;
+
+    loop {
+        let next = tokio::select! {
+            c = resp.chunk() => c?,
+            _ = cancel.cancelled() => {
+                drop(file);
+                return Err(CoreError::InvalidState("download cancelled".into()));
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        if written.saturating_add(chunk.len() as u64) > MAX_AUDIO_FILE_BYTES {
+            drop(file);
+            return Err(CoreError::InvalidState(
+                "streaming audio exceeded max size cap".into(),
+            ));
+        }
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        since_flush += chunk.len() as u64;
+        if since_flush >= SINGLE_GET_FLUSH_INTERVAL {
+            file.flush().await?;
+            buf.record_written(written);
+            since_flush = 0;
+        }
+        if let Some(budget) = byte_budget {
+            if written >= budget {
+                file.flush().await?;
+                buf.record_written(written);
+                drop(file);
+                return Ok(written);
+            }
+        }
+    }
+
+    if written == 0 {
+        return Err(CoreError::InvalidState("streaming GET returned 0 bytes".into()));
+    }
+    file.flush().await?;
+    let _ = file.sync_all().await;
+    buf.record_written(written);
+    drop(file);
+    buf.mark_complete();
+    Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_chunk_with_fallback_cancel(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    from: u64,
+    to: u64,
+    cancel: &CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    match fetch_range_once_cancel(http, url, user_agent, origin, from, to, false, cancel).await {
+        Ok(v) => Ok(v),
+        Err(CoreError::Http { status: 403, message }) => {
+            if cancel.is_cancelled() {
+                return Err(CoreError::InvalidState("download cancelled".into()));
+            }
+            if let Some(m) = metrics {
+                m.recovery_attempts.fetch_add(1, Ordering::Relaxed);
+                m.network_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::warn!(
+                "HTTP Range header rejected (403) for bytes {from}-{to}: {message}; retrying with &range= query param"
+            );
+            let range_url = with_range_query_param(url, from, to);
+            fetch_range_once_cancel(http, &range_url, user_agent, origin, from, to, true, cancel)
+                .await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_range_once_cancel(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    from: u64,
+    to: u64,
+    use_query_param_only: bool,
+    cancel: &CancelToken,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    let mut last_err: Option<CoreError> = None;
+    for attempt in 0..2u32 {
+        if cancel.is_cancelled() {
+            return Err(CoreError::InvalidState("download cancelled".into()));
+        }
+        let mut req = http
+            .get(url)
+            .headers(build_media_headers(user_agent, origin))
+            .timeout(Duration::from_secs(if from == 0 { 6 } else { 8 }));
+        if !use_query_param_only {
+            req = req.header(RANGE, format!("bytes={from}-{to}"));
+        }
+
+        let resp_res = tokio::select! {
+            r = req.send() => r,
+            _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+        };
+        match resp_res {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 206 || status == 200 {
+                    let total = resp
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                        .or_else(|| {
+                            if status == 200 && from == 0 {
+                                resp.content_length()
+                            } else {
+                                None
+                            }
+                        });
+                    let bytes = tokio::select! {
+                        b = read_response_capped(resp, MAX_RANGE_MEM_BYTES) => b?,
+                        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+                    };
+                    if bytes.is_empty() && from > 0 {
+                        return Err(CoreError::InvalidState(format!(
+                            "empty range response for {from}-{to}"
+                        )));
+                    }
+                    return Ok((bytes, total));
+                }
+
+                let diag = format_response_diag(resp.headers());
+                let err = CoreError::Http {
+                    status,
+                    message: format!("range {from}-{to} failed ({diag})"),
+                };
+                if status == 403 || status == 404 || status == 410 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+            Err(e) => {
+                last_err = Some(CoreError::Network(e));
+            }
+        }
+        if attempt == 0 {
+            let delay = jittered_backoff_ms(180, attempt, 600, from ^ to);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::InvalidState("range request failed".into())))
+}
+
+/// Progressively downloads a YouTube HLS audio stream (`itag 234`/`233` ADTS AAC segments),
+/// publishing bytes to `buf` after segment 0 and every subsequent segment so playback starts early.
+pub async fn download_hls_progressive(
+    http: &reqwest::Client,
+    master_url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+) -> Result<u64> {
+    if !is_allowed_media_url(master_url) {
+        return Err(CoreError::InvalidState(
+            "HLS master manifest URL rejected by allowlist".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(CoreError::InvalidState("download cancelled".into()));
+    }
+    if let Some(parent) = buf.part_path().parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let _ = tokio::fs::remove_file(buf.part_path()).await;
+
+    if let Some(m) = metrics {
+        m.network_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let master_resp = tokio::select! {
+        r = http.get(master_url).headers(build_media_headers(user_agent, origin)).timeout(Duration::from_secs(6)).send() => r?,
+        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+    };
+    let m_status = master_resp.status().as_u16();
+    if m_status != 200 {
+        return Err(CoreError::Http {
+            status: m_status,
+            message: format!("HLS master manifest failed ({})", format_response_diag(master_resp.headers())),
+        });
+    }
+    let master_bytes = read_response_capped(master_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let master_text = String::from_utf8_lossy(&master_bytes);
+    let audio_pl_url = parse_hls_audio_playlist_url(&master_text).ok_or_else(|| {
+        CoreError::NotFound("No audio-only playlist found in HLS master manifest".into())
+    })?;
+
+    if let Some(m) = metrics {
+        m.network_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let pl_resp = tokio::select! {
+        r = http.get(&audio_pl_url).headers(build_media_headers(user_agent, origin)).timeout(Duration::from_secs(6)).send() => r?,
+        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+    };
+    let p_status = pl_resp.status().as_u16();
+    if p_status != 200 {
+        return Err(CoreError::Http {
+            status: p_status,
+            message: format!("HLS audio playlist failed ({})", format_response_diag(pl_resp.headers())),
+        });
+    }
+    let pl_bytes = read_response_capped(pl_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let pl_text = String::from_utf8_lossy(&pl_bytes);
+    let segments = parse_hls_segment_urls(&pl_text);
+    if segments.is_empty() {
+        return Err(CoreError::NotFound("HLS audio playlist contained 0 segments".into()));
+    }
+
+    let mut file = tokio::fs::File::create(buf.part_path()).await?;
+    let mut written: u64 = 0;
+
+    for (idx, seg_url) in segments.iter().enumerate() {
+        if cancel.is_cancelled() {
+            drop(file);
+            return Err(CoreError::InvalidState("download cancelled".into()));
+        }
+        let mut last_err: Option<CoreError> = None;
+        let mut seg_bytes: Option<Vec<u8>> = None;
+        for attempt in 0..2u32 {
+            if let Some(m) = metrics {
+                m.network_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            let send_fut = http
+                .get(seg_url)
+                .headers(build_media_headers(user_agent, origin))
+                .timeout(Duration::from_secs(8))
+                .send();
+            match tokio::select! {
+                r = send_fut => r,
+                _ = cancel.cancelled() => {
+                    drop(file);
+                    return Err(CoreError::InvalidState("download cancelled".into()));
+                }
+            } {
+                Ok(resp) => {
+                    let s = resp.status().as_u16();
+                    if s == 200 || s == 206 {
+                        seg_bytes = Some(read_response_capped(resp, MAX_HLS_SEGMENT_BYTES).await?);
+                        break;
+                    }
+                    last_err = Some(CoreError::Http {
+                        status: s,
+                        message: format!("HLS segment {idx} failed ({})", format_response_diag(resp.headers())),
+                    });
+                }
+                Err(e) => last_err = Some(CoreError::Network(e)),
+            }
+            if attempt == 0 {
+                let d = jittered_backoff_ms(180, attempt, 500, idx as u64);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(d)) => {}
+                    _ = cancel.cancelled() => {
+                        drop(file);
+                        return Err(CoreError::InvalidState("download cancelled".into()));
+                    }
+                }
+            }
+        }
+        let Some(raw) = seg_bytes else {
+            drop(file);
+            return Err(last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into())));
+        };
+        let stripped = strip_leading_id3v2(&raw);
+        if written.saturating_add(stripped.len() as u64) > MAX_AUDIO_FILE_BYTES {
+            drop(file);
+            return Err(CoreError::InvalidState(
+                "HLS audio download exceeded max size cap".into(),
+            ));
+        }
+        file.write_all(stripped).await?;
+        file.flush().await?;
+        written += stripped.len() as u64;
+        buf.record_written(written);
+    }
+
+    if written == 0 {
+        return Err(CoreError::InvalidState("HLS audio stream produced 0 bytes".into()));
+    }
+    let _ = file.sync_all().await;
+    drop(file);
+    buf.mark_complete();
+    Ok(written)
 }
 
 /// Downloads a remote audio stream directly to disk with matching InnerTube client headers:

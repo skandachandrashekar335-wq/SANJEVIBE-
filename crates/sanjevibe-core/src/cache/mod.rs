@@ -1,57 +1,727 @@
 pub mod db;
 pub mod downloader;
 pub mod lru;
+pub mod progressive;
 
 pub use db::LibraryDb;
-pub use downloader::{download_hls_audio, download_range_parallel, download_with_headers};
+pub use downloader::{
+    adaptive_initial_buffer_bytes, download_hls_audio, download_hls_progressive,
+    download_progressive_with_headers, download_range_parallel, download_with_headers,
+    INITIAL_PLAYABLE_MIN_BYTES, PREFETCH_BUDGET_BYTES,
+};
 pub use lru::{CacheLru, DEFAULT_CACHE_LIMIT_BYTES};
+pub use progressive::ProgressiveBuffer;
 
 use crate::error::{CoreError, Result};
-use crate::innertube::InnerTubeClient;
+use crate::innertube::{InnerTubeClient, ResolvedStream};
 use crate::models::{DownloadProgressEvent, DownloadRecord, DownloadStatus, Song, TrackAnalysis};
+use crate::perf::{CancelToken, LatencyTrace, PlaybackMetrics, StageTimer};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+const PLAYBACK_DEADLINE_SECS: u64 = 18;
+
 #[derive(Debug, Clone)]
+pub enum PrefetchPolicy {
+    BoundedPrebuffer { budget_bytes: u64 },
+    ResolveOnly,
+    Disabled,
+}
+
+impl Default for PrefetchPolicy {
+    fn default() -> Self {
+        Self::BoundedPrebuffer {
+            budget_bytes: PREFETCH_BUDGET_BYTES,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct PreparedAudio {
     pub song_id: String,
     pub audio_path: PathBuf,
     pub analysis: TrackAnalysis,
+    /// Present when streaming progressively from `.part` while download continues in background.
+    pub progressive: Option<Arc<ProgressiveBuffer>>,
 }
 
-/// Coordinates local compressed cache, offline downloads, parallel range fetching,
-/// SQLite library persistence, and one-time beat/silence analysis caching.
+impl std::fmt::Debug for PreparedAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAudio")
+            .field("song_id", &self.song_id)
+            .field("audio_path", &self.audio_path)
+            .field("analysis", &self.analysis)
+            .field("progressive", &self.progressive.is_some())
+            .finish()
+    }
+}
+
+struct PrefetchEntry {
+    song_id: String,
+    account_scope: String,
+    stream: ResolvedStream,
+    buffer: Option<Arc<ProgressiveBuffer>>,
+    bytes_fetched: u64,
+    audio_path: PathBuf,
+    created_at: std::time::Instant,
+}
+
+/// Coordinates local compressed cache, offline downloads, progressive range fetching,
+/// bounded predictive prefetching, SQLite library persistence, and background beat analysis.
 pub struct CacheManager {
     pub data_dir: std::path::PathBuf,
     pub db: Arc<LibraryDb>,
     pub lru: CacheLru,
     http: reqwest::Client,
     inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
+    prefetch_slot: Mutex<Option<PrefetchEntry>>,
 }
 
 impl CacheManager {
     pub fn new(data_dir: impl AsRef<Path>, cache_limit_bytes: u64) -> Result<Self> {
-        let root = data_dir.as_ref();
-        std::fs::create_dir_all(root)?;
-        let db = Arc::new(LibraryDb::open(root.join("sanjevibe.sqlite"))?);
-        let lru = CacheLru::new(root.join("cache"), cache_limit_bytes)?;
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(16))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(6)
             .tcp_nodelay(true)
             .build()?;
+        Self::with_http(data_dir, cache_limit_bytes, http)
+    }
+
+    /// Shares the exact same keep-alive connection pool as `InnerTubeClient`.
+    pub fn with_http(
+        data_dir: impl AsRef<Path>,
+        cache_limit_bytes: u64,
+        http: reqwest::Client,
+    ) -> Result<Self> {
+        let root = data_dir.as_ref();
+        std::fs::create_dir_all(root)?;
+        let db = Arc::new(LibraryDb::open(root.join("sanjevibe.sqlite"))?);
+        let lru = CacheLru::new(root.join("cache"), cache_limit_bytes)?;
         Ok(Self {
             data_dir: root.to_path_buf(),
             db,
             lru,
             http,
             inflight: Mutex::new(std::collections::HashMap::new()),
+            prefetch_slot: Mutex::new(None),
         })
+    }
+
+    pub async fn clear_prefetch(&self, metrics: Option<&PlaybackMetrics>) {
+        if let Some(entry) = self.prefetch_slot.lock().await.take() {
+            if let Some(m) = metrics {
+                if entry.bytes_fetched > 0 {
+                    m.prefetch_wasted_bytes
+                        .fetch_add(entry.bytes_fetched, Ordering::Relaxed);
+                }
+            }
+            if let Some(buf) = entry.buffer {
+                if !buf.is_complete() {
+                    buf.mark_failed("prefetch cancelled".into());
+                }
+            }
+        }
+    }
+
+    /// Fast P0 progressive playback path with bounded overall deadline, cache/offline priority,
+    /// single-flight prefetch promotion, and zero blocking on full-track download or beat analysis.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_audio_progressive(
+        &self,
+        song: &Song,
+        innertube: &InnerTubeClient,
+        pinned_ids: &HashSet<String>,
+        account_scope: &str,
+        generation: u64,
+        request_id: u64,
+        coord_ack_ms: f64,
+        cancel: CancelToken,
+        metrics: Option<Arc<PlaybackMetrics>>,
+    ) -> Result<PreparedAudio> {
+        let mut timer = StageTimer::new();
+        let _ = self.db.upsert_song(song);
+
+        let load_analysis_stub = || {
+            let analysis_path = self.lru.analysis_path(&song.id);
+            std::fs::read(&analysis_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<TrackAnalysis>(&bytes).ok())
+                .filter(|a| a.duration > 0.5 && a.audio_end > 0.5)
+                .unwrap_or(TrackAnalysis {
+                    duration: song.duration as f64,
+                    bpm: 120.0,
+                    beat_offset: 0.0,
+                    confidence: 0.0,
+                    leading_silence: 0.0,
+                    audio_end: song.duration as f64,
+                    loudness_dbfs: None,
+                })
+        };
+
+        // Tier 0: Permanent offline download
+        if let Some(offline_path) = self.resolve_offline_file(&song.id) {
+            if let Some(ref m) = metrics {
+                m.cache_hits.fetch_add(1, Ordering::Relaxed);
+                m.record_trace(LatencyTrace {
+                    generation,
+                    request_id,
+                    is_cold: false,
+                    cache_hit: true,
+                    prefetch_hit: false,
+                    progressive: false,
+                    coord_ack_ms,
+                    total_ms: timer.total_ms(),
+                    ..Default::default()
+                });
+            }
+            return Ok(PreparedAudio {
+                song_id: song.id.clone(),
+                audio_path: offline_path,
+                analysis: load_analysis_stub(),
+                progressive: None,
+            });
+        }
+
+        // Tier 1: Completed local LRU audio cache
+        if let Some(existing) = self.lru.existing_audio_path(&song.id) {
+            self.lru.touch(&song.id);
+            if let Some(ref m) = metrics {
+                m.cache_hits.fetch_add(1, Ordering::Relaxed);
+                m.record_trace(LatencyTrace {
+                    generation,
+                    request_id,
+                    is_cold: false,
+                    cache_hit: true,
+                    prefetch_hit: false,
+                    progressive: false,
+                    coord_ack_ms,
+                    total_ms: timer.total_ms(),
+                    ..Default::default()
+                });
+            }
+            return Ok(PreparedAudio {
+                song_id: song.id.clone(),
+                audio_path: existing,
+                analysis: load_analysis_stub(),
+                progressive: None,
+            });
+        }
+
+        // Tier 2: Promote matching P1 prefetch entry (same account scope, fresh < 20 min)
+        let promoted = {
+            let mut slot = self.prefetch_slot.lock().await;
+            if slot.as_ref().is_some_and(|e| {
+                e.song_id == song.id
+                    && e.account_scope == account_scope
+                    && e.created_at.elapsed() < std::time::Duration::from_secs(20 * 60)
+            }) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(entry) = promoted {
+            if let Some(ref m) = metrics {
+                m.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            let m4a_dest = self.lru.audio_path(&song.id);
+            let aac_dest = self.lru.aac_audio_path(&song.id);
+            if let Some(existing_buf) = entry.buffer {
+                if existing_buf.is_complete() && entry.audio_path.exists() {
+                    if let Some(ref m) = metrics {
+                        m.record_trace(LatencyTrace {
+                            generation,
+                            request_id,
+                            is_cold: false,
+                            cache_hit: true,
+                            prefetch_hit: true,
+                            progressive: false,
+                            coord_ack_ms,
+                            total_ms: timer.total_ms(),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(PreparedAudio {
+                        song_id: song.id.clone(),
+                        audio_path: entry.audio_path,
+                        analysis: load_analysis_stub(),
+                        progressive: None,
+                    });
+                }
+                if !existing_buf.is_failed() && entry.bytes_fetched > 0 {
+                    let http_bg = self.http.clone();
+                    let buf_bg = existing_buf.clone();
+                    let cancel_bg = cancel.clone();
+                    let metrics_bg = metrics.clone();
+                    let url_bg = entry.stream.url.clone();
+                    let ua_bg = entry.stream.user_agent;
+                    let origin_bg = entry.stream.origin;
+                    let start_off = entry.bytes_fetched;
+                    tokio::spawn(async move {
+                        let res = download_progressive_with_headers(
+                            &http_bg,
+                            &url_bg,
+                            ua_bg,
+                            origin_bg,
+                            buf_bg.clone(),
+                            cancel_bg,
+                            metrics_bg.as_deref(),
+                            start_off,
+                            None,
+                        )
+                        .await;
+                        if let Err(e) = res {
+                            buf_bg.mark_failed(e.to_string());
+                        }
+                    });
+                    if let Some(ref m) = metrics {
+                        m.record_trace(LatencyTrace {
+                            generation,
+                            request_id,
+                            is_cold: false,
+                            cache_hit: false,
+                            prefetch_hit: true,
+                            progressive: true,
+                            coord_ack_ms,
+                            total_ms: timer.total_ms(),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(PreparedAudio {
+                        song_id: song.id.clone(),
+                        audio_path: entry.audio_path,
+                        analysis: load_analysis_stub(),
+                        progressive: Some(existing_buf),
+                    });
+                }
+            }
+            let dest = if entry.stream.url.is_empty() {
+                aac_dest
+            } else {
+                m4a_dest
+            };
+            let part = dest.with_extension("part");
+            let buf = ProgressiveBuffer::new(part, dest.clone(), cancel.clone());
+            let http_bg = self.http.clone();
+            let buf_bg = buf.clone();
+            let cancel_bg = cancel.clone();
+            let metrics_bg = metrics.clone();
+            let stream_bg = entry.stream.clone();
+            tokio::spawn(async move {
+                let res = if !stream_bg.url.is_empty() {
+                    download_progressive_with_headers(
+                        &http_bg,
+                        &stream_bg.url,
+                        stream_bg.user_agent,
+                        stream_bg.origin,
+                        buf_bg.clone(),
+                        cancel_bg,
+                        metrics_bg.as_deref(),
+                        0,
+                        None,
+                    )
+                    .await
+                } else if let Some(hls) = stream_bg.hls_manifest_url {
+                    download_hls_progressive(
+                        &http_bg,
+                        &hls,
+                        stream_bg.user_agent,
+                        None,
+                        buf_bg.clone(),
+                        cancel_bg,
+                        metrics_bg.as_deref(),
+                    )
+                    .await
+                } else {
+                    Err(CoreError::NotFound("prefetched stream missing URL".into()))
+                };
+                if let Err(e) = res {
+                    buf_bg.mark_failed(e.to_string());
+                }
+            });
+            let init_target = adaptive_initial_buffer_bytes(1_500_000.0, false);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS),
+                buf.wait_for_bytes(init_target),
+            )
+            .await
+            .map_err(|_| CoreError::InvalidState("Timed out waiting for initial audio buffer".into()))?
+            .map_err(CoreError::InvalidState)?;
+            let init_buf_ms = timer.lap_ms();
+            if let Some(ref m) = metrics {
+                m.record_trace(LatencyTrace {
+                    generation,
+                    request_id,
+                    is_cold: false,
+                    cache_hit: false,
+                    prefetch_hit: true,
+                    progressive: true,
+                    coord_ack_ms,
+                    initial_buffer_ms: init_buf_ms,
+                    total_ms: timer.total_ms(),
+                    ..Default::default()
+                });
+            }
+            return Ok(PreparedAudio {
+                song_id: song.id.clone(),
+                audio_path: dest,
+                analysis: load_analysis_stub(),
+                progressive: Some(buf),
+            });
+        }
+
+        // Tier 3: Cold progressive fetch with overall deadline (never stacks >60s timeouts)
+        if let Some(ref m) = metrics {
+            m.cache_misses.fetch_add(1, Ordering::Relaxed);
+            m.prefetch_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        let m4a_dest = self.lru.audio_path(&song.id);
+        let aac_dest = self.lru.aac_audio_path(&song.id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS);
+        let mut excluded: Vec<&'static str> = Vec::new();
+        let mut remembered_hls: Option<(String, &'static str)> = None;
+        let mut last_err: Option<CoreError> = None;
+        let mut resolve_ms = 0.0f64;
+
+        for attempt in 0..4 {
+            if cancel.is_cancelled() {
+                return Err(CoreError::InvalidState("playback cancelled".into()));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let r_t0 = std::time::Instant::now();
+            let resolved = match tokio::time::timeout(
+                remaining.min(std::time::Duration::from_secs(10)),
+                innertube.resolve_stream_excluding_with_cancel(&song.id, &excluded, &cancel),
+            )
+            .await
+            {
+                Ok(Ok(r)) => {
+                    if attempt == 0 {
+                        resolve_ms = r_t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    r
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(CoreError::InvalidState("Stream resolution timed out".into()));
+                    break;
+                }
+            };
+            if let Some(ref hls) = resolved.hls_manifest_url {
+                remembered_hls = Some((hls.clone(), resolved.user_agent));
+            }
+
+            let part = m4a_dest.with_extension("part");
+            let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
+            let http_bg = self.http.clone();
+            let buf_bg = buf.clone();
+            let cancel_bg = cancel.clone();
+            let metrics_bg = metrics.clone();
+            let url_bg = resolved.url.clone();
+            let ua_bg = resolved.user_agent;
+            let origin_bg = resolved.origin;
+            let song_id_bg = song.id.clone();
+            let pinned_bg = pinned_ids.clone();
+            let lru_dir = self.lru.dir().to_path_buf();
+            let lru_limit = self.lru.limit_bytes();
+            let hls_bg = remembered_hls.clone();
+
+            tokio::spawn(async move {
+                let res = download_progressive_with_headers(
+                    &http_bg,
+                    &url_bg,
+                    ua_bg,
+                    origin_bg,
+                    buf_bg.clone(),
+                    cancel_bg.clone(),
+                    metrics_bg.as_deref(),
+                    0,
+                    None,
+                )
+                .await;
+                match res {
+                    Ok(_) => {
+                        let _ = CacheLru::new(lru_dir.parent().unwrap_or(&lru_dir), lru_limit)
+                            .and_then(|c| c.enforce_limit(&pinned_bg));
+                    }
+                    Err(CoreError::Http { status: 403, .. }) if !cancel_bg.is_cancelled() => {
+                        if let Some((hls_url, hls_ua)) = hls_bg {
+                            if let Some(ref m) = metrics_bg {
+                                m.recovery_attempts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = std::fs::remove_file(buf_bg.part_path());
+                            if let Err(e) = download_hls_progressive(
+                                &http_bg,
+                                &hls_url,
+                                hls_ua,
+                                None,
+                                buf_bg.clone(),
+                                cancel_bg,
+                                metrics_bg.as_deref(),
+                            )
+                            .await
+                            {
+                                buf_bg.mark_failed(e.to_string());
+                            }
+                        } else {
+                            buf_bg.mark_failed("stream rejected (HTTP 403)".into());
+                        }
+                    }
+                    Err(e) => {
+                        if !cancel_bg.is_cancelled() {
+                            tracing::warn!("Progressive download failed for song={song_id_bg}: {e}");
+                        }
+                        buf_bg.mark_failed(e.to_string());
+                    }
+                }
+            });
+
+            let init_target = adaptive_initial_buffer_bytes(1_200_000.0, false);
+            let rem_wait = deadline.saturating_duration_since(std::time::Instant::now());
+            let first_t0 = std::time::Instant::now();
+            match tokio::time::timeout(rem_wait, buf.wait_for_bytes(init_target)).await {
+                Ok(Ok(())) => {
+                    let init_buf_ms = first_t0.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(ref m) = metrics {
+                        m.record_trace(LatencyTrace {
+                            generation,
+                            request_id,
+                            is_cold: true,
+                            cache_hit: false,
+                            prefetch_hit: false,
+                            progressive: true,
+                            coord_ack_ms,
+                            resolve_ms,
+                            initial_buffer_ms: init_buf_ms,
+                            total_ms: timer.total_ms(),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(PreparedAudio {
+                        song_id: song.id.clone(),
+                        audio_path: m4a_dest,
+                        analysis: load_analysis_stub(),
+                        progressive: Some(buf),
+                    });
+                }
+                Ok(Err(err_msg)) if err_msg.contains("403") => {
+                    innertube.invalidate_stream(&song.id).await;
+                    excluded.push(resolved.client_name);
+                    last_err = Some(CoreError::Http {
+                        status: 403,
+                        message: err_msg,
+                    });
+                    continue;
+                }
+                Ok(Err(err_msg)) => {
+                    last_err = Some(CoreError::InvalidState(err_msg));
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(CoreError::InvalidState(
+                        "Timed out waiting for initial audio buffer".into(),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some((hls_url, hls_ua)) = match remembered_hls {
+            Some(pair) => Some(pair),
+            None => {
+                if !cancel.is_cancelled() {
+                    innertube
+                        .resolve_hls_stream(&song.id)
+                        .await
+                        .ok()
+                        .and_then(|r| r.hls_manifest_url.map(|u| (u, r.user_agent)))
+                } else {
+                    None
+                }
+            }
+        } {
+            let part = aac_dest.with_extension("part");
+            let buf = ProgressiveBuffer::new(part, aac_dest.clone(), cancel.clone());
+            let http_bg = self.http.clone();
+            let buf_bg = buf.clone();
+            let cancel_bg = cancel.clone();
+            let metrics_bg = metrics.clone();
+            tokio::spawn(async move {
+                if let Err(e) = download_hls_progressive(
+                    &http_bg,
+                    &hls_url,
+                    hls_ua,
+                    None,
+                    buf_bg.clone(),
+                    cancel_bg,
+                    metrics_bg.as_deref(),
+                )
+                .await
+                {
+                    buf_bg.mark_failed(e.to_string());
+                }
+            });
+            let rem_wait = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(std::time::Duration::from_secs(4));
+            tokio::time::timeout(rem_wait, buf.wait_for_bytes(64 * 1024))
+                .await
+                .map_err(|_| CoreError::InvalidState("HLS initial buffer timed out".into()))?
+                .map_err(CoreError::InvalidState)?;
+            if let Some(ref m) = metrics {
+                m.record_trace(LatencyTrace {
+                    generation,
+                    request_id,
+                    is_cold: true,
+                    cache_hit: false,
+                    prefetch_hit: false,
+                    progressive: true,
+                    coord_ack_ms,
+                    resolve_ms,
+                    total_ms: timer.total_ms(),
+                    ..Default::default()
+                });
+            }
+            return Ok(PreparedAudio {
+                song_id: song.id.clone(),
+                audio_path: aac_dest,
+                analysis: load_analysis_stub(),
+                progressive: Some(buf),
+            });
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            CoreError::NotFound(format!("No playable audio stream for '{}'", song.id))
+        }))
+    }
+
+    /// Resource-aware P1 prefetch: pre-resolves the next track URL and optionally prebuffers
+    /// a bounded slice (default 256 KiB) without starving P0 playback or wasting full downloads.
+    pub async fn prefetch_next_bounded(
+        &self,
+        song: &Song,
+        innertube: &InnerTubeClient,
+        account_scope: &str,
+        policy: PrefetchPolicy,
+        cancel: CancelToken,
+        metrics: Option<Arc<PlaybackMetrics>>,
+    ) -> Result<bool> {
+        if matches!(policy, PrefetchPolicy::Disabled) || cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if self.resolve_offline_file(&song.id).is_some()
+            || self.lru.existing_audio_path(&song.id).is_some()
+        {
+            return Ok(true);
+        }
+        {
+            let slot = self.prefetch_slot.lock().await;
+            if slot.as_ref().is_some_and(|e| {
+                e.song_id == song.id
+                    && e.account_scope == account_scope
+                    && e.created_at.elapsed() < std::time::Duration::from_secs(20 * 60)
+            }) {
+                return Ok(true);
+            }
+        }
+
+        let stream = innertube
+            .resolve_stream_excluding_with_cancel(&song.id, &[], &cancel)
+            .await?;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+
+        let m4a_dest = self.lru.audio_path(&song.id);
+        match policy {
+            PrefetchPolicy::ResolveOnly => {
+                self.replace_prefetch(
+                    PrefetchEntry {
+                        song_id: song.id.clone(),
+                        account_scope: account_scope.to_string(),
+                        stream,
+                        buffer: None,
+                        bytes_fetched: 0,
+                        audio_path: m4a_dest,
+                        created_at: std::time::Instant::now(),
+                    },
+                    metrics.as_deref(),
+                )
+                .await;
+                Ok(true)
+            }
+            PrefetchPolicy::BoundedPrebuffer { budget_bytes } => {
+                let part = m4a_dest.with_extension("part");
+                let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
+                let bytes = match download_progressive_with_headers(
+                    &self.http,
+                    &stream.url,
+                    stream.user_agent,
+                    stream.origin,
+                    buf.clone(),
+                    cancel.clone(),
+                    metrics.as_deref(),
+                    0,
+                    Some(budget_bytes),
+                )
+                .await
+                {
+                    Ok(n) => n,
+                    Err(_) => {
+                        if let Some(ref m) = metrics {
+                            m.prefetch_misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                        buf.mark_failed("prefetch failed".into());
+                        return Ok(false);
+                    }
+                };
+                self.replace_prefetch(
+                    PrefetchEntry {
+                        song_id: song.id.clone(),
+                        account_scope: account_scope.to_string(),
+                        stream,
+                        buffer: Some(buf),
+                        bytes_fetched: bytes,
+                        audio_path: m4a_dest,
+                        created_at: std::time::Instant::now(),
+                    },
+                    metrics.as_deref(),
+                )
+                .await;
+                Ok(true)
+            }
+            PrefetchPolicy::Disabled => Ok(false),
+        }
+    }
+
+    async fn replace_prefetch(&self, next: PrefetchEntry, metrics: Option<&PlaybackMetrics>) {
+        let old = self.prefetch_slot.lock().await.replace(next);
+        if let Some(entry) = old {
+            if let Some(m) = metrics {
+                if entry.bytes_fetched > 0 {
+                    m.prefetch_wasted_bytes
+                        .fetch_add(entry.bytes_fetched, Ordering::Relaxed);
+                }
+            }
+            if let Some(buf) = entry.buffer {
+                if !buf.is_complete() {
+                    buf.mark_failed("prefetch replaced".into());
+                }
+            }
+        }
     }
 
     /// Fast playback path: downloads audio (or hits local cache) and returns immediately
@@ -143,6 +813,7 @@ impl CacheManager {
             song_id: song.id.clone(),
             audio_path,
             analysis,
+            progressive: None,
         })
     }
 
@@ -273,6 +944,7 @@ impl CacheManager {
             song_id: song.id.clone(),
             audio_path,
             analysis,
+            progressive: None,
         })
     }
 

@@ -5,12 +5,14 @@ pub mod ranker;
 pub use adaptive::{
     apply_radio_parity_ranking, apply_transition_boosts, blended_recency_decay,
     build_adaptive_recent_shelf, build_reels_home_shelves, build_seed_events_from_remote,
-    compute_adaptive_snapshot, extract_track_clusters, merge_compact_taste, score_song_affinity,
-    AdaptiveTasteSnapshot, CompactTasteExport, RecommendationMode, TasteEvent, TasteSignalKind,
-    TimeBucket, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
+    compute_adaptive_snapshot, cosine_similarity_song, extract_track_clusters,
+    merge_compact_taste, score_song_affinity, AdaptiveTasteSnapshot, CompactTasteExport,
+    PlaybackOutcome, RecommendationMode, TasteEvent, TasteSignalKind, TimeBucket,
+    MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
 };
 pub use filter::{
-    canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay, is_autoplay_junk,
+    canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay,
+    is_autoplay_junk, is_unwanted_remix,
 };
 pub use ranker::{
     fuse_and_rank_autoplay, fuse_dual_graph_mix, is_multilanguage_profile, rerank_tier2_on_skip,
@@ -75,7 +77,7 @@ pub enum EraPreference {
 }
 
 /// Persistent user-configurable Taste & Autoplay preferences stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TastePreferences {
     pub preferred_languages: Vec<String>,
@@ -86,6 +88,8 @@ pub struct TastePreferences {
     pub home_recommendation_mode: RecommendationMode,
     #[serde(default = "default_radio_recommendation_mode")]
     pub radio_recommendation_mode: RecommendationMode,
+    #[serde(default = "default_exploration_ratio")]
+    pub exploration_ratio: f64,
 }
 
 fn default_home_recommendation_mode() -> RecommendationMode {
@@ -94,6 +98,10 @@ fn default_home_recommendation_mode() -> RecommendationMode {
 
 fn default_radio_recommendation_mode() -> RecommendationMode {
     RecommendationMode::ExactYoutubeOrder
+}
+
+fn default_exploration_ratio() -> f64 {
+    0.20
 }
 
 impl Default for TastePreferences {
@@ -105,6 +113,7 @@ impl Default for TastePreferences {
             auto_follow_session_language: true,
             home_recommendation_mode: RecommendationMode::AdaptiveTasteMix,
             radio_recommendation_mode: RecommendationMode::ExactYoutubeOrder,
+            exploration_ratio: 0.20,
         }
     }
 }

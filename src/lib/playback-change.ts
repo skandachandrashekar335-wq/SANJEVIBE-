@@ -34,6 +34,8 @@ export function isCoarsePlaybackChanged(
     prev.manualQueue.length !== next.manualQueue.length ||
     prev.manualQueue.some((s, i) => s.id !== next.manualQueue[i]?.id) ||
     prev.autoplayFinding !== next.autoplayFinding ||
+    prev.phase !== next.phase ||
+    prev.generation !== next.generation ||
     prev.error !== next.error
   );
 }

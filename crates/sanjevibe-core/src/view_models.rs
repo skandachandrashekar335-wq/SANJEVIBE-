@@ -368,6 +368,11 @@ pub fn merge_taste_preferences(
         auto_follow_session_language: winner.auto_follow_session_language,
         home_recommendation_mode: winner.home_recommendation_mode,
         radio_recommendation_mode: winner.radio_recommendation_mode,
+        exploration_ratio: if winner.exploration_ratio.is_finite() {
+            winner.exploration_ratio.clamp(0.0, 0.5)
+        } else {
+            0.20
+        },
     }
 }
 

@@ -176,6 +176,7 @@ export default function App() {
   const [lastTasteSyncAt, setLastTasteSyncAt] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const authCancelRef = useRef(0);
+  const playbackGenRef = useRef(0);
   const homeEpochRef = useRef(0);
   const lastResumeSyncMsRef = useRef(0);
   const lastResumeSessionValidRef = useRef<boolean | null>(null);
@@ -468,12 +469,21 @@ export default function App() {
   }, [isVinylMode, syncMusicTasteWithCloud]);
 
   const applyPlaybackSnapshot = useCallback((next: PlaybackStateEvent) => {
+    const incomingGen = next.generation ?? 0;
+    // Drop stale out-of-order responses from superseded track selections.
+    if (incomingGen > 0 && incomingGen < playbackGenRef.current) {
+      return;
+    }
+    if (incomingGen > playbackGenRef.current) {
+      playbackGenRef.current = incomingGen;
+    }
     publishPlaybackTelemetry(next);
     setPlayback((prev) => (isCoarsePlaybackChanged(prev, next) ? next : prev));
   }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenTelemetry: (() => void) | undefined;
     let unlistenAuth: (() => void) | undefined;
     let unlistenHome: (() => void) | undefined;
     let unlistenDownload: (() => void) | undefined;
@@ -485,6 +495,13 @@ export default function App() {
       void sanjeVibeApi.onPlaybackState(applyPlaybackSnapshot).then((fn) => {
         unlisten = fn;
       });
+      void sanjeVibeApi
+        .onPlaybackTelemetry((tel) => {
+          publishPlaybackTelemetry(tel);
+        })
+        .then((fn) => {
+          unlistenTelemetry = fn;
+        });
       void sanjeVibeApi
         .onAuthUpdated((nextAuth) => {
           setAuthState(nextAuth);
@@ -590,6 +607,7 @@ export default function App() {
       delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
         .__SANJEVIBE_ON_RESUME__;
       if (unlisten) unlisten();
+      if (unlistenTelemetry) unlistenTelemetry();
       if (unlistenAuth) unlistenAuth();
       if (unlistenHome) unlistenHome();
       if (unlistenDownload) unlistenDownload();

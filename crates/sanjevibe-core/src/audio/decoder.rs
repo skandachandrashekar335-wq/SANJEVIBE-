@@ -1,4 +1,6 @@
 use crate::audio::callback::SharedAtomics;
+use crate::cache::progressive::ProgressiveBuffer;
+use crate::perf::CancelToken;
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 use std::fs::File;
@@ -19,6 +21,8 @@ use symphonia::core::units::Time;
 pub enum DecoderCmd {
     Load {
         path: PathBuf,
+        progressive: Option<Arc<ProgressiveBuffer>>,
+        cancel: Option<CancelToken>,
         start_sec: f64,
         epoch: u64,
     },
@@ -226,6 +230,7 @@ fn decoder_loop(
     rx: Receiver<DecoderCmd>,
 ) {
     let mut active: Option<ActiveStream> = None;
+    let mut active_cancel: Option<CancelToken> = None;
     let mut processor = ResamplerAndTimeStretch::new(target_sample_rate as f64);
     let mut current_epoch: u64 = 0;
 
@@ -246,25 +251,46 @@ fn decoder_loop(
                 DecoderCmd::Stop { epoch } => {
                     current_epoch = epoch;
                     active = None;
+                    active_cancel = None;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     continue;
                 }
                 DecoderCmd::Load {
                     path,
+                    progressive,
+                    cancel,
                     start_sec,
                     epoch,
                 } => {
                     current_epoch = epoch;
+                    active_cancel = cancel.clone();
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
-                    match open_stream(&path, start_sec) {
+                    if cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                        || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch
+                    {
+                        active = None;
+                        continue;
+                    }
+                    match open_stream(&path, progressive, start_sec) {
                         Ok(stream) => {
+                            if cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                                || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
+                                    != epoch
+                            {
+                                active = None;
+                                continue;
+                            }
                             active = Some(stream);
                         }
                         Err(err) => {
+                            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                                active = None;
+                                continue;
+                            }
                             tracing::error!(
                                 "Deck {deck_idx} failed to open audio {}: {err}",
                                 path.display()
@@ -297,6 +323,12 @@ fn decoder_loop(
                     continue;
                 }
             }
+        }
+
+        if active_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            active = None;
+            active_cancel = None;
+            continue;
         }
 
         // Wait if ring buffer already holds >75% of capacity so RAM & latency stay bounded
@@ -337,6 +369,7 @@ fn decoder_loop(
                         while offset < slice.len() {
                             if atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
                                 != current_epoch
+                                || active_cancel.as_ref().is_some_and(|c| c.is_cancelled())
                             {
                                 break;
                             }
@@ -368,6 +401,11 @@ fn decoder_loop(
                 active = None;
             }
             Err(e) => {
+                if active_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    active = None;
+                    active_cancel = None;
+                    continue;
+                }
                 tracing::warn!("Deck {deck_idx} stream packet error: {e}");
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 active = None;
@@ -377,18 +415,33 @@ fn decoder_loop(
 }
 
 fn wait_for_flush_ack(atomics: &SharedAtomics, deck_idx: usize, epoch: u64) {
-    // Wait up to 40ms for audio callback to drain old samples if OS stream is running
-    for _ in 0..20 {
-        if atomics.deck_flushed_ack[deck_idx].load(Ordering::Acquire) >= epoch {
+    // Skip waiting immediately when no live audio host callback is running (0ms headless/pre-open).
+    if !atomics.host_running.load(Ordering::Acquire) {
+        return;
+    }
+    // Otherwise wait up to 24ms for the audio callback to drain stale ring samples.
+    for _ in 0..24 {
+        if atomics.deck_flushed_ack[deck_idx].load(Ordering::Acquire) >= epoch
+            || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch
+        {
             return;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-fn open_stream(path: &PathBuf, start_sec: f64) -> std::result::Result<ActiveStream, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+fn open_stream(
+    path: &PathBuf,
+    progressive: Option<Arc<ProgressiveBuffer>>,
+    start_sec: f64,
+) -> std::result::Result<ActiveStream, String> {
+    let mss = if let Some(pb) = progressive {
+        let reader = pb.open_reader().map_err(|e| e.to_string())?;
+        MediaSourceStream::new(Box::new(reader), Default::default())
+    } else {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        MediaSourceStream::new(Box::new(file), Default::default())
+    };
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);

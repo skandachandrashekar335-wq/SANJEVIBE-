@@ -129,7 +129,7 @@ impl AudioEngine {
                 (Some((processor.take().unwrap(), chosen_rate)), None)
             } else {
                 let proc_owned = processor.take().unwrap();
-                (None, Some(Self::spawn_cpal_host(proc_owned, chosen_rate)))
+                (None, Some(Self::spawn_cpal_host(proc_owned, chosen_rate, atomics.clone())))
             }
         } else {
             (None, None)
@@ -159,7 +159,11 @@ impl AudioEngine {
         }
     }
 
-    fn spawn_cpal_host(proc_owned: AudioCallbackProcessor, chosen_rate: u32) -> Sender<()> {
+    fn spawn_cpal_host(
+        proc_owned: AudioCallbackProcessor,
+        chosen_rate: u32,
+        atomics: Arc<SharedAtomics>,
+    ) -> Sender<()> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let _ = std::thread::Builder::new()
             .name("sanjevibe-cpal-host".into())
@@ -185,8 +189,11 @@ impl AudioEngine {
                                 },
                                 None,
                             ) {
-                                let _ = stream.play();
-                                let _ = stop_rx.recv();
+                                if stream.play().is_ok() {
+                                    atomics.host_running.store(true, Ordering::Release);
+                                    let _ = stop_rx.recv();
+                                    atomics.host_running.store(false, Ordering::Release);
+                                }
                             }
                         }
                     }
@@ -197,9 +204,36 @@ impl AudioEngine {
 
     fn ensure_host_started(&self) {
         if let Some((proc_owned, chosen_rate)) = self.pending_host.lock().unwrap().take() {
-            let tx = Self::spawn_cpal_host(proc_owned, chosen_rate);
+            let tx = Self::spawn_cpal_host(proc_owned, chosen_rate, self.atomics.clone());
             *self.host_shutdown.lock().unwrap() = Some(tx);
         }
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.atomics.underrun_count.load(Ordering::Relaxed)
+    }
+
+    pub fn start_track_with_cancel(
+        &self,
+        prepared: &PreparedAudio,
+        start_sec: f64,
+        cancel: Option<crate::perf::CancelToken>,
+    ) {
+        self.ensure_host_started();
+        let mut inner = self.inner.lock().unwrap();
+        inner.scheduled = None;
+        inner.transition = None;
+        inner.rate_ease = None;
+        inner.paused_at = None;
+        self.atomics.automix_active.store(false, Ordering::Release);
+
+        for idx in 0..2 {
+            self.stop_deck_locked(&mut inner, idx);
+        }
+
+        inner.active = 0;
+        self.atomics.active_deck.store(0, Ordering::Release);
+        self.load_and_play_locked_with_cancel(&mut inner, 0, prepared, start_sec, true, 1.0, cancel);
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -846,6 +880,28 @@ impl AudioEngine {
         autoplay: bool,
         tempo_rate: f64,
     ) {
+        self.load_and_play_locked_with_cancel(
+            inner,
+            idx,
+            prepared,
+            start_sec,
+            autoplay,
+            tempo_rate,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_and_play_locked_with_cancel(
+        &self,
+        inner: &mut EngineInner,
+        idx: usize,
+        prepared: &PreparedAudio,
+        start_sec: f64,
+        autoplay: bool,
+        tempo_rate: f64,
+        cancel: Option<crate::perf::CancelToken>,
+    ) {
         inner.epochs[idx] += 1;
         let epoch = inner.epochs[idx];
         self.atomics.deck_playing[idx].store(false, Ordering::Release);
@@ -864,13 +920,15 @@ impl AudioEngine {
         };
 
         tracing::info!(
-            "Deck {idx} loading song={} start_sec={start_sec:.2} dur={:.2} path={}",
+            "Deck {idx} loading song={} start_sec={start_sec:.2} dur={:.2} progressive={}",
             prepared.song_id,
             prepared.analysis.duration,
-            prepared.audio_path.display()
+            prepared.progressive.is_some()
         );
         let _ = self.decoder_txs[idx].send(DecoderCmd::Load {
             path: prepared.audio_path.clone(),
+            progressive: prepared.progressive.clone(),
+            cancel,
             start_sec,
             epoch,
         });

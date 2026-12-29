@@ -96,7 +96,42 @@ pub enum TasteSignalKind {
     Dislike,
 }
 
+/// Explicit playback termination reason preventing failed, cancelled, network-dropped,
+/// or rapid-browse tracks from polluting behavioral taste weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackOutcome {
+    Completed,
+    IntentionalSkip,
+    Failure,
+    Cancelled,
+    RapidBrowse,
+    NetworkDrop,
+    Seek,
+    Shutdown,
+}
+
 impl TasteSignalKind {
+    /// Maps an explicit `PlaybackOutcome` + actual audible duration into a taste signal.
+    /// Non-preference endings (`Failure`, `Cancelled`, `RapidBrowse`, `NetworkDrop`, `Seek`,
+    /// `Shutdown`) never produce negative signals.
+    pub fn from_playback_outcome(
+        outcome: PlaybackOutcome,
+        listened_sec: f64,
+        duration_sec: u32,
+    ) -> Option<Self> {
+        match outcome {
+            PlaybackOutcome::Failure
+            | PlaybackOutcome::Cancelled
+            | PlaybackOutcome::RapidBrowse
+            | PlaybackOutcome::NetworkDrop
+            | PlaybackOutcome::Seek
+            | PlaybackOutcome::Shutdown => None,
+            PlaybackOutcome::Completed | PlaybackOutcome::IntentionalSkip => {
+                Self::from_playback_progress(listened_sec, duration_sec)
+            }
+        }
+    }
+
     pub fn weight(self) -> f64 {
         match self {
             Self::CompleteHigh => 1.2,
@@ -365,6 +400,14 @@ pub struct AdaptiveTasteSnapshot {
     pub active_bucket: Option<TimeBucket>,
     /// Top recent seed track (if present in `session_vector`).
     pub dominant_seed: Option<Song>,
+    /// L2-normalized sparse long-term feature vector for cosine similarity scoring.
+    pub long_term_norm: f64,
+    /// L2-normalized sparse session feature vector for rapid mood-pivot similarity.
+    pub session_norm: f64,
+    /// True when the user's positive events show genuine interest in remixes/covers/live tracks.
+    pub prefers_remixes_or_live: bool,
+    /// Configurable exploration ratio (`0.0..=0.5`, default `0.20`).
+    pub exploration_ratio: f64,
 }
 
 /// Blended exponential decay factor: 65% 7-day half-life + 35% 30-day half-life.
@@ -383,6 +426,7 @@ pub fn compute_adaptive_snapshot(
 ) -> AdaptiveTasteSnapshot {
     let mut snap = AdaptiveTasteSnapshot {
         active_bucket: Some(TimeBucket::from_epoch(now_epoch)),
+        exploration_ratio: 0.20,
         ..Default::default()
     };
     if events.is_empty() {
@@ -494,10 +538,69 @@ pub fn compute_adaptive_snapshot(
                     snap.dominant_seed = Some(song_stub);
                 }
             }
+            let lower_title = ev.title.to_lowercase();
+            if ev.signal != TasteSignalKind::CompleteLow
+                && (lower_title.contains("remix")
+                    || lower_title.contains("live")
+                    || lower_title.contains("cover")
+                    || lower_title.contains("unplugged"))
+            {
+                snap.prefers_remixes_or_live = true;
+            }
         }
     }
 
+    snap.long_term_norm = snap
+        .cluster_scores
+        .values()
+        .filter(|v| **v > 0.0)
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    snap.session_norm = snap
+        .session_cluster_scores
+        .values()
+        .filter(|v| **v > 0.0)
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt();
+
     snap
+}
+
+/// Computes cosine similarity (`-1.0..=1.0`) between a candidate song's sparse cluster
+/// tags and the listener's active session / long-term preference vectors.
+pub fn cosine_similarity_song(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> (f64, f64) {
+    let tags = extract_track_clusters(song);
+    if tags.is_empty() {
+        return (0.0, 0.0);
+    }
+    let cand_norm = (tags.len() as f64).sqrt();
+    let mut lt_dot = 0.0f64;
+    let mut sess_dot = 0.0f64;
+    for tag in &tags {
+        if let Some(&v) = snapshot.cluster_scores.get(tag) {
+            if v > 0.0 {
+                lt_dot += v;
+            }
+        }
+        if let Some(&v) = snapshot.session_cluster_scores.get(tag) {
+            if v > 0.0 {
+                sess_dot += v;
+            }
+        }
+    }
+    let lt_sim = if snapshot.long_term_norm > 1e-6 {
+        (lt_dot / (snapshot.long_term_norm * cand_norm)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let sess_sim = if snapshot.session_norm > 1e-6 {
+        (sess_dot / (snapshot.session_norm * cand_norm)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (lt_sim, sess_sim)
 }
 
 /// Attaches co-occurrence transition targets (from SQLite `taste_transitions`) to the snapshot.
@@ -608,6 +711,8 @@ pub fn score_song_affinity(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> f64
     if let Some(t_boost) = snapshot.transition_boosts.get(&song.id) {
         score += t_boost;
     }
+    let (lt_cos, sess_cos) = cosine_similarity_song(song, snapshot);
+    score += lt_cos * 1.4 + sess_cos * 2.1;
     if snapshot.recently_skipped_ids.contains(&song.id) {
         score -= 3.0;
     }

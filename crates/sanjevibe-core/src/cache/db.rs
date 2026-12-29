@@ -184,6 +184,21 @@ impl LibraryDb {
 
             CREATE INDEX IF NOT EXISTS idx_taste_transitions_prev
                 ON taste_transitions(prev_video_id, count DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_liked
+                ON tracks(liked, liked_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_last_played
+                ON tracks(last_played DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_disliked
+                ON tracks(disliked) WHERE disliked = 1;
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_local_file
+                ON tracks(local_file) WHERE local_file IS NOT NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_taste_events_video_time
+                ON taste_events(video_id, created_at_epoch DESC);
             ",
         )?;
         Ok(())
@@ -276,11 +291,12 @@ impl LibraryDb {
         if songs.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
         let mut newly_liked = 0usize;
         for song in songs {
-            let already_liked: bool = conn
+            let already_liked: bool = tx
                 .query_row(
                     "SELECT liked FROM tracks WHERE video_id = ?1",
                     params![song.id],
@@ -288,7 +304,7 @@ impl LibraryDb {
                 )
                 .optional()?
                 .unwrap_or(false);
-            conn.execute(
+            tx.execute(
                 "
                 INSERT INTO tracks (video_id, title, artist, thumbnail, duration, liked, liked_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
@@ -306,70 +322,65 @@ impl LibraryDb {
                 newly_liked += 1;
             }
         }
+        tx.commit()?;
         Ok(newly_liked)
     }
 
-    /// Persists authenticated YT Music listening-history entries into the local library so
-    /// "Recently played" reflects the real account. Input is newest-first (as YouTube returns
-    /// it), so the first entry gets the freshest `last_played` and later entries step back in
-    /// time; a track only increments `play_count` once per `dedupe_hours` window (repeated syncs
-    /// must not inflate play counts).
+    /// Persists authenticated YT Music listening-history entries in one batched transaction.
     pub fn record_remote_history(&self, songs: &[Song], dedupe_hours: i64) -> Result<usize> {
         if songs.is_empty() {
             return Ok(0);
         }
         let now = Utc::now();
         let mut counted = 0usize;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for (idx, song) in songs.iter().enumerate() {
             let played_at = (now - chrono::Duration::seconds(idx as i64)).to_rfc3339();
-            {
-                let conn = self.conn.lock().unwrap();
-                let previous: Option<String> = conn
-                    .query_row(
-                        "SELECT last_played FROM tracks WHERE video_id = ?1",
-                        params![song.id],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .optional()?
-                    .flatten();
-                conn.execute(
-                    "
-                    INSERT INTO tracks (video_id, title, artist, thumbnail, duration, last_played)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(video_id) DO UPDATE SET
-                        title = excluded.title,
-                        artist = excluded.artist,
-                        thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
-                        duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
-                        last_played = excluded.last_played
-                    ",
-                    params![
-                        song.id,
-                        song.title,
-                        song.artist,
-                        song.thumbnail,
-                        song.duration,
-                        played_at
-                    ],
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT last_played FROM tracks WHERE video_id = ?1",
+                    params![song.id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            tx.execute(
+                "
+                INSERT INTO tracks (video_id, title, artist, thumbnail, duration, last_played)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                    last_played = excluded.last_played
+                ",
+                params![
+                    song.id,
+                    song.title,
+                    song.artist,
+                    song.thumbnail,
+                    song.duration,
+                    played_at
+                ],
+            )?;
+            let stale = match previous.as_deref() {
+                None => true,
+                Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+                    .map(|dt| now.signed_duration_since(dt).num_hours() >= dedupe_hours.max(0))
+                    .unwrap_or(true),
+            };
+            if stale {
+                tx.execute(
+                    "UPDATE tracks SET play_count = play_count + 1,
+                        listened_seconds = listened_seconds + ?1 WHERE video_id = ?2",
+                    params![song.duration as f64, song.id],
                 )?;
-                let stale = match previous.as_deref() {
-                    None => true,
-                    Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
-                        .map(|dt| {
-                            now.signed_duration_since(dt).num_hours() >= dedupe_hours.max(0)
-                        })
-                        .unwrap_or(true),
-                };
-                if stale {
-                    conn.execute(
-                        "UPDATE tracks SET play_count = play_count + 1,
-                            listened_seconds = listened_seconds + ?1 WHERE video_id = ?2",
-                        params![song.duration as f64, song.id],
-                    )?;
-                    counted += 1;
-                }
+                counted += 1;
             }
         }
+        tx.commit()?;
         Ok(counted)
     }
 
@@ -421,6 +432,84 @@ impl LibraryDb {
             "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks ORDER BY COALESCE(last_played, '') DESC, liked_at DESC",
         )?;
         let rows = stmt.query_map([], map_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Bounded recent history query avoiding full-table scans during AutoPlay & Home ranking.
+    pub fn list_recent_played_songs(&self, limit: usize) -> Result<Vec<Song>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT video_id, title, artist, thumbnail, duration FROM tracks
+             WHERE disliked = 0 AND (liked = 1 OR play_count > 0 OR last_played IS NOT NULL)
+             ORDER BY COALESCE(last_played, liked_at, '') DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(Song {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                thumbnail: r.get(3)?,
+                duration: r.get::<_, i64>(4)?.max(0) as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Targeted indexed query returning only disliked track IDs.
+    pub fn list_disliked_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare_cached("SELECT video_id FROM tracks WHERE disliked = 1")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Looks up songs by ID without loading the entire `tracks` table.
+    pub fn get_songs_by_ids(&self, ids: &[String]) -> Result<Vec<Song>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT video_id, title, artist, thumbnail, duration FROM tracks WHERE video_id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(song) = stmt
+                .query_row(params![id], |r| {
+                    Ok(Song {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        artist: r.get(2)?,
+                        thumbnail: r.get(3)?,
+                        duration: r.get::<_, i64>(4)?.max(0) as u32,
+                    })
+                })
+                .optional()?
+            {
+                out.push(song);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `EXPLAIN QUERY PLAN` for verification tests (indexes active, no accidental full scans).
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);

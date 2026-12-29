@@ -13,7 +13,9 @@ pub mod feed_cache;
 pub mod innertube;
 pub mod lyrics;
 pub mod models;
+pub mod perf;
 pub mod pipeline;
+pub mod playback_coordinator;
 pub mod queue_vm;
 pub mod search_vm;
 pub mod settings_schema;
@@ -23,7 +25,7 @@ pub mod view_models;
 
 use crate::analysis::plan_transition_with_crossfade;
 use crate::audio::{AudioEngine, EngineTickEvent};
-use crate::cache::{CacheManager, PreparedAudio, DEFAULT_CACHE_LIMIT_BYTES};
+use crate::cache::{CacheManager, PrefetchPolicy, PreparedAudio, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::error::Result;
 use crate::innertube::auth::{
     account_scope_key, clear_auth_from_keychain, clear_auth_from_private_file, cookie_key_names,
@@ -36,17 +38,20 @@ pub use crate::models::RepeatMode;
 use crate::models::{
     AudioMode, AuthDiagnostics, BrowsePage, BrowseSection, DjDeckControls, DownloadProgressEvent,
     DownloadRecord, EngineerParams, ExploreSyncPayload, FeaturedSelection, HomeSyncPayload,
-    ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackStateEvent, PlaylistRecord,
-    RefKind, SearchFilter, SearchPage, Song, StudioPreset, SyncState, TasteProfile, TrackRecord,
+    ImportSummary, LocalAuthState, LyricLine, MixerConfig, PlaybackPhase, PlaybackStateEvent,
+    PlaybackTelemetryEvent, PlaylistRecord, RefKind, SearchFilter, SearchPage, Song, StudioPreset,
+    SyncState, TasteProfile, TrackRecord,
 };
+use crate::perf::{CancelToken, PerfSnapshot, PlaybackMetrics};
+use crate::playback_coordinator::PlaybackCoordinator;
 use crate::taste::{
     apply_transition_boosts, build_language_safe_fallback_query, build_personalized_explore,
     build_personalized_home_sections, build_reels_home_shelves, build_seed_events_from_remote,
     build_taste_profile, compute_adaptive_snapshot, detect_track_language,
     filter_and_rank_autoplay_candidates, fuse_dual_graph_mix, is_multilanguage_profile,
     rerank_tier2_on_skip, resolve_featured_selection, select_seed_song, AutoPlayDiagnostics,
-    CompactTasteExport, RecommendationMode, TasteEvent, TastePreferences, TasteSignalKind,
-    TrackLanguage, MAX_TASTE_EVENTS,
+    CompactTasteExport, PlaybackOutcome, RecommendationMode, TasteEvent, TastePreferences,
+    TasteSignalKind, TrackLanguage, MAX_TASTE_EVENTS,
 };
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
@@ -54,7 +59,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::task::AbortHandle;
 
 const AUTOPLAY_SETTING_KEY: &str = "autoplay_similar_songs";
 const MAX_RECENT_PLAYED: usize = 30;
@@ -140,16 +144,12 @@ pub struct SanjeVibeCore {
     pub thumb_cache: Arc<thumb_cache::ThumbCache>,
     pub lyrics: Arc<LyricsClient>,
     pub audio: Arc<AudioEngine>,
+    pub metrics: Arc<PlaybackMetrics>,
+    pub coordinator: Arc<PlaybackCoordinator>,
     queue: Arc<Mutex<QueueState>>,
-    /// Monotonic generation token cancelling stale async downloads when users switch tracks rapidly.
-    playback_gen: Arc<AtomicU64>,
-    load_abort: Arc<Mutex<Option<AbortHandle>>>,
-    prefetch_abort: Arc<Mutex<Option<AbortHandle>>>,
-    analysis_abort: Arc<Mutex<Option<AbortHandle>>>,
-    mix_abort: Arc<Mutex<Option<AbortHandle>>>,
     last_coarse_sig: Arc<Mutex<Option<CoarseStateSig>>>,
     featured_selection: Arc<Mutex<Option<FeaturedSelection>>>,
-        /// Account-scoped `(account_scope_key, sections)` cache so guest & accounts never leak.
+    /// Account-scoped `(account_scope_key, sections)` cache so guest & accounts never leak.
     home_sections_cache: Arc<Mutex<ScopedHomeCache>>,
     /// Monotonic epoch bumped on every login/logout/sync so slow guest responses never win.
     home_epoch: Arc<AtomicU64>,
@@ -168,6 +168,8 @@ pub struct SanjeVibeCore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CoarseStateSig {
     track_id: Option<String>,
+    generation: u64,
+    phase: PlaybackPhase,
     is_playing: bool,
     is_loading: bool,
     is_mixing: bool,
@@ -198,6 +200,8 @@ impl CoarseStateSig {
     fn from_snapshot(s: &PlaybackStateEvent) -> Self {
         Self {
             track_id: s.track.as_ref().map(|t| t.id.clone()),
+            generation: s.generation,
+            phase: s.phase,
             is_playing: s.is_playing,
             is_loading: s.is_loading || s.autoplay_finding,
             is_mixing: s.is_mixing,
@@ -232,7 +236,12 @@ impl SanjeVibeCore {
         let dir = data_dir.as_ref().to_path_buf();
         let innertube = Arc::new(InnerTubeClient::new()?);
         innertube.set_app_dir_sync(dir.clone());
-        let cache = Arc::new(CacheManager::new(&dir, cache_limit_bytes)?);
+        // Share the single connection-pooled HTTP client between InnerTube API and audio downloads.
+        let cache = Arc::new(CacheManager::with_http(
+            &dir,
+            cache_limit_bytes,
+            innertube.http_client().clone(),
+        )?);
         let thumb_cache = Arc::new(thumb_cache::ThumbCache::new(
             dir.join("thumbs"),
             thumb_cache::MAX_THUMB_CACHE_BYTES,
@@ -243,6 +252,8 @@ impl SanjeVibeCore {
         } else {
             Arc::new(AudioEngine::new_headless())
         };
+        let metrics = Arc::new(PlaybackMetrics::new());
+        let coordinator = Arc::new(PlaybackCoordinator::new(metrics.clone()));
 
         // Hydrate saved normal profile snapshot if app closed while a Studio Preset was active
         if let Ok(Some(saved)) = cache.db.load_normal_profile() {
@@ -257,6 +268,8 @@ impl SanjeVibeCore {
             thumb_cache,
             lyrics,
             audio,
+            metrics,
+            coordinator,
             queue: Arc::new(Mutex::new(QueueState {
                 items: Vec::new(),
                 original_items: Vec::new(),
@@ -277,11 +290,6 @@ impl SanjeVibeCore {
                 listened_accum_sec: 0.0,
                 play_recorded_for_current: false,
             })),
-            playback_gen: Arc::new(AtomicU64::new(0)),
-            load_abort: Arc::new(Mutex::new(None)),
-            prefetch_abort: Arc::new(Mutex::new(None)),
-            analysis_abort: Arc::new(Mutex::new(None)),
-            mix_abort: Arc::new(Mutex::new(None)),
             last_coarse_sig: Arc::new(Mutex::new(None)),
             featured_selection: Arc::new(Mutex::new(None)),
             home_sections_cache: Arc::new(Mutex::new(None)),
@@ -380,6 +388,10 @@ impl SanjeVibeCore {
     }
 
     pub async fn clear_auth(&self) -> Result<()> {
+        // Cancel in-flight authenticated loads/prefetches and wipe cached prefetch across accounts.
+        let _ = self.coordinator.cancel_all();
+        self.audio.stop();
+        self.cache.clear_prefetch(Some(&self.metrics)).await;
         self.home_epoch.fetch_add(1, Ordering::SeqCst);
         self.innertube.set_auth(LocalAuthState::default()).await;
         self.history_count.store(0, Ordering::Relaxed);
@@ -1192,41 +1204,108 @@ impl SanjeVibeCore {
         }
     }
 
-    fn flush_previous_track_signal(&self, prev: Option<(Song, f64)>) {
-        let Some((prev_song, listened_sec)) = prev else {
-            return;
+    pub fn perf_snapshot(&self) -> PerfSnapshot {
+        self.metrics.snapshot(self.audio.underrun_count())
+    }
+
+    pub fn tick_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.coordinator.tick_notify()
+    }
+
+    pub async fn telemetry_snapshot(&self) -> PlaybackTelemetryEvent {
+        let (duration_hint, buffer_ratio) = {
+            let q = self.queue.lock().await;
+            let dur = q.current_track().map(|t| t.duration as f64).unwrap_or(0.0);
+            let br = q
+                .current_prepared
+                .as_ref()
+                .and_then(|p| p.progressive.as_ref())
+                .map(|b| b.buffer_ratio())
+                .unwrap_or_else(|| if q.current_prepared.is_some() { 1.0 } else { 0.0 });
+            (dur, br)
         };
-        if let Some(sig) =
-            TasteSignalKind::from_playback_progress(listened_sec, prev_song.duration)
-        {
-            self.record_taste_signal(&prev_song, sig);
+        let d = self.audio.current_duration_sec();
+        PlaybackTelemetryEvent {
+            generation: self.coordinator.current_gen(),
+            position_sec: self.audio.current_position_sec(),
+            duration_sec: if d > 0.0 { d } else { duration_hint },
+            rms_amplitude: self.audio.rms_amplitude(),
+            beat_pulse: self.audio.current_beat_pulse(),
+            is_playing: self.audio.is_playing(),
+            is_mixing: self.audio.is_mixing(),
+            buffer_ratio,
+            phase: self.coordinator.phase(),
         }
     }
 
-    fn record_track_transition(&self, prev: &Option<(Song, f64)>, next: &Song) {
-        if let Some((prev_song, listened_sec)) = prev {
-            if *listened_sec >= 25.0 {
-                let _ = self
-                    .cache
-                    .db
-                    .record_transition(&prev_song.id, &next.id, Utc::now().timestamp());
+    fn flush_previous_track_signal_async(
+        &self,
+        prev: Option<(Song, f64, PlaybackOutcome)>,
+        next_song: Option<Song>,
+    ) {
+        let Some((prev_song, listened_sec, outcome)) = prev else {
+            return;
+        };
+        let db = self.cache.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let now = Utc::now().timestamp();
+            if let Some(ref next) = next_song {
+                if listened_sec >= 25.0 && outcome != PlaybackOutcome::Failure {
+                    let _ = db.record_transition(&prev_song.id, &next.id, now);
+                }
             }
-        }
+            if let Some(sig) =
+                TasteSignalKind::from_playback_outcome(outcome, listened_sec, prev_song.duration)
+            {
+                let _ = db.record_taste_event(&TasteEvent::new(&prev_song, sig, None, now));
+            }
+        });
+    }
+
+    fn record_replay_signal_async(&self, song: Song) {
+        let db = self.cache.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let now_ts = Utc::now().timestamp();
+            if db.has_positive_event_within(&song.id, 1, now_ts) {
+                let _ = db.record_taste_event(&TasteEvent::new(
+                    &song,
+                    TasteSignalKind::Replay1h,
+                    None,
+                    now_ts,
+                ));
+            } else if db.has_positive_event_within(&song.id, 24, now_ts) {
+                let _ = db.record_taste_event(&TasteEvent::new(
+                    &song,
+                    TasteSignalKind::Replay24h,
+                    None,
+                    now_ts,
+                ));
+            }
+        });
     }
 
     pub async fn play_queue(&self, songs: Vec<Song>, start_index: usize) -> Result<PlaybackStateEvent> {
+        let ack_t0 = std::time::Instant::now();
         if songs.is_empty() {
             return Ok(self.snapshot().await);
         }
         let idx = start_index.min(songs.len() - 1);
-        let gen = self.abort_all_and_bump_gen().await;
+        let target_song = songs[idx].clone();
+        let (gen, token) = self.coordinator.begin_selection(Some(target_song.id.clone()));
         self.audio.stop();
         let prev = {
             let mut q = self.queue.lock().await;
-            let prev = q.current_track().cloned().map(|s| (s, q.listened_accum_sec));
-            if let Some(cur) = songs.get(idx) {
-                push_recent_played(&mut q.recent_played_ids, &cur.id);
-            }
+            let prev = q.current_track().cloned().map(|s| {
+                let outcome = if q.last_error.is_some() {
+                    PlaybackOutcome::Failure
+                } else if q.is_loading || q.listened_accum_sec < 3.0 {
+                    PlaybackOutcome::RapidBrowse
+                } else {
+                    PlaybackOutcome::IntentionalSkip
+                };
+                (s, q.listened_accum_sec, outcome)
+            });
+            push_recent_played(&mut q.recent_played_ids, &target_song.id);
             q.items = songs.clone();
             q.original_items = songs.clone();
             q.active_manual_track = None;
@@ -1235,8 +1314,11 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
-            if songs.len() == 1 && q.repeat_mode == RepeatMode::Off && self.autoplay_similar_songs.load(Ordering::SeqCst) {
-                q.mix_title = Some(format!("Mix - {}", songs[0].title));
+            if songs.len() == 1
+                && q.repeat_mode == RepeatMode::Off
+                && self.autoplay_similar_songs.load(Ordering::SeqCst)
+            {
+                q.mix_title = Some(format!("Mix - {}", target_song.title));
                 q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
                 q.mix_source_label = Some("Building mix...".to_string());
             } else {
@@ -1249,18 +1331,7 @@ impl SanjeVibeCore {
             q.play_recorded_for_current = false;
             prev
         };
-        if let Some(cur) = songs.get(idx) {
-            self.record_track_transition(&prev, cur);
-        }
-        self.flush_previous_track_signal(prev);
-        if let Some(cur) = songs.get(idx) {
-            let now_ts = Utc::now().timestamp();
-            if self.cache.db.has_positive_event_within(&cur.id, 1, now_ts) {
-                self.record_taste_signal(cur, TasteSignalKind::Replay1h);
-            } else if self.cache.db.has_positive_event_within(&cur.id, 24, now_ts) {
-                self.record_taste_signal(cur, TasteSignalKind::Replay24h);
-            }
-        }
+        let coord_ack_ms = ack_t0.elapsed().as_secs_f64() * 1000.0;
         let seed_for_autoplay = {
             let q = self.queue.lock().await;
             let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
@@ -1274,19 +1345,33 @@ impl SanjeVibeCore {
                 None
             }
         };
-        self.spawn_load_current_and_prefetch(gen).await;
+        // P0 launches immediately with zero synchronous SQLite taste writes or AutoPlay contention.
+        self.spawn_load_current_and_prefetch(gen, token.clone(), coord_ack_ms)
+            .await;
+        self.flush_previous_track_signal_async(prev, Some(target_song.clone()));
+        self.record_replay_signal_async(target_song);
         if let Some(seed_id) = seed_for_autoplay {
-            self.spawn_up_next_mix(gen, seed_id).await;
+            self.spawn_up_next_mix(gen, token, seed_id, true).await;
         }
         Ok(self.snapshot().await)
     }
 
     pub async fn play_song(&self, song: Song) -> Result<PlaybackStateEvent> {
-        let gen = self.abort_all_and_bump_gen().await;
+        let ack_t0 = std::time::Instant::now();
+        let (gen, token) = self.coordinator.begin_selection(Some(song.id.clone()));
         self.audio.stop();
-        let prev = {
+        let (prev, should_prefetch_radio) = {
             let mut q = self.queue.lock().await;
-            let prev = q.current_track().cloned().map(|s| (s, q.listened_accum_sec));
+            let prev = q.current_track().cloned().map(|s| {
+                let outcome = if q.last_error.is_some() {
+                    PlaybackOutcome::Failure
+                } else if q.is_loading || q.listened_accum_sec < 3.0 {
+                    PlaybackOutcome::RapidBrowse
+                } else {
+                    PlaybackOutcome::IntentionalSkip
+                };
+                (s, q.listened_accum_sec, outcome)
+            });
             push_recent_played(&mut q.recent_played_ids, &song.id);
             q.items = vec![song.clone()];
             q.original_items = vec![song.clone()];
@@ -1296,7 +1381,9 @@ impl SanjeVibeCore {
             q.next_prepared = None;
             q.is_loading = true;
             q.autoplay_finding = false;
-            if q.repeat_mode == RepeatMode::Off && self.autoplay_similar_songs.load(Ordering::SeqCst) {
+            let do_radio = q.repeat_mode == RepeatMode::Off
+                && self.autoplay_similar_songs.load(Ordering::SeqCst);
+            if do_radio {
                 q.mix_title = Some(format!("Mix - {}", song.title));
                 q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
                 q.mix_source_label = Some("Building mix...".to_string());
@@ -1308,21 +1395,15 @@ impl SanjeVibeCore {
             q.last_error = None;
             q.listened_accum_sec = 0.0;
             q.play_recorded_for_current = false;
-            prev
+            (prev, do_radio)
         };
-        self.record_track_transition(&prev, &song);
-        self.flush_previous_track_signal(prev);
-        let now_ts = Utc::now().timestamp();
-        if self.cache.db.has_positive_event_within(&song.id, 1, now_ts) {
-            self.record_taste_signal(&song, TasteSignalKind::Replay1h);
-        } else if self.cache.db.has_positive_event_within(&song.id, 24, now_ts) {
-            self.record_taste_signal(&song, TasteSignalKind::Replay24h);
-        }
-        self.spawn_load_current_and_prefetch(gen).await;
-        let should_prefetch_radio = self.autoplay_similar_songs.load(Ordering::SeqCst)
-            && self.queue.lock().await.repeat_mode == RepeatMode::Off;
+        let coord_ack_ms = ack_t0.elapsed().as_secs_f64() * 1000.0;
+        self.spawn_load_current_and_prefetch(gen, token.clone(), coord_ack_ms)
+            .await;
+        self.flush_previous_track_signal_async(prev, Some(song.clone()));
+        self.record_replay_signal_async(song.clone());
         if should_prefetch_radio {
-            self.spawn_up_next_mix(gen, song.id).await;
+            self.spawn_up_next_mix(gen, token, song.id, true).await;
         }
         Ok(self.snapshot().await)
     }
@@ -1330,7 +1411,8 @@ impl SanjeVibeCore {
     /// Inserts a track at the FRONT of the manual priority queue (`Next in queue`).
     pub async fn play_next(&self, song: Song) -> PlaybackStateEvent {
         self.record_taste_signal(&song, TasteSignalKind::QueueAdd);
-        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let gen = self.coordinator.current_gen();
+        let token = self.coordinator.active_token();
         let should_prefetch = {
             let mut q = self.queue.lock().await;
             q.manual_queue.retain(|s| s.id != song.id);
@@ -1338,7 +1420,7 @@ impl SanjeVibeCore {
             q.manual_queue.len() == 1 && q.current_prepared.is_some()
         };
         if should_prefetch {
-            self.spawn_prefetch_next(gen).await;
+            self.spawn_prefetch_next(gen, token).await;
         }
         self.snapshot().await
     }
@@ -1346,7 +1428,8 @@ impl SanjeVibeCore {
     /// Appends a track to the END of the manual priority queue (`Next in queue`).
     pub async fn add_to_queue(&self, song: Song) -> PlaybackStateEvent {
         self.record_taste_signal(&song, TasteSignalKind::QueueAdd);
-        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let gen = self.coordinator.current_gen();
+        let token = self.coordinator.active_token();
         let should_prefetch = {
             let mut q = self.queue.lock().await;
             q.manual_queue.retain(|s| s.id != song.id);
@@ -1354,25 +1437,28 @@ impl SanjeVibeCore {
             q.manual_queue.len() == 1 && q.current_prepared.is_some()
         };
         if should_prefetch {
-            self.spawn_prefetch_next(gen).await;
+            self.spawn_prefetch_next(gen, token).await;
         }
         self.snapshot().await
     }
 
     /// Clears manual priority queue additions WITHOUT stopping the current song or losing `Up Next`.
     pub async fn clear_manual_queue(&self) -> PlaybackStateEvent {
-        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let gen = self.coordinator.current_gen();
+        let token = self.coordinator.active_token();
+        self.coordinator.cancel_prefetch();
         {
             let mut q = self.queue.lock().await;
             q.manual_queue.clear();
             q.next_prepared = None;
         }
-        self.spawn_prefetch_next(gen).await;
+        self.spawn_prefetch_next(gen, token).await;
         self.snapshot().await
     }
 
     pub async fn remove_manual_queue_at(&self, idx: usize) -> PlaybackStateEvent {
-        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let gen = self.coordinator.current_gen();
+        let token = self.coordinator.active_token();
         let head_changed = {
             let mut q = self.queue.lock().await;
             if idx < q.manual_queue.len() {
@@ -1388,14 +1474,16 @@ impl SanjeVibeCore {
             }
         };
         if head_changed {
+            self.coordinator.cancel_prefetch();
             self.audio.cancel_scheduled();
-            self.spawn_prefetch_next(gen).await;
+            self.spawn_prefetch_next(gen, token).await;
         }
         self.snapshot().await
     }
 
     pub async fn move_manual_queue(&self, from: usize, to: usize) -> PlaybackStateEvent {
-        let gen = self.playback_gen.load(Ordering::SeqCst);
+        let gen = self.coordinator.current_gen();
+        let token = self.coordinator.active_token();
         let head_changed = {
             let mut q = self.queue.lock().await;
             let len = q.manual_queue.len();
@@ -1413,8 +1501,9 @@ impl SanjeVibeCore {
             }
         };
         if head_changed {
+            self.coordinator.cancel_prefetch();
             self.audio.cancel_scheduled();
-            self.spawn_prefetch_next(gen).await;
+            self.spawn_prefetch_next(gen, token).await;
         }
         self.snapshot().await
     }
@@ -1435,13 +1524,19 @@ impl SanjeVibeCore {
     pub async fn toggle_play_pause(&self) -> PlaybackStateEvent {
         if self.audio.is_playing() {
             self.audio.pause();
+            self.coordinator.set_phase(PlaybackPhase::Paused);
         } else {
             self.audio.resume();
+            if self.audio.is_playing() {
+                self.coordinator.set_phase(PlaybackPhase::Playing);
+            }
         }
         self.snapshot().await
     }
 
     pub async fn seek(&self, seconds: f64) -> PlaybackStateEvent {
+        let was_playing = self.audio.is_playing();
+        self.coordinator.set_phase(PlaybackPhase::Seeking);
         self.audio.seek(seconds);
         let q = self.queue.lock().await;
         if let (Some(cur), Some(nxt)) = (q.current_prepared.as_ref(), q.next_prepared.as_ref()) {
@@ -1453,12 +1548,18 @@ impl SanjeVibeCore {
             }
         }
         drop(q);
+        self.coordinator.set_phase(if was_playing {
+            PlaybackPhase::Playing
+        } else {
+            PlaybackPhase::Paused
+        });
         self.snapshot().await
     }
 
     pub async fn next_track(&self) -> Result<PlaybackStateEvent> {
+        let ack_t0 = std::time::Instant::now();
         if let Some(swapped_id) = self.audio.cut_to_scheduled() {
-            let gen = self.abort_all_and_bump_gen().await;
+            let (gen, token) = self.coordinator.begin_selection(Some(swapped_id.clone()));
             let seed_for_autoplay = {
                 let mut q = self.queue.lock().await;
                 if q.manual_queue.first().map(|s| s.id.as_str()) == Some(swapped_id.as_str()) {
@@ -1483,23 +1584,32 @@ impl SanjeVibeCore {
                     None
                 }
             };
-            self.spawn_prefetch_next(gen).await;
+            self.coordinator.set_phase_if_current(gen, PlaybackPhase::Playing);
+            self.spawn_prefetch_next(gen, token.clone()).await;
             if let Some(seed_id) = seed_for_autoplay {
-                self.spawn_up_next_mix(gen, seed_id).await;
+                self.spawn_up_next_mix(gen, token, seed_id, true).await;
             }
             return Ok(self.snapshot().await);
         }
 
-        let (advanced, replay_one, empty_queue_seed, bg_autoplay_seed) = {
+        // Capture skipped track metadata BEFORE advancing `q.index` (fixes wrong-song penalty bug).
+        let (advanced, replay_one, empty_queue_seed, bg_autoplay_seed, prev_skipped) = {
             let mut q = self.queue.lock().await;
             if q.repeat_mode == RepeatMode::One && q.current_track().is_some() {
-                (false, true, None, None)
+                (false, true, None, None, None)
             } else {
-                if let Some(cur_song) = q.current_track().cloned() {
-                    if !q.play_recorded_for_current {
-                        let _ = self.cache.db.record_skip(&cur_song);
-                    }
-                }
+                let prev_info = q.current_track().cloned().map(|s| {
+                    let outcome = if q.last_error.is_some() {
+                        PlaybackOutcome::Failure
+                    } else if q.is_loading || q.listened_accum_sec < 3.0 {
+                        PlaybackOutcome::RapidBrowse
+                    } else if q.play_recorded_for_current {
+                        PlaybackOutcome::Completed
+                    } else {
+                        PlaybackOutcome::IntentionalSkip
+                    };
+                    (s, q.listened_accum_sec, outcome, q.play_recorded_for_current)
+                });
                 let mut did_advance = false;
                 if !q.manual_queue.is_empty() {
                     let next_manual = q.manual_queue.remove(0);
@@ -1525,12 +1635,11 @@ impl SanjeVibeCore {
                 let autoplay_on = self.autoplay_similar_songs.load(Ordering::SeqCst)
                     && q.repeat_mode == RepeatMode::Off;
                 if !did_advance && autoplay_on {
-                    // End-of-track safety net: immediately fetch similar tracks instead of dropping to Idle
                     let seed = q.current_track().cloned();
                     if seed.is_some() {
                         q.autoplay_finding = true;
                     }
-                    (false, false, seed, None)
+                    (false, false, seed, None, prev_info)
                 } else {
                     let rem = q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
                     let bg_seed = if should_trigger_autoplay(
@@ -1542,7 +1651,7 @@ impl SanjeVibeCore {
                     } else {
                         None
                     };
-                    (did_advance, false, None, bg_seed)
+                    (did_advance, false, None, bg_seed, prev_info)
                 }
             }
         };
@@ -1552,12 +1661,11 @@ impl SanjeVibeCore {
         }
 
         if advanced {
-            let gen = self.abort_all_and_bump_gen().await;
+            let target_id = self.queue.lock().await.current_track().map(|s| s.id.clone());
+            let (gen, token) = self.coordinator.begin_selection(target_id);
             self.audio.stop();
-            let skip_pivot = {
+            {
                 let mut q = self.queue.lock().await;
-                let prev_song = q.current_track().cloned();
-                let listened = q.listened_accum_sec;
                 q.is_loading = true;
                 q.autoplay_finding = false;
                 q.last_error = None;
@@ -1565,57 +1673,75 @@ impl SanjeVibeCore {
                 q.next_prepared = None;
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
-                prev_song.map(|s| (s, listened))
-            };
-            // Instant early-skip pivot: re-ranks ONLY Tier 2 AutoPlay (leaves manual_queue intact!)
-            if let Some((skipped, listened)) = skip_pivot {
-                if let Some(sig) =
-                    TasteSignalKind::from_playback_progress(listened, skipped.duration)
-                {
-                    self.record_taste_signal(&skipped, sig);
-                    if matches!(sig, TasteSignalKind::EarlySkip | TasteSignalKind::InstantSkip) {
-                        let events = self
-                            .cache
-                            .db
-                            .list_taste_events(MAX_TASTE_EVENTS)
+            }
+            let coord_ack_ms = ack_t0.elapsed().as_secs_f64() * 1000.0;
+            self.spawn_load_current_and_prefetch(gen, token.clone(), coord_ack_ms)
+                .await;
+
+            // Record skip & Tier-2 rerank strictly against the ACTUAL skipped track, asynchronously.
+            if let Some((skipped, listened, outcome, played)) = prev_skipped {
+                if outcome == PlaybackOutcome::IntentionalSkip && !played {
+                    let db_skip = self.cache.db.clone();
+                    let skipped_c = skipped.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = db_skip.record_skip(&skipped_c);
+                    });
+                }
+                self.flush_previous_track_signal_async(Some((skipped.clone(), listened, outcome)), None);
+                if outcome == PlaybackOutcome::IntentionalSkip {
+                    if let Some(
+                        TasteSignalKind::EarlySkip | TasteSignalKind::InstantSkip,
+                    ) = TasteSignalKind::from_playback_outcome(outcome, listened, skipped.duration)
+                    {
+                        let queue_r = self.queue.clone();
+                        let db_r = self.cache.db.clone();
+                        let coord_r = self.coordinator.clone();
+                        tokio::spawn(async move {
+                            let events = tokio::task::spawn_blocking(move || {
+                                db_r.list_taste_events(MAX_TASTE_EVENTS).unwrap_or_default()
+                            })
+                            .await
                             .unwrap_or_default();
-                        let snap = compute_adaptive_snapshot(&events, Utc::now().timestamp());
-                        let mut q = self.queue.lock().await;
-                        let cur_idx = q.index;
-                        rerank_tier2_on_skip(&mut q.items, cur_idx, &skipped, &snap);
+                            if !coord_r.is_current(gen) {
+                                return;
+                            }
+                            let snap = compute_adaptive_snapshot(&events, Utc::now().timestamp());
+                            let mut q = queue_r.lock().await;
+                            let cur_idx = q.index;
+                            rerank_tier2_on_skip(&mut q.items, cur_idx, &skipped, &snap);
+                        });
                     }
                 }
             }
-            self.spawn_load_current_and_prefetch(gen).await;
-        }
-        if let Some(seed_id) = bg_autoplay_seed {
-            let gen = self.playback_gen.load(Ordering::SeqCst);
-            self.spawn_up_next_mix(gen, seed_id).await;
-        }
-        if let Some(seed_song) = empty_queue_seed {
-            let gen = self.abort_all_and_bump_gen().await;
-            self.spawn_autoplay_find_and_play(gen, seed_song).await;
+            if let Some(seed_id) = bg_autoplay_seed {
+                self.spawn_up_next_mix(gen, token, seed_id, true).await;
+            }
+        } else if let Some(seed_song) = empty_queue_seed {
+            let (gen, token) = self.coordinator.begin_selection(Some(seed_song.id.clone()));
+            self.spawn_autoplay_find_and_play(gen, token, seed_song)
+                .await;
         }
         Ok(self.snapshot().await)
     }
 
     pub async fn previous_track(&self) -> Result<PlaybackStateEvent> {
+        let ack_t0 = std::time::Instant::now();
         if self.audio.current_position_sec() > 3.0 {
             return Ok(self.seek(0.0).await);
         }
-        let prev_idx_opt = {
+        let prev_song_id = {
             let mut q = self.queue.lock().await;
             if q.active_manual_track.take().is_some() && q.index < q.items.len() {
-                Some(q.index)
+                q.items.get(q.index).map(|s| s.id.clone())
             } else if q.index > 0 {
                 q.index -= 1;
-                Some(q.index)
+                q.items.get(q.index).map(|s| s.id.clone())
             } else {
                 None
             }
         };
-        if prev_idx_opt.is_some() {
-            let gen = self.abort_all_and_bump_gen().await;
+        if prev_song_id.is_some() {
+            let (gen, token) = self.coordinator.begin_selection(prev_song_id);
             self.audio.stop();
             {
                 let mut q = self.queue.lock().await;
@@ -1626,13 +1752,15 @@ impl SanjeVibeCore {
                 q.listened_accum_sec = 0.0;
                 q.play_recorded_for_current = false;
             }
-            self.spawn_load_current_and_prefetch(gen).await;
+            let coord_ack_ms = ack_t0.elapsed().as_secs_f64() * 1000.0;
+            self.spawn_load_current_and_prefetch(gen, token, coord_ack_ms)
+                .await;
         }
         Ok(self.snapshot().await)
     }
 
     pub async fn stop_playback(&self) -> PlaybackStateEvent {
-        let _ = self.abort_all_and_bump_gen().await;
+        let _ = self.coordinator.cancel_all();
         self.audio.stop();
         {
             let mut q = self.queue.lock().await;
@@ -1702,7 +1830,8 @@ impl SanjeVibeCore {
             had_event = true;
             match ev {
                 EngineTickEvent::Swapped { new_song_id } => {
-                    let gen = self.playback_gen.load(Ordering::SeqCst);
+                    let gen = self.coordinator.current_gen();
+                    let token = self.coordinator.active_token();
                     let seed_for_autoplay = {
                         let mut q = self.queue.lock().await;
                         if q.manual_queue.first().map(|s| s.id.as_str()) == Some(new_song_id.as_str()) {
@@ -1727,24 +1856,35 @@ impl SanjeVibeCore {
                             None
                         }
                     };
-                    self.spawn_prefetch_next(gen).await;
+                    self.coordinator.set_phase_if_current(gen, PlaybackPhase::Playing);
+                    self.spawn_prefetch_next(gen, token.clone()).await;
                     if let Some(seed_id) = seed_for_autoplay {
-                        self.spawn_up_next_mix(gen, seed_id).await;
+                        self.spawn_up_next_mix(gen, token, seed_id, true).await;
                     }
                 }
                 EngineTickEvent::Finished => {
                     let _ = self.next_track().await;
                 }
                 EngineTickEvent::DecodeFailed { song_id } => {
+                    self.metrics.failed_loads.fetch_add(1, Ordering::Relaxed);
+                    self.coordinator.set_phase(PlaybackPhase::Failed);
                     let mut q = self.queue.lock().await;
                     q.is_loading = false;
                     q.last_error = Some(format!("Playback failed to decode '{song_id}'"));
                 }
-                EngineTickEvent::MixingChanged(_) => {}
+                EngineTickEvent::MixingChanged(mixing) => {
+                    if mixing {
+                        self.coordinator.set_phase(PlaybackPhase::Transitioning);
+                    } else if self.audio.is_playing() {
+                        self.coordinator.set_phase(PlaybackPhase::Playing);
+                    }
+                }
             }
         }
 
         // Fast check without cloning `queue: Vec<Song>` on quiet idle ticks
+        let cur_gen = self.coordinator.current_gen();
+        let cur_phase = self.coordinator.phase();
         let coarse_changed = {
             let q = self.queue.lock().await;
             let track_id = q.current_track().map(|t| t.id.as_str());
@@ -1759,6 +1899,8 @@ impl SanjeVibeCore {
             };
             let sig = CoarseStateSig {
                 track_id: track_id.map(str::to_string),
+                generation: cur_gen,
+                phase: cur_phase,
                 is_playing,
                 is_loading: q.is_loading || q.autoplay_finding,
                 is_mixing,
@@ -1791,6 +1933,12 @@ impl SanjeVibeCore {
         }
     }
 
+    /// Returns a coarse `PlaybackStateEvent` **only** when state/track/queue/phase changed,
+    /// avoiding full `queue` clones on 15 Hz telemetry ticks.
+    pub async fn step_coarse_only(&self) -> Option<PlaybackStateEvent> {
+        self.tick_60hz_throttled(false).await
+    }
+
     pub async fn snapshot(&self) -> PlaybackStateEvent {
         let q = self.queue.lock().await;
         let track = q.current_track().cloned();
@@ -1804,6 +1952,12 @@ impl SanjeVibeCore {
                 track.as_ref().map(|t| t.duration as f64).unwrap_or(0.0)
             }
         };
+        let buffer_ratio = q
+            .current_prepared
+            .as_ref()
+            .and_then(|p| p.progressive.as_ref())
+            .map(|b| b.buffer_ratio())
+            .unwrap_or_else(|| if q.current_prepared.is_some() { 1.0 } else { 0.0 });
         let cfg = self.audio.mixer_config();
 
         PlaybackStateEvent {
@@ -1833,6 +1987,10 @@ impl SanjeVibeCore {
             mix_title: q.mix_title.clone(),
             mix_subtitle: q.mix_subtitle.clone(),
             mix_source_label: q.mix_source_label.clone(),
+            phase: self.coordinator.phase(),
+            generation: self.coordinator.current_gen(),
+            buffer_ratio,
+            underruns: self.audio.underrun_count(),
             error: q.last_error.clone(),
         }
     }
@@ -2058,102 +2216,101 @@ impl SanjeVibeCore {
         self.cache.db.import_backup_json(json)
     }
 
-    async fn abort_all_and_bump_gen(&self) -> u64 {
-        let gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        for slot in [
-            &self.load_abort,
-            &self.prefetch_abort,
-            &self.analysis_abort,
-            &self.mix_abort,
-        ] {
-            if let Some(h) = slot.lock().await.take() {
-                h.abort();
-            }
-        }
-        gen
-    }
-
-    async fn spawn_up_next_mix(&self, gen: u64, seed_song_id: String) {
+    async fn spawn_up_next_mix(
+        &self,
+        gen: u64,
+        cancel: CancelToken,
+        seed_song_id: String,
+        defer_for_p0: bool,
+    ) {
         let innertube = self.innertube.clone();
         let cache = self.cache.clone();
         let queue = self.queue.clone();
-        let playback_gen = self.playback_gen.clone();
-        let prefetch_slot = self.prefetch_abort.clone();
+        let coord = self.coordinator.clone();
         let audio = self.audio.clone();
         let autoplay_flag = self.autoplay_similar_songs.clone();
         let autoplay_diag_slot = self.last_autoplay_diag.clone();
+        let metrics = self.metrics.clone();
 
         let task = tokio::spawn(async move {
-            if !autoplay_flag.load(Ordering::SeqCst) {
+            if !autoplay_flag.load(Ordering::SeqCst) || cancel.is_cancelled() {
                 return;
+            }
+            // Defer P2 AutoPlay fetch so rapid-skip bursts trigger zero wasted InnerTube calls
+            // and never compete with P0 stream resolution / initial audio buffering.
+            if defer_for_p0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
+                    _ = cancel.cancelled() => return,
+                }
+                if !coord.is_current(gen) || cancel.is_cancelled() {
+                    return;
+                }
             }
             let mix_t0 = std::time::Instant::now();
-            let (web_rd_mix, radio_mix, related_mix, rdmm_mix) = innertube
-                .up_next_dual_graph(&seed_song_id)
-                .await
-                .unwrap_or_default();
-            if playback_gen.load(Ordering::SeqCst) != gen {
+            let (web_rd_mix, radio_mix, related_mix, rdmm_mix) = tokio::select! {
+                res = innertube.up_next_dual_graph(&seed_song_id) => res.unwrap_or_default(),
+                _ = cancel.cancelled() => return,
+            };
+            if !coord.is_current(gen) || cancel.is_cancelled() {
                 return;
             }
-            let excluded_artists: HashSet<String> = cache
-                .db
-                .list_excluded_artists()
+            // Targeted indexed SQLite queries instead of full-table `list_tracks()`.
+            let (excluded_artists, excluded_track_ids, history_sample, prefs, adaptive_events) = {
+                let db = cache.db.clone();
+                tokio::task::spawn_blocking(move || {
+                    let excl_a: HashSet<String> =
+                        db.list_excluded_artists().unwrap_or_default().into_iter().collect();
+                    let excl_t = db.list_disliked_ids().unwrap_or_default();
+                    let hist = db.list_recent_played_songs(40).unwrap_or_default();
+                    let prefs: TastePreferences = db
+                        .get_setting("taste_preferences_json")
+                        .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
+                        .unwrap_or_default();
+                    let events = db.list_taste_events(MAX_TASTE_EVENTS).unwrap_or_default();
+                    (excl_a, excl_t, hist, prefs, events)
+                })
+                .await
                 .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let local_tracks = cache.db.list_tracks().unwrap_or_default();
-            let excluded_track_ids: HashSet<String> = local_tracks
-                .iter()
-                .filter(|t| t.disliked)
-                .map(|t| t.song.id.clone())
-                .collect();
-            let prefs: TastePreferences = cache
-                .db
-                .get_setting("taste_preferences_json")
-                .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
-                .unwrap_or_default();
+            };
+            if !coord.is_current(gen) || cancel.is_cancelled() {
+                return;
+            }
 
             let added = {
                 let mut q = queue.lock().await;
-                if playback_gen.load(Ordering::SeqCst) != gen
+                if !coord.is_current(gen)
                     || q.repeat_mode != RepeatMode::Off
                     || !autoplay_flag.load(Ordering::SeqCst)
                 {
                     return;
                 }
-                // A refill is requested for the tail, which may differ from the playing song.
-                let Some(seed_song) = q.items.iter().chain(q.current_track())
-                    .find(|s| s.id == seed_song_id).cloned() else {
+                let Some(seed_song) = q
+                    .items
+                    .iter()
+                    .chain(q.current_track())
+                    .find(|s| s.id == seed_song_id)
+                    .cloned()
+                else {
                     return;
                 };
-                let queue_ids: HashSet<String> = q.items.iter().chain(&q.manual_queue)
-                    .chain(q.current_track()).map(|s| s.id.clone()).collect();
+                let queue_ids: HashSet<String> = q
+                    .items
+                    .iter()
+                    .chain(&q.manual_queue)
+                    .chain(q.current_track())
+                    .map(|s| s.id.clone())
+                    .collect();
                 let recent_ids: HashSet<String> = q.recent_played_ids.iter().cloned().collect();
                 let mut combined_recent = recent_ids.clone();
                 combined_recent.extend(queue_ids);
-                let adaptive_events = cache
-                    .db
-                    .list_taste_events(MAX_TASTE_EVENTS)
-                    .unwrap_or_default();
                 let mut adaptive_snap =
                     compute_adaptive_snapshot(&adaptive_events, Utc::now().timestamp());
+                adaptive_snap.exploration_ratio = prefs.exploration_ratio.clamp(0.0, 0.5);
                 let trans = cache.db.list_transitions_from(&seed_song.id, 10);
                 apply_transition_boosts(&mut adaptive_snap, &trans);
-                let by_id: std::collections::HashMap<&str, &Song> = local_tracks
-                    .iter()
-                    .map(|t| (t.song.id.as_str(), &t.song))
-                    .collect();
-                let trans_songs: Vec<Song> = trans
-                    .iter()
-                    .filter_map(|(id, _)| by_id.get(id.as_str()).map(|s| (*s).clone()))
-                    .collect();
-
-                // Suggested tracks alone are not evidence of listening preferences.
-                let history_sample: Vec<Song> = local_tracks.iter()
-                    .filter(|t| !t.disliked && (t.liked || t.play_count > 0 || t.last_played.is_some()))
-                    .take(40)
-                    .map(|t| t.song.clone())
-                    .collect();
+                let trans_ids: Vec<String> = trans.iter().map(|(id, _)| id.clone()).collect();
+                let trans_songs = cache.db.get_songs_by_ids(&trans_ids).unwrap_or_default();
                 let allow_crossover = is_multilanguage_profile(&history_sample);
 
                 let (filtered, mut diag) = fuse_dual_graph_mix(
@@ -2185,7 +2342,7 @@ impl SanjeVibeCore {
                     q.mix_subtitle = Some("Personalized mix made for your taste".to_string());
                 }
                 tracing::info!(
-                    "autoplay_diagnostics source={} web_rd={} radio={} related={} rdmm={} transitions={} junk_filtered={} deduped={} coherence_pct={} crossover={} final={}",
+                    "autoplay_diagnostics source={} web_rd={} radio={} related={} rdmm={} transitions={} junk_filtered={} deduped={} coherence_pct={} crossover={} final={} latency_ms={}",
                     diag.source_label,
                     diag.web_rd_count,
                     diag.radio_count,
@@ -2196,7 +2353,8 @@ impl SanjeVibeCore {
                     diag.deduped,
                     diag.language_coherence_pct,
                     allow_crossover,
-                    diag.final_count
+                    diag.final_count,
+                    diag.latency_ms
                 );
                 let diag_copy = diag.clone();
                 let slot = autoplay_diag_slot.clone();
@@ -2210,32 +2368,35 @@ impl SanjeVibeCore {
                 }
                 count
             };
-            if added > 0 && playback_gen.load(Ordering::SeqCst) == gen {
+            if added > 0 && coord.is_current(gen) {
                 Self::spawn_prefetch_next_inner(
                     gen,
+                    cancel,
                     innertube,
                     cache,
                     audio,
                     queue,
-                    playback_gen,
-                    prefetch_slot,
+                    coord,
+                    metrics,
                 )
                 .await;
             }
         });
-        if let Some(prev) = self.mix_abort.lock().await.replace(task.abort_handle()) {
-            prev.abort();
-        }
+        self.coordinator.replace_mix_abort(task.abort_handle());
     }
 
-    async fn spawn_load_current_and_prefetch(&self, gen: u64) {
+    async fn spawn_load_current_and_prefetch(
+        &self,
+        gen: u64,
+        cancel: CancelToken,
+        coord_ack_ms: f64,
+    ) {
         let innertube = self.innertube.clone();
         let cache = self.cache.clone();
         let audio = self.audio.clone();
         let queue = self.queue.clone();
-        let playback_gen = self.playback_gen.clone();
-        let analysis_slot = self.analysis_abort.clone();
-        let prefetch_slot = self.prefetch_abort.clone();
+        let coord = self.coordinator.clone();
+        let metrics = self.metrics.clone();
 
         let task = tokio::spawn(async move {
             let (song_opt, pinned) = {
@@ -2252,43 +2413,116 @@ impl SanjeVibeCore {
             };
 
             let Some(song) = song_opt else {
-                if playback_gen.load(Ordering::SeqCst) == gen {
+                if coord.is_current(gen) {
                     queue.lock().await.is_loading = false;
+                    coord.set_phase_if_current(gen, PlaybackPhase::Idle);
                 }
                 return;
             };
 
-            match cache.prepare_audio_fast(&song, &innertube, &pinned).await {
+            let req_id = metrics.next_request_id();
+            let scope = account_scope_key(&innertube.auth_state().await);
+            coord.set_phase_if_current(gen, PlaybackPhase::Connecting);
+
+            match cache
+                .prepare_audio_progressive(
+                    &song,
+                    &innertube,
+                    &pinned,
+                    &scope,
+                    gen,
+                    req_id,
+                    coord_ack_ms,
+                    cancel.clone(),
+                    Some(metrics.clone()),
+                )
+                .await
+            {
                 Ok(prepared) => {
-                    if playback_gen.load(Ordering::SeqCst) != gen {
+                    if !coord.is_current(gen) || cancel.is_cancelled() {
                         tracing::info!(
-                            "Discarding stale fast load for song={} (gen={gen} != current)",
-                            song.id
+                            "Discarding stale progressive load for gen={gen} (current={})",
+                            coord.current_gen()
                         );
                         return;
                     }
-                    audio.start_track(&prepared, prepared.analysis.leading_silence);
+                    coord.set_phase_if_current(gen, PlaybackPhase::Buffering);
+                    audio.start_track_with_cancel(
+                        &prepared,
+                        prepared.analysis.leading_silence,
+                        Some(cancel.clone()),
+                    );
                     let audio_path = prepared.audio_path.clone();
+                    let prog_opt = prepared.progressive.clone();
                     {
                         let mut q = queue.lock().await;
+                        if !coord.is_current(gen) {
+                            return;
+                        }
                         q.current_prepared = Some(prepared);
                         q.is_loading = false;
                         q.last_error = None;
                     }
+                    coord.set_phase_if_current(gen, PlaybackPhase::Playing);
 
-                    // Run beat/BPM/duration analysis asynchronously so playback starts immediately
+                    // Run streaming rolling-window beat/BPM/silence analysis strictly after
+                    // playback starts AND after download finishes (never fights P0 progressive IO!).
                     let cache_a = cache.clone();
                     let audio_a = audio.clone();
                     let queue_a = queue.clone();
-                    let pg_a = playback_gen.clone();
+                    let coord_a = coord.clone();
+                    let cancel_a = cancel.clone();
                     let song_id_a = song.id.clone();
                     let dur_hint = song.duration;
                     let analysis_task = tokio::spawn(async move {
-                        if let Ok(analysis) = cache_a
-                            .compute_analysis_background(&song_id_a, audio_path, dur_hint)
-                            .await
-                        {
-                            if pg_a.load(Ordering::SeqCst) != gen {
+                        if let Some(pb) = prog_opt {
+                            // Wait cleanly until progressive download completes before analysis scan
+                            let _ = pb.wait_for_bytes(u64::MAX).await;
+                        }
+                        if !coord_a.is_current(gen) || cancel_a.is_cancelled() {
+                            return;
+                        }
+                        let ap = audio_path.clone();
+                        let ap_json = cache_a.lru.analysis_path(&song_id_a);
+                        let cancel_b = cancel_a.clone();
+                        let analysis_res = tokio::task::spawn_blocking(move || {
+                            if let Ok(bytes) = std::fs::read(&ap_json) {
+                                if let Ok(parsed) =
+                                    serde_json::from_slice::<crate::models::TrackAnalysis>(&bytes)
+                                {
+                                    if parsed.duration > 0.5
+                                        && parsed.audio_end > 0.5
+                                        && parsed.confidence > 0.0
+                                    {
+                                        return Ok(parsed);
+                                    }
+                                }
+                            }
+                            let a = match crate::analysis::analyze_file_with_cancel(
+                                &ap,
+                                Some(&cancel_b),
+                            ) {
+                                Ok(a) => a,
+                                Err(_) => crate::models::TrackAnalysis {
+                                    duration: dur_hint as f64,
+                                    bpm: 120.0,
+                                    beat_offset: 0.0,
+                                    confidence: 0.0,
+                                    leading_silence: 0.0,
+                                    audio_end: dur_hint as f64,
+                                    loudness_dbfs: None,
+                                },
+                            };
+                            if a.duration > 0.5 {
+                                if let Ok(json) = serde_json::to_vec(&a) {
+                                    let _ = std::fs::write(&ap_json, json);
+                                }
+                            }
+                            Ok::<_, crate::error::CoreError>(a)
+                        })
+                        .await;
+                        if let Ok(Ok(analysis)) = analysis_res {
+                            if !coord_a.is_current(gen) || cancel_a.is_cancelled() {
                                 return;
                             }
                             audio_a.update_analysis(&song_id_a, analysis.clone());
@@ -2319,18 +2553,14 @@ impl SanjeVibeCore {
                             }
                         }
                     });
-                    if let Some(prev) = analysis_slot
-                        .lock()
-                        .await
-                        .replace(analysis_task.abort_handle())
-                    {
-                        prev.abort();
-                    }
+                    coord.replace_analysis_abort(analysis_task.abort_handle());
                 }
                 Err(err) => {
-                    if playback_gen.load(Ordering::SeqCst) != gen {
+                    if !coord.is_current(gen) || cancel.is_cancelled() {
                         return;
                     }
+                    metrics.failed_loads.fetch_add(1, Ordering::Relaxed);
+                    coord.set_phase_if_current(gen, PlaybackPhase::Failed);
                     let mut q = queue.lock().await;
                     q.is_loading = false;
                     q.last_error = Some(err.to_string());
@@ -2339,75 +2569,98 @@ impl SanjeVibeCore {
             }
             drop(pinned);
 
+            // Schedule bounded P1 prefetch strictly AFTER P0 starts playing.
             Self::spawn_prefetch_next_inner(
                 gen,
+                cancel,
                 innertube,
                 cache,
                 audio,
                 queue,
-                playback_gen,
-                prefetch_slot,
+                coord,
+                metrics,
             )
             .await;
         });
 
-        if let Some(prev) = self.load_abort.lock().await.replace(task.abort_handle()) {
-            prev.abort();
-        }
+        self.coordinator.replace_load_abort(task.abort_handle());
     }
 
-    async fn spawn_prefetch_next(&self, gen: u64) {
+    async fn spawn_prefetch_next(&self, gen: u64, cancel: CancelToken) {
         Self::spawn_prefetch_next_inner(
             gen,
+            cancel,
             self.innertube.clone(),
             self.cache.clone(),
             self.audio.clone(),
             self.queue.clone(),
-            self.playback_gen.clone(),
-            self.prefetch_abort.clone(),
+            self.coordinator.clone(),
+            self.metrics.clone(),
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_prefetch_next_inner(
         gen: u64,
+        cancel: CancelToken,
         innertube: Arc<InnerTubeClient>,
         cache: Arc<CacheManager>,
         audio: Arc<AudioEngine>,
         queue: Arc<Mutex<QueueState>>,
-        playback_gen: Arc<AtomicU64>,
-        prefetch_slot: Arc<Mutex<Option<AbortHandle>>>,
+        coord: Arc<PlaybackCoordinator>,
+        metrics: Arc<PlaybackMetrics>,
     ) {
-        if playback_gen.load(Ordering::SeqCst) != gen {
+        if !coord.is_current(gen) || cancel.is_cancelled() {
             return;
         }
+        let coord_slot = coord.clone();
         let task = tokio::spawn(async move {
-            let (cur_opt, next_song_opt, pinned) = {
+            let (cur_opt, next_song_opt) = {
                 let q = queue.lock().await;
-                let cur = q.current_prepared.clone();
-                let next_song = q.peek_next_track().cloned();
-                let mut p = HashSet::new();
-                if let Some(ref c) = cur {
-                    p.insert(c.song_id.clone());
-                }
-                if let Some(ref n) = next_song {
-                    p.insert(n.id.clone());
-                }
-                (cur, next_song, p)
+                (q.current_prepared.clone(), q.peek_next_track().cloned())
             };
-
             let Some(next_song) = next_song_opt else {
                 return;
             };
-
-            if let Ok(next_prep) = cache.prepare_track(&next_song, &innertube, &pinned).await {
-                if playback_gen.load(Ordering::SeqCst) != gen {
-                    tracing::info!(
-                        "Discarding stale prefetch for song={} (gen={gen})",
-                        next_song.id
-                    );
-                    return;
-                }
+            let scope = account_scope_key(&innertube.auth_state().await);
+            // Bounded P1 prebuffer (256 KiB): never starves active playback or wastes whole tracks.
+            let _ = cache
+                .prefetch_next_bounded(
+                    &next_song,
+                    &innertube,
+                    &scope,
+                    PrefetchPolicy::default(),
+                    cancel.clone(),
+                    Some(metrics.clone()),
+                )
+                .await;
+            if !coord.is_current(gen) || cancel.is_cancelled() {
+                return;
+            }
+            // If next song is already completely cached locally, also stage it for AutoMix blending.
+            if let Some(local_path) = cache
+                .resolve_offline_file(&next_song.id)
+                .or_else(|| cache.lru.existing_audio_path(&next_song.id))
+            {
+                let analysis = std::fs::read(cache.lru.analysis_path(&next_song.id))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or(crate::models::TrackAnalysis {
+                        duration: next_song.duration as f64,
+                        bpm: 120.0,
+                        beat_offset: 0.0,
+                        confidence: 0.0,
+                        leading_silence: 0.0,
+                        audio_end: next_song.duration as f64,
+                        loudness_dbfs: None,
+                    });
+                let next_prep = PreparedAudio {
+                    song_id: next_song.id.clone(),
+                    audio_path: local_path,
+                    analysis,
+                    progressive: None,
+                };
                 if let Some(cur_prep) = cur_opt {
                     if audio.mixer_config().automix_enabled {
                         let pos = audio.current_position_sec();
@@ -2426,44 +2679,43 @@ impl SanjeVibeCore {
                 queue.lock().await.next_prepared = Some(next_prep);
             }
         });
-        if let Some(prev) = prefetch_slot.lock().await.replace(task.abort_handle()) {
-            prev.abort();
-        }
+        coord_slot.replace_prefetch_abort(task.abort_handle());
     }
-    /// End-of-track AutoPlay safety net: tries `/next` radio with a 10s timeout, falls back to
-    /// similar-artist Search query, appends deduplicated tracks, and starts playing immediately.
-    async fn spawn_autoplay_find_and_play(&self, gen: u64, seed_song: Song) {
+
+    /// End-of-track AutoPlay safety net with bounded timeouts & cooperative cancellation.
+    async fn spawn_autoplay_find_and_play(&self, gen: u64, cancel: CancelToken, seed_song: Song) {
         let innertube = self.innertube.clone();
         let cache = self.cache.clone();
         let audio = self.audio.clone();
         let queue = self.queue.clone();
-        let playback_gen = self.playback_gen.clone();
-        let load_slot = self.load_abort.clone();
-        let analysis_slot = self.analysis_abort.clone();
-        let prefetch_slot = self.prefetch_abort.clone();
+        let coord = self.coordinator.clone();
         let autoplay_flag = self.autoplay_similar_songs.clone();
+        let metrics = self.metrics.clone();
 
         let task = tokio::spawn(async move {
-            let radio_res = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                innertube.up_next_mix(&seed_song.id),
-            )
-            .await;
+            let radio_res = tokio::select! {
+                r = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    innertube.up_next_mix(&seed_song.id),
+                ) => r,
+                _ = cancel.cancelled() => return,
+            };
             let mut candidates = match radio_res {
                 Ok(Ok(list)) => list,
                 _ => Vec::new(),
             };
-            if candidates.is_empty() {
-                if let Ok(Ok(fallback)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    innertube.search_similar_tracks(&seed_song.artist, &seed_song.title),
-                )
-                .await
-                {
+            if candidates.is_empty() && !cancel.is_cancelled() {
+                if let Ok(Ok(fallback)) = tokio::select! {
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        innertube.search_similar_tracks(&seed_song.artist, &seed_song.title),
+                    ) => r,
+                    _ = cancel.cancelled() => return,
+                } {
                     candidates = fallback;
                 }
             }
-            if playback_gen.load(Ordering::SeqCst) != gen {
+            if !coord.is_current(gen) || cancel.is_cancelled() {
                 return;
             }
             let excluded_artists: HashSet<String> = cache
@@ -2478,16 +2730,15 @@ impl SanjeVibeCore {
                 .and_then(|raw| serde_json::from_str::<TastePreferences>(&raw).ok())
                 .unwrap_or_default();
             let local_tracks = cache.db.list_tracks().unwrap_or_default();
-            let excluded_track_ids: HashSet<String> = local_tracks
-                .iter()
-                .filter(|t| t.disliked)
-                .map(|t| t.song.id.clone())
-                .collect();
+            let excluded_track_ids = cache.db.list_disliked_ids().unwrap_or_default();
 
             let next_song = {
                 let mut q = queue.lock().await;
                 q.autoplay_finding = false;
-                if !autoplay_flag.load(Ordering::SeqCst) || q.repeat_mode != RepeatMode::Off {
+                if !autoplay_flag.load(Ordering::SeqCst)
+                    || q.repeat_mode != RepeatMode::Off
+                    || !coord.is_current(gen)
+                {
                     return;
                 }
                 let queue_ids: HashSet<String> = q.items.iter().map(|s| s.id.clone()).collect();
@@ -2506,12 +2757,13 @@ impl SanjeVibeCore {
                 if filtered.is_empty() {
                     let fallback_q = build_language_safe_fallback_query(&seed_song, &prefs);
                     drop(q);
-                    let Ok(Ok(page)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        innertube.search_similar_tracks(&fallback_q, ""),
-                    )
-                    .await
-                    else {
+                    let Ok(Ok(page)) = tokio::select! (
+                        r = tokio::time::timeout(
+                            std::time::Duration::from_secs(6),
+                            innertube.search_similar_tracks(&fallback_q, ""),
+                        ) => r,
+                        _ = cancel.cancelled() => return,
+                    ) else {
                         return;
                     };
                     let mut q2 = queue.lock().await;
@@ -2571,51 +2823,55 @@ impl SanjeVibeCore {
 
             if let Some(song) = next_song {
                 let pinned: HashSet<String> = [song.id.clone()].into_iter().collect();
-                if let Ok(prepared) = cache.prepare_audio_fast(&song, &innertube, &pinned).await {
-                    if playback_gen.load(Ordering::SeqCst) != gen {
+                let scope = account_scope_key(&innertube.auth_state().await);
+                let req_id = metrics.next_request_id();
+                if let Ok(prepared) = cache
+                    .prepare_audio_progressive(
+                        &song,
+                        &innertube,
+                        &pinned,
+                        &scope,
+                        gen,
+                        req_id,
+                        0.0,
+                        cancel.clone(),
+                        Some(metrics.clone()),
+                    )
+                    .await
+                {
+                    if !coord.is_current(gen) || cancel.is_cancelled() {
                         return;
                     }
-                    audio.start_track(&prepared, prepared.analysis.leading_silence);
-                    let audio_path = prepared.audio_path.clone();
+                    audio.start_track_with_cancel(
+                        &prepared,
+                        prepared.analysis.leading_silence,
+                        Some(cancel.clone()),
+                    );
                     {
                         let mut q = queue.lock().await;
                         q.current_prepared = Some(prepared);
                         q.is_loading = false;
                         q.last_error = None;
                     }
-                    let cache_a = cache.clone();
-                    let audio_a = audio.clone();
-                    let pg_a = playback_gen.clone();
-                    let sid = song.id.clone();
-                    let dur_hint = song.duration;
-                    let at = tokio::spawn(async move {
-                        if let Ok(a) = cache_a.compute_analysis_background(&sid, audio_path, dur_hint).await {
-                            if pg_a.load(Ordering::SeqCst) == gen {
-                                audio_a.update_analysis(&sid, a);
-                            }
-                        }
-                    });
-                    if let Some(prev) = analysis_slot.lock().await.replace(at.abort_handle()) {
-                        prev.abort();
-                    }
+                    coord.set_phase_if_current(gen, PlaybackPhase::Playing);
                     Self::spawn_prefetch_next_inner(
                         gen,
+                        cancel,
                         innertube,
                         cache,
                         audio,
                         queue,
-                        playback_gen,
-                        prefetch_slot,
+                        coord,
+                        metrics,
                     )
                     .await;
-                } else if playback_gen.load(Ordering::SeqCst) == gen {
+                } else if coord.is_current(gen) {
                     queue.lock().await.is_loading = false;
+                    coord.set_phase_if_current(gen, PlaybackPhase::Failed);
                 }
             }
         });
-        if let Some(prev) = load_slot.lock().await.replace(task.abort_handle()) {
-            prev.abort();
-        };
+        self.coordinator.replace_load_abort(task.abort_handle());
     }
 }
 
@@ -2993,6 +3249,7 @@ mod tests {
                 audio_end: 180.0,
                 loudness_dbfs: None,
             },
+            progressive: None,
         };
         core.queue.lock().await.next_prepared = Some(prep.clone());
         core.move_manual_queue(1, 0).await;
