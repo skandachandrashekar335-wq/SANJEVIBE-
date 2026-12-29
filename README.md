@@ -23,6 +23,14 @@ Choose **one** installer for your device. These links are pinned to [v1.8.2](htt
 
 GitHub’s **Source code** archives contain the project files. For normal installation, use the table above.
 
+### Beta download (Pre-release)
+
+Testing the latest Android fixes before the next stable release? Try the signed [v2.0.0-rc1 pre-release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v2.0.0-rc1) (**v1.8.2 above remains the latest stable release**).
+
+| Device | Download | Compatibility and signing |
+| --- | --- | --- |
+| Android (Beta) | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc1/SanjeVibe-v2.0.0-rc1-android.apk) · [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc1/SHA256SUMS.txt) | ARM64 and ARMv7 · signed (same key as v1.8.2) · version code 21 · pre-release |
+
 ### Verify your download
 
 Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SHA256SUMS.txt) from the same release. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
