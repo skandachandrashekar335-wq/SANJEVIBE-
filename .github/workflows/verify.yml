@@ -26,6 +26,7 @@ jobs:
       - run: node --experimental-strip-types --test src/lib/*.test.ts
       - run: python3 scripts/configure-android-release.py --self-test
       - run: python3 scripts/test_altstore.py
+      - run: python3 scripts/test_release_classifier.py
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
