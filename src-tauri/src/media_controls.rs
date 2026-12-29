@@ -1,4 +1,4 @@
-use sanjevibe_core::models::{PlaybackStateEvent, Song};
+use sanjevibe_core::models::{PlaybackPhase, PlaybackStateEvent, Song};
 
 /// Platform-agnostic mapped media playback state used for unit testing and OS media bridges.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -8,13 +8,63 @@ pub enum MappedMediaState {
     Stopped,
 }
 
-pub fn map_playback_to_media_state(
+/// Deduplication key for OS playback state updates.
+/// Includes `track_id` and `generation` so track changes while both tracks are paused at `0s`
+/// still emit an update even when `force == false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayStateSignature {
+    pub track_id: Option<String>,
+    pub generation: u64,
+    pub is_playing: bool,
+    pub sec_bucket: u64,
+}
+
+impl PlayStateSignature {
+    pub fn from_snapshot(snap: &PlaybackStateEvent) -> Self {
+        let sec_bucket = if snap.position_sec.is_finite() && snap.position_sec >= 0.0 {
+            snap.position_sec.floor() as u64
+        } else {
+            0
+        };
+        Self {
+            track_id: snap.track.as_ref().map(|t| t.id.clone()),
+            generation: snap.generation,
+            is_playing: snap.is_playing,
+            sec_bucket,
+        }
+    }
+}
+
+pub fn should_send_play_state(
+    last: Option<&PlayStateSignature>,
+    incoming: &PlayStateSignature,
+    force: bool,
+) -> bool {
+    force || last != Some(incoming)
+}
+
+/// Monotonic `(generation, seq)` guard preventing stale or out-of-order main-thread updates.
+pub fn should_accept_dispatch(last: Option<(u64, u64)>, incoming: (u64, u64)) -> bool {
+    match last {
+        None => true,
+        Some(prev) => incoming > prev,
+    }
+}
+
+/// Maps playback lifecycle fields to an OS media state.
+/// Returns `None` during initial `Resolving` / `Connecting` when not yet playing so we do not
+/// overwrite OS media controls with a fake `Paused at 0:00`.
+pub fn map_snapshot_to_media_state(
+    phase: PlaybackPhase,
     is_playing: bool,
     position_sec: f64,
     has_track: bool,
-) -> MappedMediaState {
+) -> Option<MappedMediaState> {
     if !has_track {
-        return MappedMediaState::Stopped;
+        return Some(MappedMediaState::Stopped);
+    }
+    if matches!(phase, PlaybackPhase::Resolving | PlaybackPhase::Connecting) && !is_playing {
+        return None;
     }
     let progress_sec = if position_sec.is_finite() && position_sec >= 0.0 {
         position_sec
@@ -22,10 +72,25 @@ pub fn map_playback_to_media_state(
         0.0
     };
     if is_playing {
-        MappedMediaState::Playing { progress_sec }
+        Some(MappedMediaState::Playing { progress_sec })
     } else {
-        MappedMediaState::Paused { progress_sec }
+        Some(MappedMediaState::Paused { progress_sec })
     }
+}
+
+#[cfg(test)]
+pub fn map_playback_to_media_state(
+    is_playing: bool,
+    position_sec: f64,
+    has_track: bool,
+) -> MappedMediaState {
+    let phase = if is_playing {
+        PlaybackPhase::Playing
+    } else {
+        PlaybackPhase::Paused
+    };
+    map_snapshot_to_media_state(phase, is_playing, position_sec, has_track)
+        .unwrap_or(MappedMediaState::Stopped)
 }
 
 pub fn format_media_metadata(track: &Song) -> (String, String) {
@@ -44,7 +109,10 @@ pub fn format_media_metadata(track: &Song) -> (String, String) {
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod desktop {
-    use super::{format_media_metadata, map_playback_to_media_state, MappedMediaState};
+    use super::{
+        format_media_metadata, map_snapshot_to_media_state, should_accept_dispatch,
+        should_send_play_state, MappedMediaState, PlayStateSignature,
+    };
     use sanjevibe_core::models::PlaybackStateEvent;
     use sanjevibe_core::SanjeVibeCore;
     use souvlaki::{
@@ -52,14 +120,18 @@ mod desktop {
         PlatformConfig, SeekDirection,
     };
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
 
+    static NEXT_DISPATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
     thread_local! {
         static MAIN_THREAD_CONTROLS: RefCell<Option<MediaControls>> = const { RefCell::new(None) };
+        static LAST_DISPATCH_GEN_SEQ: RefCell<Option<(u64, u64)>> = const { RefCell::new(None) };
         static LAST_META_KEY: RefCell<String> = const { RefCell::new(String::new()) };
-        static LAST_PLAY_STATE: RefCell<Option<(bool, bool, u64)>> = const { RefCell::new(None) };
+        static LAST_PLAY_STATE: RefCell<Option<PlayStateSignature>> = const { RefCell::new(None) };
     }
 
     /// Initializes `souvlaki::MediaControls` strictly on the main thread (required by macOS
@@ -99,20 +171,8 @@ mod desktop {
             let core_t = core_ev.clone();
             tauri::async_runtime::spawn(async move {
                 let snap = match event {
-                    MediaControlEvent::Play => {
-                        if !core_t.audio.is_playing() {
-                            Some(core_t.toggle_play_pause().await)
-                        } else {
-                            Some(core_t.snapshot().await)
-                        }
-                    }
-                    MediaControlEvent::Pause => {
-                        if core_t.audio.is_playing() {
-                            Some(core_t.toggle_play_pause().await)
-                        } else {
-                            Some(core_t.snapshot().await)
-                        }
-                    }
+                    MediaControlEvent::Play => core_t.set_playing(true).await.ok(),
+                    MediaControlEvent::Pause => core_t.set_playing(false).await.ok(),
                     MediaControlEvent::Toggle => Some(core_t.toggle_play_pause().await),
                     MediaControlEvent::Next => core_t.next_track().await.ok(),
                     MediaControlEvent::Previous => core_t.previous_track().await.ok(),
@@ -151,6 +211,8 @@ mod desktop {
 
     /// Updates OS Now Playing metadata & playback state safely on the main thread.
     pub fn sync_snapshot(app: &AppHandle, snap: &PlaybackStateEvent, force: bool) {
+        let dispatch_seq = NEXT_DISPATCH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let dispatch_key = (snap.generation, dispatch_seq);
         let snap_clone = snap.clone();
         let _ = app.run_on_main_thread(move || {
             MAIN_THREAD_CONTROLS.with(|slot| {
@@ -158,6 +220,19 @@ mod desktop {
                 let Some(controls) = guard.as_mut() else {
                     return;
                 };
+
+                let accepted = LAST_DISPATCH_GEN_SEQ.with(|last| {
+                    let mut last = last.borrow_mut();
+                    if should_accept_dispatch(*last, dispatch_key) {
+                        *last = Some(dispatch_key);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !accepted {
+                    return;
+                }
 
                 if let Some(ref track) = snap_clone.track {
                     let dur_whole = snap_clone.duration_sec.max(0.0).round() as u64;
@@ -192,24 +267,39 @@ mod desktop {
                             duration,
                         });
                     }
-                }
-
-                let mapped = map_playback_to_media_state(
-                    snap_clone.is_playing,
-                    snap_clone.position_sec,
-                    snap_clone.track.is_some(),
-                );
-                let sec_bucket = snap_clone.position_sec.max(0.0).floor() as u64;
-                let state_sig = (snap_clone.track.is_some(), snap_clone.is_playing, sec_bucket);
-                let should_send = force
-                    || LAST_PLAY_STATE.with(|s| {
-                        if *s.borrow() != Some(state_sig) {
-                            *s.borrow_mut() = Some(state_sig);
+                } else {
+                    let should_clear_meta = LAST_META_KEY.with(|k| {
+                        if !k.borrow().is_empty() {
+                            k.borrow_mut().clear();
                             true
                         } else {
                             false
                         }
                     });
+                    if should_clear_meta || force {
+                        let _ = controls.set_metadata(MediaMetadata::default());
+                    }
+                }
+
+                let Some(mapped) = map_snapshot_to_media_state(
+                    snap_clone.phase,
+                    snap_clone.is_playing,
+                    snap_clone.position_sec,
+                    snap_clone.track.is_some(),
+                ) else {
+                    return;
+                };
+
+                let state_sig = PlayStateSignature::from_snapshot(&snap_clone);
+                let should_send = LAST_PLAY_STATE.with(|s| {
+                    let mut last = s.borrow_mut();
+                    if should_send_play_state(last.as_ref(), &state_sig, force) {
+                        *last = Some(state_sig);
+                        true
+                    } else {
+                        false
+                    }
+                });
 
                 if should_send {
                     let pb = match mapped {
@@ -281,5 +371,86 @@ mod tests {
         let (title, artist) = format_media_metadata(&song);
         assert_eq!(title, "Radhimaa");
         assert_eq!(artist, "Unknown Artist");
+    }
+
+    fn test_song(id: &str) -> Song {
+        Song {
+            id: id.into(),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            thumbnail: None,
+            duration: 180,
+        }
+    }
+
+    #[test]
+    fn track_change_while_paused_at_zero_triggers_update() {
+        let a = PlaybackStateEvent {
+            track: Some(test_song("track-a")),
+            generation: 1,
+            is_playing: false,
+            position_sec: 0.0,
+            phase: PlaybackPhase::Paused,
+            ..Default::default()
+        };
+        let b = PlaybackStateEvent {
+            track: Some(test_song("track-b")),
+            generation: 1,
+            is_playing: false,
+            position_sec: 0.0,
+            phase: PlaybackPhase::Paused,
+            ..Default::default()
+        };
+
+        let sig_a = PlayStateSignature::from_snapshot(&a);
+        let sig_b = PlayStateSignature::from_snapshot(&b);
+        assert!(!should_send_play_state(Some(&sig_a), &sig_a, false));
+        assert!(should_send_play_state(Some(&sig_a), &sig_b, false));
+    }
+
+    #[test]
+    fn none_track_produces_stopped() {
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Idle, false, 0.0, false),
+            Some(MappedMediaState::Stopped)
+        );
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Resolving, false, 0.0, false),
+            Some(MappedMediaState::Stopped)
+        );
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Playing, true, 12.0, false),
+            Some(MappedMediaState::Stopped)
+        );
+    }
+
+    #[test]
+    fn stale_generation_and_sequence_snapshots_are_dropped() {
+        assert!(should_accept_dispatch(None, (1, 1)));
+        assert!(!should_accept_dispatch(Some((2, 5)), (1, 6)));
+        assert!(!should_accept_dispatch(Some((2, 5)), (2, 4)));
+        assert!(!should_accept_dispatch(Some((2, 5)), (2, 5)));
+        assert!(should_accept_dispatch(Some((2, 5)), (2, 6)));
+        assert!(should_accept_dispatch(Some((2, 5)), (3, 1)));
+    }
+
+    #[test]
+    fn resolving_and_connecting_do_not_report_paused_at_zero() {
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Resolving, false, 0.0, true),
+            None
+        );
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Connecting, false, 0.0, true),
+            None
+        );
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Resolving, true, 0.5, true),
+            Some(MappedMediaState::Playing { progress_sec: 0.5 })
+        );
+        assert_eq!(
+            map_snapshot_to_media_state(PlaybackPhase::Paused, false, 0.0, true),
+            Some(MappedMediaState::Paused { progress_sec: 0.0 })
+        );
     }
 }

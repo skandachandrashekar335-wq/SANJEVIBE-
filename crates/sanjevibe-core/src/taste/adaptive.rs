@@ -126,7 +126,21 @@ impl TasteSignalKind {
             | PlaybackOutcome::NetworkDrop
             | PlaybackOutcome::Seek
             | PlaybackOutcome::Shutdown => None,
-            PlaybackOutcome::Completed | PlaybackOutcome::IntentionalSkip => {
+            PlaybackOutcome::Completed => {
+                if !listened_sec.is_finite() || listened_sec < 0.0 {
+                    return None;
+                }
+                match Self::from_playback_progress(listened_sec, duration_sec) {
+                    Some(Self::CompleteHigh) => Some(Self::CompleteHigh),
+                    Some(Self::CompleteMid) => Some(Self::CompleteMid),
+                    Some(Self::CompleteLow)
+                    | Some(Self::EarlySkip)
+                    | Some(Self::InstantSkip)
+                    | None => Some(Self::CompleteLow),
+                    other => other,
+                }
+            }
+            PlaybackOutcome::IntentionalSkip => {
                 Self::from_playback_progress(listened_sec, duration_sec)
             }
         }
@@ -198,7 +212,7 @@ impl TasteSignalKind {
 
     /// Maps listened seconds / total duration into completion or skip feedback signals.
     pub fn from_playback_progress(listened_sec: f64, duration_sec: u32) -> Option<Self> {
-        if listened_sec < 3.0 {
+        if !listened_sec.is_finite() || listened_sec < 3.0 {
             return None;
         }
         if listened_sec < 5.0 {
@@ -318,6 +332,12 @@ pub fn merge_compact_taste(
 }
 
 /// Lightweight local feature/cluster tags extracted without any cloud/LLM call.
+fn is_indic_word_char(c: char) -> bool {
+    let u = c as u32;
+    c.is_alphanumeric()
+        || ((0x0900..=0x0DFF).contains(&u) && u != 0x0964 && u != 0x0965 && u != 0x0970)
+}
+
 pub fn extract_track_clusters(song: &Song) -> Vec<String> {
     let mut tags = Vec::new();
     let lang = detect_track_language(&song.title, &song.artist);
@@ -332,11 +352,29 @@ pub fn extract_track_clusters(song: &Song) -> Vec<String> {
     }
     // Extract stripped mood/vibe keywords (skip generic release noise)
     const STOP: &[&str] = &[
-        "the", "and", "for", "from", "with", "official", "video", "audio", "lyric", "lyrics",
-        "feat", "ft", "song", "songs", "full", "version", "music", "hd", "4k", "remastered",
+        "the",
+        "and",
+        "for",
+        "from",
+        "with",
+        "official",
+        "video",
+        "audio",
+        "lyric",
+        "lyrics",
+        "feat",
+        "ft",
+        "song",
+        "songs",
+        "full",
+        "version",
+        "music",
+        "hd",
+        "4k",
+        "remastered",
     ];
     let lower_title = song.title.to_lowercase();
-    for tok in lower_title.split(|c: char| !c.is_alphanumeric()) {
+    for tok in lower_title.split(|c: char| !is_indic_word_char(c)) {
         if tok.len() >= 4 && !STOP.contains(&tok) && !tok.chars().all(|c| c.is_ascii_digit()) {
             tags.push(format!("kw:{tok}"));
             if tags.len() >= 6 {
@@ -357,7 +395,13 @@ pub fn build_seed_events_from_remote(
     let mut events = Vec::new();
     for (idx, s) in liked_songs.iter().take(40).enumerate() {
         let ts = now_epoch - (idx as i64 * 600);
-        events.push(TasteEvent::with_weight(s, TasteSignalKind::Like, 2.5, None, ts));
+        events.push(TasteEvent::with_weight(
+            s,
+            TasteSignalKind::Like,
+            2.5,
+            None,
+            ts,
+        ));
     }
     for (idx, s) in history.iter().take(30).enumerate() {
         let ts = now_epoch - (idx as i64 * 1_800);
@@ -373,7 +417,7 @@ pub fn build_seed_events_from_remote(
 }
 
 /// Computed multi-timescale snapshot powering instant vibe pivots & anti-echo-chamber rules.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AdaptiveTasteSnapshot {
     pub artist_scores: HashMap<String, f64>,
     pub track_scores: HashMap<String, f64>,
@@ -410,6 +454,32 @@ pub struct AdaptiveTasteSnapshot {
     pub exploration_ratio: f64,
 }
 
+impl Default for AdaptiveTasteSnapshot {
+    fn default() -> Self {
+        Self {
+            artist_scores: HashMap::new(),
+            track_scores: HashMap::new(),
+            cluster_scores: HashMap::new(),
+            genre_scores: HashMap::new(),
+            time_bucket_scores: HashMap::new(),
+            session_vector: Vec::new(),
+            session_cluster_scores: HashMap::new(),
+            recently_skipped_ids: HashSet::new(),
+            hard_blocked_ids: HashSet::new(),
+            cooled_down_artists: HashSet::new(),
+            plays_last_24h: HashMap::new(),
+            favorite_ids: HashSet::new(),
+            transition_boosts: HashMap::new(),
+            active_bucket: None,
+            dominant_seed: None,
+            long_term_norm: 0.0,
+            session_norm: 0.0,
+            prefers_remixes_or_live: false,
+            exploration_ratio: 0.20,
+        }
+    }
+}
+
 /// Blended exponential decay factor: 65% 7-day half-life + 35% 30-day half-life.
 pub fn blended_recency_decay(age_secs: i64) -> f64 {
     let age_days = (age_secs.max(0) as f64) / 86_400.0;
@@ -420,10 +490,7 @@ pub fn blended_recency_decay(age_secs: i64) -> f64 {
 }
 
 /// Computes multi-timescale scores, session vibe vector, cooldowns, and hard blocks.
-pub fn compute_adaptive_snapshot(
-    events: &[TasteEvent],
-    now_epoch: i64,
-) -> AdaptiveTasteSnapshot {
+pub fn compute_adaptive_snapshot(events: &[TasteEvent], now_epoch: i64) -> AdaptiveTasteSnapshot {
     let mut snap = AdaptiveTasteSnapshot {
         active_bucket: Some(TimeBucket::from_epoch(now_epoch)),
         exploration_ratio: 0.20,
@@ -514,7 +581,15 @@ pub fn compute_adaptive_snapshot(
         ) {
             snap.favorite_ids.insert(ev.video_id.clone());
         }
-        if ev.created_at_epoch >= day_cutoff && ev.weight > 0.0 && ev.signal != TasteSignalKind::Like
+        if ev.created_at_epoch >= day_cutoff
+            && matches!(
+                ev.signal,
+                TasteSignalKind::CompleteHigh
+                    | TasteSignalKind::CompleteMid
+                    | TasteSignalKind::CompleteLow
+                    | TasteSignalKind::Replay1h
+                    | TasteSignalKind::Replay24h
+            )
         {
             *snap.plays_last_24h.entry(ev.video_id.clone()).or_insert(0) += 1;
         }
@@ -534,16 +609,15 @@ pub fn compute_adaptive_snapshot(
             session_pos_count += 1;
             if seen_session.insert(ev.video_id.clone()) {
                 snap.session_vector.push(ev.video_id.clone());
-                if snap.dominant_seed.is_none() && idx < 6 {
+                if snap.dominant_seed.is_none() && idx < 6 && age <= 6 * 3_600 {
                     snap.dominant_seed = Some(song_stub);
                 }
             }
             let lower_title = ev.title.to_lowercase();
             if ev.signal != TasteSignalKind::CompleteLow
-                && (lower_title.contains("remix")
-                    || lower_title.contains("live")
-                    || lower_title.contains("cover")
-                    || lower_title.contains("unplugged"))
+                && ["remix", "live", "cover", "unplugged"]
+                    .iter()
+                    .any(|tok| crate::taste::has_word_phrase(&lower_title, tok))
             {
                 snap.prefers_remixes_or_live = true;
             }
@@ -568,8 +642,8 @@ pub fn compute_adaptive_snapshot(
     snap
 }
 
-/// Computes cosine similarity (`-1.0..=1.0`) between a candidate song's sparse cluster
-/// tags and the listener's active session / long-term preference vectors.
+/// Computes positive affinity cosine similarity (`[0.0, 1.0]`) between a candidate song's
+/// sparse cluster tags and the listener's active session / long-term preference vectors.
 pub fn cosine_similarity_song(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> (f64, f64) {
     let tags = extract_track_clusters(song);
     if tags.is_empty() {
@@ -604,10 +678,7 @@ pub fn cosine_similarity_song(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> 
 }
 
 /// Attaches co-occurrence transition targets (from SQLite `taste_transitions`) to the snapshot.
-pub fn apply_transition_boosts(
-    snap: &mut AdaptiveTasteSnapshot,
-    transitions: &[(String, u32)],
-) {
+pub fn apply_transition_boosts(snap: &mut AdaptiveTasteSnapshot, transitions: &[(String, u32)]) {
     for (next_id, count) in transitions {
         let boost = (*count as f64).min(5.0) * 0.6;
         *snap.transition_boosts.entry(next_id.clone()).or_insert(0.0) += boost;
@@ -769,7 +840,11 @@ pub fn build_adaptive_recent_shelf(
     }
     let mut seen = HashSet::new();
     let mut core_pool: Vec<(f64, Song)> = Vec::new();
-    for song in recent_seeds.iter().chain(yt_history.iter()).chain(liked_songs.iter()) {
+    for song in recent_seeds
+        .iter()
+        .chain(yt_history.iter())
+        .chain(liked_songs.iter())
+    {
         if is_song_excluded(song, excl_tracks, excl_artists)
             || snapshot.hard_blocked_ids.contains(&song.id)
             || snapshot.recently_skipped_ids.contains(&song.id)
@@ -799,7 +874,16 @@ pub fn build_adaptive_recent_shelf(
     let target_fresh = if fresh_pool.is_empty() {
         0
     } else {
-        ((limit as f64) * 0.20).round().max(1.0) as usize
+        let ratio = if snapshot.exploration_ratio.is_finite() {
+            snapshot.exploration_ratio.clamp(0.0, 0.5)
+        } else {
+            0.20
+        };
+        if ratio == 0.0 {
+            0
+        } else {
+            ((limit as f64) * ratio).round().max(1.0) as usize
+        }
     }
     .min(fresh_pool.len());
     let target_core = limit.saturating_sub(target_fresh).min(core_pool.len());
@@ -808,7 +892,11 @@ pub fn build_adaptive_recent_shelf(
         .take(target_core)
         .map(|(_, s)| s)
         .collect();
-    let fresh_take = (limit - chosen.len()).min(fresh_pool.len());
+    let fresh_take = if target_fresh == 0 && !chosen.is_empty() {
+        0
+    } else {
+        (limit - chosen.len()).min(fresh_pool.len())
+    };
     for (idx, song) in fresh_pool.into_iter().take(fresh_take).enumerate() {
         let insert_at = ((idx + 1) * 4).min(chosen.len());
         chosen.insert(insert_at, song);
@@ -846,15 +934,21 @@ pub fn build_reels_home_shelves(
 ) -> Vec<BrowseSection> {
     let mut shelves = Vec::new();
     let is_blocked = |s: &Song| {
-        is_song_excluded(s, excl_tracks, excl_artists)
-            || snapshot.hard_blocked_ids.contains(&s.id)
+        is_song_excluded(s, excl_tracks, excl_artists) || snapshot.hard_blocked_ids.contains(&s.id)
     };
 
     // Candidate pool deduplicated across all real sources
     let mut seen_all = HashSet::new();
     let mut all_core: Vec<(f64, Song)> = Vec::new();
-    for s in recent_seeds.iter().chain(yt_history.iter()).chain(liked_songs.iter()) {
-        if is_blocked(s) || snapshot.recently_skipped_ids.contains(&s.id) || !seen_all.insert(s.id.clone()) {
+    for s in recent_seeds
+        .iter()
+        .chain(yt_history.iter())
+        .chain(liked_songs.iter())
+    {
+        if is_blocked(s)
+            || snapshot.recently_skipped_ids.contains(&s.id)
+            || !seen_all.insert(s.id.clone())
+        {
             continue;
         }
         all_core.push((score_song_affinity(s, snapshot), s.clone()));
@@ -879,10 +973,20 @@ pub fn build_reels_home_shelves(
     }
     fresh_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    // 1. Primary Reels-style shelf: 60% active vibe, 20% core favorites, 20% fresh discovery
+    // 1. Primary Reels-style shelf: exploit/favorite/explore blend driven by exploration_ratio
     let total_vibe = 12usize;
-    let target_fresh = if mode == RecommendationMode::BalancedMix { 4 } else { 2 }
-        .min(fresh_candidates.len());
+    let base_ratio = if snapshot.exploration_ratio.is_finite() {
+        snapshot.exploration_ratio.clamp(0.0, 0.5)
+    } else {
+        0.20
+    };
+    let effective_ratio = if mode == RecommendationMode::BalancedMix {
+        base_ratio.max(1.0 / 3.0)
+    } else {
+        base_ratio
+    };
+    let target_fresh =
+        (((total_vibe as f64) * effective_ratio).round() as usize).min(fresh_candidates.len());
     let target_fav = 2usize.min(liked_songs.len());
     let target_session = total_vibe.saturating_sub(target_fresh + target_fav);
 
@@ -916,7 +1020,10 @@ pub fn build_reels_home_shelves(
     if !vibe_songs.is_empty() {
         shelves.push(BrowseSection {
             title: "Made for Your Vibe".to_string(),
-            items: vibe_songs.into_iter().map(|song| BrowseItem::Song { song }).collect(),
+            items: vibe_songs
+                .into_iter()
+                .map(|song| BrowseItem::Song { song })
+                .collect(),
         });
     }
 
@@ -932,7 +1039,10 @@ pub fn build_reels_home_shelves(
             if !related.is_empty() {
                 shelves.push(BrowseSection {
                     title: format!("Because You Played {}", seed.title),
-                    items: related.into_iter().map(|song| BrowseItem::Song { song }).collect(),
+                    items: related
+                        .into_iter()
+                        .map(|song| BrowseItem::Song { song })
+                        .collect(),
                 });
             }
         }
@@ -971,13 +1081,11 @@ pub fn build_reels_home_shelves(
     }
 
     // 5. Fresh Discoveries shelf
-    let fresh_items: Vec<BrowseItem> = enforce_artist_diversity(
-        fresh_candidates.into_iter().map(|(_, s)| s).collect(),
-        12,
-    )
-    .into_iter()
-    .map(|song| BrowseItem::Song { song })
-    .collect();
+    let fresh_items: Vec<BrowseItem> =
+        enforce_artist_diversity(fresh_candidates.into_iter().map(|(_, s)| s).collect(), 12)
+            .into_iter()
+            .map(|song| BrowseItem::Song { song })
+            .collect();
     if !fresh_items.is_empty() {
         shelves.push(BrowseSection {
             title: "Fresh Discoveries".to_string(),
@@ -1070,12 +1178,30 @@ mod tests {
             TasteEvent::new(&chill2, TasteSignalKind::Like, None, now - 10 * 86_400),
         ];
         // Now user completes 3 energetic hip-hop tracks in a row!
-        events.push(TasteEvent::new(&hip1, TasteSignalKind::CompleteHigh, None, now - 300));
-        events.push(TasteEvent::new(&hip2, TasteSignalKind::CompleteHigh, None, now - 180));
-        events.push(TasteEvent::new(&hip3, TasteSignalKind::CompleteHigh, None, now - 60));
+        events.push(TasteEvent::new(
+            &hip1,
+            TasteSignalKind::CompleteHigh,
+            None,
+            now - 300,
+        ));
+        events.push(TasteEvent::new(
+            &hip2,
+            TasteSignalKind::CompleteHigh,
+            None,
+            now - 180,
+        ));
+        events.push(TasteEvent::new(
+            &hip3,
+            TasteSignalKind::CompleteHigh,
+            None,
+            now - 60,
+        ));
 
         let snap = compute_adaptive_snapshot(&events, now);
-        assert_eq!(snap.dominant_seed.as_ref().map(|s| s.id.as_str()), Some("hh3"));
+        assert_eq!(
+            snap.dominant_seed.as_ref().map(|s| s.id.as_str()),
+            Some("hh3")
+        );
         // Active session track cleanly outranks 10-day-old chill like
         assert!(score_song_affinity(&hip3, &snap) > score_song_affinity(&chill1, &snap));
         // Among unseen discovery tracks, session-matching hip_fresh outranks unrelated track
@@ -1168,11 +1294,8 @@ mod tests {
         );
         assert_eq!(exact[0].id, "sk1");
 
-        let adaptive = apply_radio_parity_ranking(
-            candidates,
-            RecommendationMode::AdaptiveTasteMix,
-            &snap,
-        );
+        let adaptive =
+            apply_radio_parity_ranking(candidates, RecommendationMode::AdaptiveTasteMix, &snap);
         let ids: Vec<&str> = adaptive.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["a1", "a2", "b1", "a3", "sk1"]);
     }
@@ -1193,12 +1316,29 @@ mod tests {
         .is_none());
 
         let core: Vec<Song> = (0..10)
-            .map(|i| song(&format!("c{i}"), &format!("Core {i}"), &format!("Artist {i}")))
+            .map(|i| {
+                song(
+                    &format!("c{i}"),
+                    &format!("Core {i}"),
+                    &format!("Artist {i}"),
+                )
+            })
             .collect();
         let fresh: Vec<Song> = (0..3)
-            .map(|i| song(&format!("f{i}"), &format!("Fresh {i}"), &format!("NewArtist {i}")))
+            .map(|i| {
+                song(
+                    &format!("f{i}"),
+                    &format!("Fresh {i}"),
+                    &format!("NewArtist {i}"),
+                )
+            })
             .collect();
-        let events = vec![TasteEvent::new(&core[9], TasteSignalKind::Like, None, now - 60)];
+        let events = vec![TasteEvent::new(
+            &core[9],
+            TasteSignalKind::Like,
+            None,
+            now - 60,
+        )];
         let snap = compute_adaptive_snapshot(&events, now);
         let shelf = build_adaptive_recent_shelf(
             &core,
@@ -1227,11 +1367,204 @@ mod tests {
     #[test]
     fn day_one_seed_events_generate_from_remote_likes_and_history() {
         let now = 1_760_000_000i64;
-        let liked = vec![song("lk1", "Fav One", "Star A"), song("lk2", "Fav Two", "Star B")];
+        let liked = vec![
+            song("lk1", "Fav One", "Star A"),
+            song("lk2", "Fav Two", "Star B"),
+        ];
         let hist = vec![song("h1", "Hist One", "Star C")];
         let seeded = build_seed_events_from_remote(&liked, &hist, now);
         assert_eq!(seeded.len(), 3);
         let snap = compute_adaptive_snapshot(&seeded, now);
         assert!(snap.track_scores["lk1"] > snap.track_scores["h1"]);
+    }
+
+    #[test]
+    fn nan_negative_and_completed_short_listened_time_behave_safely() {
+        assert_eq!(TasteSignalKind::from_playback_progress(f64::NAN, 200), None);
+        assert_eq!(
+            TasteSignalKind::from_playback_progress(f64::INFINITY, 200),
+            None
+        );
+        assert_eq!(TasteSignalKind::from_playback_progress(-5.0, 200), None);
+        assert_eq!(
+            TasteSignalKind::from_playback_outcome(PlaybackOutcome::Completed, f64::NAN, 200),
+            None
+        );
+        assert_eq!(
+            TasteSignalKind::from_playback_outcome(PlaybackOutcome::Completed, -2.0, 200),
+            None
+        );
+        assert_eq!(
+            TasteSignalKind::from_playback_outcome(PlaybackOutcome::Completed, 2.0, 200),
+            Some(TasteSignalKind::CompleteLow)
+        );
+        assert_eq!(
+            TasteSignalKind::from_playback_outcome(PlaybackOutcome::Completed, 4.0, 200),
+            Some(TasteSignalKind::CompleteLow)
+        );
+        assert_eq!(
+            TasteSignalKind::from_playback_outcome(PlaybackOutcome::Completed, 10.0, 200),
+            Some(TasteSignalKind::CompleteLow)
+        );
+        for non_pref in [
+            PlaybackOutcome::Failure,
+            PlaybackOutcome::Cancelled,
+            PlaybackOutcome::RapidBrowse,
+            PlaybackOutcome::NetworkDrop,
+            PlaybackOutcome::Seek,
+            PlaybackOutcome::Shutdown,
+        ] {
+            assert_eq!(
+                TasteSignalKind::from_playback_outcome(non_pref, 15.0, 200),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn indic_words_are_preserved_in_track_clusters() {
+        let kn = song("kn1", "ಮುಂಗಾರು ಮಳೆ", "Sonu Nigam");
+        let tags = extract_track_clusters(&kn);
+        assert!(tags.contains(&"lang:kannada".to_string()), "tags: {tags:?}");
+        assert!(tags.contains(&"kw:ಮುಂಗಾರು".to_string()), "tags: {tags:?}");
+        assert!(tags.contains(&"kw:ಮಳೆ".to_string()), "tags: {tags:?}");
+
+        let ta = song("ta1", "கண்ணம்மா", "Anirudh");
+        let ta_tags = extract_track_clusters(&ta);
+        assert!(
+            ta_tags.contains(&"kw:கண்ணம்மா".to_string()),
+            "ta_tags: {ta_tags:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_fatigue_seed_age_and_word_boundary_remix_affinity() {
+        let now = 1_760_000_000i64;
+        let t = song(
+            "t1",
+            "Alive to Deliver Olive Discover Recover Undercover",
+            "Artist",
+        );
+        let events = vec![
+            TasteEvent::new(&t, TasteSignalKind::SearchPlay, None, now - 600),
+            TasteEvent::new(&t, TasteSignalKind::QueueAdd, None, now - 500),
+            TasteEvent::new(&t, TasteSignalKind::PlaylistAdd, None, now - 400),
+            TasteEvent::new(&t, TasteSignalKind::Download, None, now - 300),
+            TasteEvent::new(&t, TasteSignalKind::Share, None, now - 200),
+            TasteEvent::new(&t, TasteSignalKind::MoreLikeThis, None, now - 100),
+            TasteEvent::new(&t, TasteSignalKind::CompleteHigh, None, now - 50),
+        ];
+        let snap = compute_adaptive_snapshot(&events, now);
+        assert_eq!(snap.plays_last_24h.get("t1").copied(), Some(1));
+        assert!(!snap.prefers_remixes_or_live);
+        assert!(snap.dominant_seed.is_some());
+
+        // Old event (> 6h) must NOT become dominant_seed
+        let old_events = vec![TasteEvent::new(
+            &t,
+            TasteSignalKind::CompleteHigh,
+            None,
+            now - 7 * 3_600,
+        )];
+        let old_snap = compute_adaptive_snapshot(&old_events, now);
+        assert!(old_snap.dominant_seed.is_none());
+
+        // Genuine "(Live)" token enables prefers_remixes_or_live
+        let live = song("t2", "Concert Song (Live)", "Artist");
+        let live_snap = compute_adaptive_snapshot(
+            &[TasteEvent::new(
+                &live,
+                TasteSignalKind::CompleteHigh,
+                None,
+                now - 60,
+            )],
+            now,
+        );
+        assert!(live_snap.prefers_remixes_or_live);
+    }
+
+    #[test]
+    fn exploration_ratio_controls_fresh_count_in_shelves() {
+        let core: Vec<Song> = (0..12)
+            .map(|i| {
+                song(
+                    &format!("c{i}"),
+                    &format!("Core {i}"),
+                    &format!("Artist {i}"),
+                )
+            })
+            .collect();
+        let fresh: Vec<Song> = (0..8)
+            .map(|i| {
+                song(
+                    &format!("f{i}"),
+                    &format!("Fresh {i}"),
+                    &format!("NewArtist {i}"),
+                )
+            })
+            .collect();
+
+        let snap_exploit = AdaptiveTasteSnapshot {
+            exploration_ratio: 0.0,
+            ..Default::default()
+        };
+        let snap_explore = AdaptiveTasteSnapshot {
+            exploration_ratio: 0.5,
+            ..Default::default()
+        };
+
+        let shelf_0 = build_adaptive_recent_shelf(
+            &core,
+            &[],
+            &[],
+            &fresh,
+            &snap_exploit,
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        )
+        .unwrap();
+        let shelf_50 = build_adaptive_recent_shelf(
+            &core,
+            &[],
+            &[],
+            &fresh,
+            &snap_explore,
+            &HashSet::new(),
+            &HashSet::new(),
+            10,
+        )
+        .unwrap();
+        let count_fresh = |s: &BrowseSection| {
+            s.items
+                .iter()
+                .filter(|it| matches!(it, BrowseItem::Song { song } if song.id.starts_with('f')))
+                .count()
+        };
+        assert_eq!(count_fresh(&shelf_0), 0);
+        assert_eq!(count_fresh(&shelf_50), 5);
+
+        let reels_0 = build_reels_home_shelves(
+            &core,
+            &[],
+            &[],
+            &fresh,
+            &snap_exploit,
+            &HashSet::new(),
+            &HashSet::new(),
+            RecommendationMode::AdaptiveTasteMix,
+        );
+        let reels_50 = build_reels_home_shelves(
+            &core,
+            &[],
+            &[],
+            &fresh,
+            &snap_explore,
+            &HashSet::new(),
+            &HashSet::new(),
+            RecommendationMode::AdaptiveTasteMix,
+        );
+        assert_eq!(count_fresh(&reels_0[0]), 0);
+        assert_eq!(count_fresh(&reels_50[0]), 6);
     }
 }

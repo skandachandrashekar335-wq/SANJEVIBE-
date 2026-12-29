@@ -125,7 +125,10 @@ async fn import_takeout_history(
     if raw_json.len() > 25 * 1024 * 1024 {
         return Err("Takeout history JSON exceeds 25 MiB safety limit.".into());
     }
-    state.core.import_takeout_history(&raw_json).map_err(map_err)
+    state
+        .core
+        .import_takeout_history(&raw_json)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -264,7 +267,9 @@ async fn browse_page(
 
 #[tauri::command]
 async fn get_auth_state(state: State<'_, AppState>) -> Result<AuthViewState, String> {
-    Ok(AuthViewState::from(&state.core.innertube.auth_state().await))
+    Ok(AuthViewState::from(
+        &state.core.innertube.auth_state().await,
+    ))
 }
 
 #[tauri::command]
@@ -316,7 +321,11 @@ fn extract_ytmusic_cookie_header(app: &AppHandle) -> Option<String> {
         .collect();
     pairs.sort();
     let header = pairs.join("; ");
-    if header.is_empty() { None } else { Some(header) }
+    if header.is_empty() {
+        None
+    } else {
+        Some(header)
+    }
 }
 
 /// Validates that navigation inside the zero-capability `google-signin` WebView stays on
@@ -326,7 +335,10 @@ pub(crate) fn is_allowed_signin_url(url: &tauri::Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }
-    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+    let Some(host) = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
         return false;
     };
     let is_suffix = |suffix: &str| host == suffix || host.ends_with(&format!(".{suffix}"));
@@ -346,7 +358,9 @@ pub(crate) fn is_allowed_signin_url(url: &tauri::Url) -> bool {
         let valid_tail = match tail {
             ["com"] => true,
             [cc] if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => true,
-            ["co" | "com", cc] if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => true,
+            ["co" | "com", cc] if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => {
+                true
+            }
             _ => false,
         };
         return valid_tail;
@@ -395,10 +409,9 @@ async fn open_google_signin(app: AppHandle, state: State<'_, AppState>) -> Resul
                 let Some(w) = app_poll.get_webview_window("google-signin") else {
                     break;
                 };
-                let landed = w
-                    .url()
-                    .ok()
-                    .is_some_and(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"));
+                let landed = w.url().ok().is_some_and(|u| {
+                    u.scheme() == "https" && u.host_str() == Some("music.youtube.com")
+                });
                 if !landed {
                     continue;
                 }
@@ -484,10 +497,7 @@ async fn desktop_google_sign_in() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn fetch_lyrics(
-    state: State<'_, AppState>,
-    song: Song,
-) -> Result<Vec<LyricLine>, String> {
+async fn fetch_lyrics(state: State<'_, AppState>, song: Song) -> Result<Vec<LyricLine>, String> {
     state.core.fetch_lyrics(&song).await.map_err(map_err)
 }
 
@@ -540,6 +550,7 @@ async fn toggle_play_pause(
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.toggle_play_pause().await;
+    state.core.tick_notify().notify_one();
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
@@ -552,6 +563,7 @@ async fn seek_to(
     seconds: f64,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.seek(seconds).await;
+    state.core.tick_notify().notify_one();
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
     Ok(snap)
@@ -636,10 +648,7 @@ async fn list_mixer_presets(state: State<'_, AppState>) -> Result<Vec<MixerConfi
 }
 
 #[tauri::command]
-async fn save_mixer_preset(
-    state: State<'_, AppState>,
-    config: MixerConfig,
-) -> Result<(), String> {
+async fn save_mixer_preset(state: State<'_, AppState>, config: MixerConfig) -> Result<(), String> {
     state.core.save_mixer_preset(&config).map_err(map_err)
 }
 
@@ -682,7 +691,11 @@ async fn revert_to_normal_profile(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
-    let snap = state.core.revert_to_normal_profile().await.map_err(map_err)?;
+    let snap = state
+        .core
+        .revert_to_normal_profile()
+        .await
+        .map_err(map_err)?;
     let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
@@ -1091,7 +1104,9 @@ fn parse_spotify_csv(csv_text: String) -> Vec<sanjevibe_core::view_models::CsvIm
 }
 
 #[tauri::command]
-fn parse_github_releases(raw: serde_json::Value) -> Vec<sanjevibe_core::view_models::ReleaseSummary> {
+fn parse_github_releases(
+    raw: serde_json::Value,
+) -> Vec<sanjevibe_core::view_models::ReleaseSummary> {
     sanjevibe_core::view_models::parse_github_releases(&raw)
 }
 
@@ -1148,7 +1163,11 @@ async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncState, String
 }
 
 #[tauri::command]
-async fn more_like_this(app: AppHandle, state: State<'_, AppState>, song: Song) -> Result<(), String> {
+async fn more_like_this(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song: Song,
+) -> Result<(), String> {
     state.core.more_like_this(&song);
     let _ = app.emit(TASTE_EVENT_NAME, ());
     Ok(())
@@ -1245,14 +1264,29 @@ pub fn run_headless_self_check() -> i32 {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).map_err(|e| format!("create tempdir failed: {e}"))?;
 
-        let core = SanjeVibeCore::new_headless(&tmp).map_err(|e| format!("core init failed: {e}"))?;
+        let core =
+            SanjeVibeCore::new_headless(&tmp).map_err(|e| format!("core init failed: {e}"))?;
 
         // 1. SQLite RAM pragmas
-        let cache_size = core.cache.db.read_pragma_i64("cache_size").map_err(|e| e.to_string())?;
-        let mmap_size = core.cache.db.read_pragma_i64("mmap_size").map_err(|e| e.to_string())?;
-        let temp_store = core.cache.db.read_pragma_i64("temp_store").map_err(|e| e.to_string())?;
+        let cache_size = core
+            .cache
+            .db
+            .read_pragma_i64("cache_size")
+            .map_err(|e| e.to_string())?;
+        let mmap_size = core
+            .cache
+            .db
+            .read_pragma_i64("mmap_size")
+            .map_err(|e| e.to_string())?;
+        let temp_store = core
+            .cache
+            .db
+            .read_pragma_i64("temp_store")
+            .map_err(|e| e.to_string())?;
         if cache_size != -2048 || mmap_size != 0 || temp_store != 1 {
-            return Err(format!("unexpected pragmas: cache={cache_size} mmap={mmap_size} temp={temp_store}"));
+            return Err(format!(
+                "unexpected pragmas: cache={cache_size} mmap={mmap_size} temp={temp_store}"
+            ));
         }
 
         // 2. Atomic session file write -> read -> overwrite -> delete (catches Windows rename bugs)
@@ -1337,12 +1371,23 @@ pub fn run_headless_self_check() -> i32 {
                 now,
             ))
             .map_err(|e| e.to_string())?;
-        let events = core.cache.db.list_taste_events(10).map_err(|e| e.to_string())?;
+        let events = core
+            .cache
+            .db
+            .list_taste_events(10)
+            .map_err(|e| e.to_string())?;
         if events.len() != 1 {
             return Err("expected 1 taste event".into());
         }
-        core.cache.db.reset_taste_profile().map_err(|e| e.to_string())?;
-        let after_reset = core.cache.db.list_taste_events(10).map_err(|e| e.to_string())?;
+        core.cache
+            .db
+            .reset_taste_profile()
+            .map_err(|e| e.to_string())?;
+        let after_reset = core
+            .cache
+            .db
+            .list_taste_events(10)
+            .map_err(|e| e.to_string())?;
         if !after_reset.is_empty() {
             return Err("taste events not cleared on reset".into());
         }
@@ -1489,20 +1534,25 @@ pub fn run() {
 
             // Adaptive event-driven engine driver:
             // - 16 ms stepping while actively playing or AutoMix-transitioning
-            // - 80 ms stepping while resolving/buffering/seeking
-            // - 250 ms idle sleep (woken instantaneously by `PlaybackCoordinator::tick_notify()`)
+            // - 80 ms stepping while resolving/connecting/buffering/seeking/transitioning/recovering
+            // - Pure `tick_notify.notified()` wait when Idle and inactive (no 4 Hz CPU/battery polling)
+            // - 250 ms fallback sleep for other quiescent phases (Paused / Failed)
             // Emits full `sanjevibe://playback-state` ONLY on coarse state changes and compact
-            // ~120 B `sanjevibe://playback-telemetry` at ~12.5 Hz only during active playback/mixing.
+            // ~120 B `sanjevibe://playback-telemetry` throttled by 80 ms wall-clock time during
+            // active playback/mixing or Buffering/Connecting/Recovering.
             let tick_core = core.clone();
             let tick_notify = core.tick_notify();
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut tick_count: u64 = 0;
+                let mut last_telemetry_at: Option<std::time::Instant> = None;
                 loop {
                     let phase = tick_core.coordinator.phase();
                     let active = tick_core.audio.is_playing() || tick_core.audio.is_mixing();
-                    let sleep_dur = if active {
-                        Duration::from_millis(16)
+                    if active {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(16)) => {}
+                            _ = tick_notify.notified() => {}
+                        }
                     } else if matches!(
                         phase,
                         sanjevibe_core::models::PlaybackPhase::Resolving
@@ -1512,21 +1562,39 @@ pub fn run() {
                             | sanjevibe_core::models::PlaybackPhase::Transitioning
                             | sanjevibe_core::models::PlaybackPhase::Recovering
                     ) {
-                        Duration::from_millis(80)
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                            _ = tick_notify.notified() => {}
+                        }
+                    } else if phase == sanjevibe_core::models::PlaybackPhase::Idle {
+                        tick_notify.notified().await;
                     } else {
-                        Duration::from_millis(250)
-                    };
-                    tokio::select! {
-                        _ = tokio::time::sleep(sleep_dur) => {}
-                        _ = tick_notify.notified() => {}
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            _ = tick_notify.notified() => {}
+                        }
                     }
-                    tick_count = tick_count.wrapping_add(1);
                     if let Some(snap) = tick_core.step_coarse_only().await {
                         let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
                         media_controls::sync_snapshot(&app_handle, &snap, false);
-                    } else if active && tick_count.is_multiple_of(5) {
-                        let tel = tick_core.telemetry_snapshot().await;
-                        let _ = app_handle.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                    } else {
+                        let now_phase = tick_core.coordinator.phase();
+                        let now_active =
+                            tick_core.audio.is_playing() || tick_core.audio.is_mixing();
+                        let now_loading = matches!(
+                            now_phase,
+                            sanjevibe_core::models::PlaybackPhase::Buffering
+                                | sanjevibe_core::models::PlaybackPhase::Connecting
+                                | sanjevibe_core::models::PlaybackPhase::Recovering
+                        );
+                        if (now_active || now_loading)
+                            && last_telemetry_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+                        {
+                            last_telemetry_at = Some(std::time::Instant::now());
+                            let tel = tick_core.telemetry_snapshot().await;
+                            let _ = app_handle.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                        }
                     }
                 }
             });

@@ -605,9 +605,13 @@ impl PlaybackPhase {
 
 /// Compact telemetry event emitted at ~10–15 Hz only during active playback or mixing,
 /// avoiding full queue serialization across Tauri IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackTelemetryEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub core_epoch: String,
     pub generation: u64,
     pub position_sec: f64,
     pub duration_sec: f64,
@@ -665,6 +669,10 @@ pub struct PlaybackStateEvent {
     #[serde(default)]
     pub phase: PlaybackPhase,
     #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub core_epoch: String,
+    #[serde(default)]
     pub generation: u64,
     #[serde(default)]
     pub buffer_ratio: f32,
@@ -707,6 +715,8 @@ impl Default for PlaybackStateEvent {
             mix_subtitle: None,
             mix_source_label: None,
             phase: PlaybackPhase::Idle,
+            seq: 0,
+            core_epoch: String::new(),
             generation: 0,
             buffer_ratio: 0.0,
             underruns: 0,

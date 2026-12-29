@@ -5,7 +5,7 @@
 //! deduplication calibrated from live `www.youtube.com` Mix observations (`docs/youtube-algorithm-study.md`).
 
 use crate::models::Song;
-use crate::taste::split_artists;
+use crate::taste::{has_word_phrase, split_artists};
 use std::collections::HashSet;
 
 const MIN_AUTOPLAY_SECS: u32 = 60;
@@ -19,13 +19,14 @@ const JUNK_PHRASES: &[&str] = &[
     "2 hour",
     "3 hour",
     "10 hour",
-    "1hr ",
+    "1hr",
     "hour loop",
     "extended loop",
     "1 hour loop",
     "reaction video",
     "first time reaction",
     "music reaction",
+    "reacts to",
     "movie review",
     "album review",
     "full podcast",
@@ -40,21 +41,36 @@ const JUNK_PHRASES: &[&str] = &[
     "karaoke version",
     "instrumental cover",
     "sped up",
+    "sped-up",
     "slowed + reverb",
     "slowed and reverb",
     "slowed & reverb",
     "slowed reverb",
+    "slowed+reverb",
     "8d audio",
     "nightcore",
     "chipmunk version",
     "bass boosted loop",
-    "how to ",
+    "how to play",
+    "how to sing",
+    "how to make",
+    "how to learn",
+    "guitar tutorial",
+    "piano tutorial",
+    "guitar lesson",
+    "piano lesson",
+    "status video",
+    "whatsapp status",
+    "ringtone",
+    "caller tune",
+    "jukebox",
+    "nonstop jukebox",
     "tutorial",
     "audiobook",
     "full movie",
     "stand up comedy",
     "stand-up comedy",
-    "asmr ",
+    "asmr",
     "white noise",
     "brown noise",
     "pink noise",
@@ -67,11 +83,12 @@ const JUNK_PHRASES: &[&str] = &[
 /// Returns `true` when a track looks like non-music, tutorial, podcast, or spam pollution.
 /// When `allow_remix_and_live` is `false`, fan remix spam is penalized/filtered gently via ranker.
 pub fn is_autoplay_junk(song: &Song) -> bool {
-    if song.duration > 0 && (song.duration < MIN_AUTOPLAY_SECS || song.duration > MAX_AUTOPLAY_SECS) {
+    if song.duration > 0 && (song.duration < MIN_AUTOPLAY_SECS || song.duration > MAX_AUTOPLAY_SECS)
+    {
         return true;
     }
     let hay = format!("{} {}", song.title, song.artist).to_lowercase();
-    if JUNK_PHRASES.iter().any(|p| hay.contains(p)) {
+    if JUNK_PHRASES.iter().any(|p| has_word_phrase(&hay, p)) {
         return true;
     }
     let tokens: HashSet<&str> = hay
@@ -84,11 +101,12 @@ pub fn is_autoplay_junk(song: &Song) -> bool {
             || tokens.contains("nightcore")
             || tokens.contains("unboxing")
             || tokens.contains("podcast")
-            || tokens.contains("reaction")
-            || tokens.contains("reactions")
             || tokens.contains("interview")
             || tokens.contains("tutorial")
             || tokens.contains("audiobook")
+            || tokens.contains("jukebox")
+            || tokens.contains("ringtone")
+            || tokens.contains("ringtones")
             || (tokens.contains("shorts") && tokens.contains("yt"))
     )
 }
@@ -99,8 +117,25 @@ pub fn is_unwanted_remix(song: &Song, prefers_remixes_or_live: bool) -> bool {
         return false;
     }
     let lower = song.title.to_lowercase();
-    const REMIX_TAGS: &[&str] = &["dj remix", "mashup", "club mix", "bootleg", "bass boosted", "reverb remix"];
-    REMIX_TAGS.iter().any(|t| lower.contains(t))
+    const REMIX_TAGS: &[&str] = &[
+        "dj remix",
+        "dj mix",
+        "dj set",
+        "nonstop dj",
+        "mashup",
+        "club mix",
+        "bootleg",
+        "bass boosted",
+        "reverb remix",
+        "trap remix",
+        "edm remix",
+        "drill remix",
+        "phonk",
+        "tiktok remix",
+        "reels remix",
+        "lofi flip",
+    ];
+    REMIX_TAGS.iter().any(|t| has_word_phrase(&lower, t))
 }
 
 /// Extracts a normalized movie / album soundtrack tag for Mix interleaving
@@ -162,7 +197,11 @@ pub fn canonical_track_key(song: &Song) -> String {
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    let artist_norm = normalize_tag(&primary_artist);
+    let primary_artist = primary_artist
+        .strip_suffix(" - topic")
+        .unwrap_or(&primary_artist)
+        .trim();
+    let artist_norm = normalize_tag(primary_artist);
     format!("{stripped}::{artist_norm}")
 }
 
@@ -180,9 +219,22 @@ fn strip_title_noise(raw: &str) -> String {
                 depth -= 1;
                 let inner = buf.as_str();
                 let is_noise = [
-                    "official", "video", "audio", "lyric", "lyrics", "4k", "hd", "from ",
-                    "feat", "ft.", "full song", "music video", "remaster", "visualizer",
-                    "with lyrics", "lyrical",
+                    "official",
+                    "video",
+                    "audio",
+                    "lyric",
+                    "lyrics",
+                    "4k",
+                    "hd",
+                    "from ",
+                    "feat",
+                    "ft.",
+                    "full song",
+                    "music video",
+                    "remaster",
+                    "visualizer",
+                    "with lyrics",
+                    "lyrical",
                 ]
                 .iter()
                 .any(|k| inner.contains(k));
@@ -201,9 +253,25 @@ fn strip_title_noise(raw: &str) -> String {
         s = out;
     }
     for marker in [
-        " feat.", " feat ", " ft.", " ft ", " - audio", " - official", " - video",
-        " - lyric", " lyric video", " video with lyrics", " lyrical", " visualizer",
-        " music video", " full video", " | ",
+        " feat.",
+        " feat ",
+        " ft.",
+        " ft ",
+        " - audio",
+        " - official",
+        " - video",
+        " - lyric",
+        " - lyrical",
+        " - music video",
+        " - full song",
+        " full audio",
+        " lyric video",
+        " video with lyrics",
+        " lyrical",
+        " visualizer",
+        " music video",
+        " full video",
+        " | ",
     ] {
         if let Some(i) = s.find(marker) {
             s.truncate(i);
@@ -250,23 +318,78 @@ mod tests {
 
     #[test]
     fn junk_filter_blocks_spam_and_allows_official_visualizers_and_lyric_videos() {
-        assert!(is_autoplay_junk(&song("1", "Rain 1 Hour Loop", "Sleep", 3600)));
-        assert!(is_autoplay_junk(&song("2", "Track Reaction Video", "Youtuber", 420)));
+        assert!(is_autoplay_junk(&song(
+            "1",
+            "Rain 1 Hour Loop",
+            "Sleep",
+            3600
+        )));
+        assert!(is_autoplay_junk(&song(
+            "2",
+            "Track Reaction Video",
+            "Youtuber",
+            420
+        )));
         assert!(is_autoplay_junk(&song("3", "Song (Sped Up)", "Remix", 140)));
-        assert!(is_autoplay_junk(&song("4", "Song (Slowed + Reverb)", "Edit", 220)));
-        assert!(is_autoplay_junk(&song("5", "8D Audio Experience", "Mix", 210)));
+        assert!(is_autoplay_junk(&song(
+            "4",
+            "Song (Slowed + Reverb)",
+            "Edit",
+            220
+        )));
+        assert!(is_autoplay_junk(&song(
+            "5",
+            "8D Audio Experience",
+            "Mix",
+            210
+        )));
         assert!(is_autoplay_junk(&song("6", "Hit Karaoke", "Sing", 200)));
         assert!(is_autoplay_junk(&song("7", "Tiny Clip", "Artist", 35)));
         assert!(is_autoplay_junk(&song("8", "Nightcore Remix", "NC", 160)));
-        assert!(is_autoplay_junk(&song("9", "Actor Full Interview", "Channel", 500)));
+        assert!(is_autoplay_junk(&song(
+            "9",
+            "Actor Full Interview",
+            "Channel",
+            500
+        )));
 
         // Official single formats observed in real YouTube Mix panels MUST PASS!
-        assert!(!is_autoplay_junk(&song("ok1", "Track Alpha (Visualizer) | Film One", "Label A", 178)));
-        assert!(!is_autoplay_junk(&song("ok2", "Track Beta Lyric Video | Film One", "Label A", 151)));
-        assert!(!is_autoplay_junk(&song("ok3", "Track Gamma - Video with Lyrics | Film Two", "Label B", 161)));
-        assert!(!is_autoplay_junk(&song("ok4", "Track Delta (From \"Movie Three\")", "Artist C", 177)));
-        assert!(!is_autoplay_junk(&song("ok5", "Slowed Down", "The Lumineers", 215)));
-        assert!(!is_autoplay_junk(&song("ok6", "Loop of Love", "Indie Band", 198)));
+        assert!(!is_autoplay_junk(&song(
+            "ok1",
+            "Track Alpha (Visualizer) | Film One",
+            "Label A",
+            178
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok2",
+            "Track Beta Lyric Video | Film One",
+            "Label A",
+            151
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok3",
+            "Track Gamma - Video with Lyrics | Film Two",
+            "Label B",
+            161
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok4",
+            "Track Delta (From \"Movie Three\")",
+            "Artist C",
+            177
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok5",
+            "Slowed Down",
+            "The Lumineers",
+            215
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok6",
+            "Loop of Love",
+            "Indie Band",
+            198
+        )));
     }
 
     #[test]
@@ -276,7 +399,12 @@ mod tests {
             song("v2", "Radhimaa (Lyric Video) [4K]", "Sai Abhyankkar", 240),
             song("v3", "Radhimaa - Audio", "Sai Abhyankkar", 240),
             // Two genuinely different songs titled "Aeroplane" from different artists/labels!
-            song("a1", "Aeroplane Lyric Video | SCENE | Suriya", "Sony Music South", 151),
+            song(
+                "a1",
+                "Aeroplane Lyric Video | SCENE | Suriya",
+                "Sony Music South",
+                151,
+            ),
             song("a2", "Aeroplane (From \"Think Indie\")", "Paal Dabba", 169),
         ];
         let (clean, junk, deduped) = filter_and_dedupe_autoplay(songs);
@@ -296,6 +424,133 @@ mod tests {
             extract_movie_or_album_tag("FA FA FA (From \"O.M: Operation Mole\")"),
             Some("om operation mole".into())
         );
-        assert_eq!(extract_movie_or_album_tag("Aeroplane (From \"Think Indie\")"), None);
+        assert_eq!(
+            extract_movie_or_album_tag("Aeroplane (From \"Think Indie\")"),
+            None
+        );
+    }
+
+    #[test]
+    fn word_boundary_junk_remix_and_topic_canonical_dedupe() {
+        // Legitimate songs that previously false-positived must PASS
+        assert!(!is_autoplay_junk(&song(
+            "ok_h1",
+            "How to Save a Life",
+            "The Fray",
+            262
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok_h2",
+            "How to Disappear Completely",
+            "Radiohead",
+            356
+        )));
+        assert!(!is_autoplay_junk(&song(
+            "ok_cr",
+            "Chain Reaction",
+            "Diana Ross",
+            227
+        )));
+
+        // Spam / status / jukebox / tutorial / sped-up / slowed+reverb must BLOCK
+        assert!(is_autoplay_junk(&song(
+            "j_st",
+            "Love Status Video",
+            "Channel",
+            120
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_wa",
+            "Sad WhatsApp Status",
+            "Channel",
+            90
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_rt",
+            "Best Ringtone 2026",
+            "Tone",
+            120
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_ct",
+            "Caller Tune Melody",
+            "Tone",
+            120
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_jb",
+            "Nonstop Jukebox Hits",
+            "Label",
+            600
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_sp",
+            "Track (Sped-Up)",
+            "Edit",
+            150
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_sr",
+            "Track Slowed+Reverb",
+            "Edit",
+            220
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_gt",
+            "Guitar Tutorial Song",
+            "Teacher",
+            300
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_hp",
+            "How to Play Track",
+            "Teacher",
+            300
+        )));
+        assert!(is_autoplay_junk(&song(
+            "j_re",
+            "Vocal Coach Reacts to Song",
+            "Coach",
+            300
+        )));
+
+        // Unwanted remix tags vs official unplugged
+        assert!(is_unwanted_remix(
+            &song("r1", "Song DJ Remix", "DJ", 200),
+            false
+        ));
+        assert!(is_unwanted_remix(
+            &song("r2", "Track (DJ Set)", "DJ", 200),
+            false
+        ));
+        assert!(is_unwanted_remix(
+            &song("r3", "Track Phonk Edit", "Producer", 180),
+            false
+        ));
+        assert!(is_unwanted_remix(
+            &song("r4", "Track (Lofi Flip)", "Producer", 180),
+            false
+        ));
+        assert!(!is_unwanted_remix(
+            &song("r_ok", "Track (Official Unplugged)", "Artist", 210),
+            false
+        ));
+        assert!(!is_unwanted_remix(
+            &song("r_ac", "Track (Acoustic Version)", "Artist", 210),
+            false
+        ));
+        assert!(!is_unwanted_remix(
+            &song("r_pref", "Song DJ Remix", "DJ", 200),
+            true
+        ));
+
+        // Canonical dedupe collapses "Anirudh - Topic" vs "Anirudh" and new title noise suffixes
+        let k1 = canonical_track_key(&song("c1", "Hukum - Lyrical", "Anirudh - Topic", 200));
+        let k2 = canonical_track_key(&song("c2", "Hukum - Music Video", "Anirudh", 200));
+        let k3 = canonical_track_key(&song("c3", "Hukum - Full Song", "Anirudh", 200));
+        let k4 = canonical_track_key(&song("c4", "Hukum Full Audio", "Anirudh - Topic", 200));
+        assert_eq!(k1, k2);
+        assert_eq!(k2, k3);
+        assert_eq!(k3, k4);
     }
 }

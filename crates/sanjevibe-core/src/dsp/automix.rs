@@ -92,14 +92,7 @@ impl AutoMixProcessor {
 
     /// Blends outgoing deck A `(al, ar)` and incoming deck B `(bl, br)` at `progress in [0.0, 1.0]`.
     #[inline(always)]
-    pub fn mix_decks(
-        &mut self,
-        al: f64,
-        ar: f64,
-        bl: f64,
-        br: f64,
-        progress: f64,
-    ) -> (f64, f64) {
+    pub fn mix_decks(&mut self, al: f64, ar: f64, bl: f64, br: f64, progress: f64) -> (f64, f64) {
         let g = compute_blend_gains(progress);
         let ((a_ll, a_lr), (a_hl, a_hr)) = self.deck_a_xover.split(al, ar);
         let ((b_ll, b_lr), (b_hl, b_hr)) = self.deck_b_xover.split(bl, br);
@@ -156,7 +149,10 @@ mod tests {
         let g_mid = compute_blend_gains(0.5);
         assert!((g_mid.a_low - g_mid.b_low).abs() < 1e-6);
         let low_power_mid = g_mid.a_low * g_mid.a_low + g_mid.b_low * g_mid.b_low;
-        assert!(low_power_mid < 0.5, "kick power clashed at midpoint: {low_power_mid}");
+        assert!(
+            low_power_mid < 0.5,
+            "kick power clashed at midpoint: {low_power_mid}"
+        );
 
         let g_post = compute_blend_gains(0.75);
         assert!(g_post.a_low < 1e-6);
@@ -178,7 +174,10 @@ mod tests {
             }
         }
         let rms_a_bass = (a_bass_out_energy / 2048.0).sqrt();
-        assert!(rms_a_bass < 0.03, "Deck A 60Hz kick should be high-passed out after swap, got {rms_a_bass}");
+        assert!(
+            rms_a_bass < 0.03,
+            "Deck A 60Hz kick should be high-passed out after swap, got {rms_a_bass}"
+        );
 
         // Now feed 60 Hz kick on Deck B, silence on Deck A at progress = 0.8
         proc.reset();
@@ -191,6 +190,9 @@ mod tests {
             }
         }
         let rms_b_bass = (b_bass_out_energy / 2048.0).sqrt();
-        assert!(rms_b_bass > 0.60, "Deck B 60Hz kick should come through cleanly after swap, got {rms_b_bass}");
+        assert!(
+            rms_b_bass > 0.60,
+            "Deck B 60Hz kick should come through cleanly after swap, got {rms_b_bass}"
+        );
     }
 }

@@ -26,7 +26,7 @@ pub struct ProgressiveBuffer {
     finalized: AtomicBool,
     active_readers: AtomicUsize,
     error: Mutex<Option<String>>,
-    cancel: CancelToken,
+    cancel: Mutex<CancelToken>,
     state_mu: Mutex<()>,
     state_cv: Condvar,
     async_notify: Notify,
@@ -44,11 +44,27 @@ impl ProgressiveBuffer {
             finalized: AtomicBool::new(false),
             active_readers: AtomicUsize::new(0),
             error: Mutex::new(None),
-            cancel,
+            cancel: Mutex::new(cancel),
             state_mu: Mutex::new(()),
             state_cv: Condvar::new(),
             async_notify: Notify::new(),
         })
+    }
+
+    fn current_cancel(&self) -> CancelToken {
+        self.cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces the cooperative cancellation token (used when promoting a prefetch buffer
+    /// from an older track's token to the newly active track's fresh token).
+    pub fn set_cancel(&self, next: CancelToken) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        let _g = self.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state_cv.notify_all();
+        self.async_notify.notify_waiters();
     }
 
     pub fn part_path(&self) -> &Path {
@@ -68,7 +84,10 @@ impl ProgressiveBuffer {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_cancelled()
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -105,9 +124,17 @@ impl ProgressiveBuffer {
         self.async_notify.notify_waiters();
     }
 
-    pub fn mark_complete(&self) {
+    pub fn mark_complete(&self) -> bool {
         let w = self.written.load(Ordering::Acquire);
-        if self.total.load(Ordering::Acquire) < w {
+        let t = self.total.load(Ordering::Acquire);
+        if t > 0 && w < t {
+            tracing::warn!(
+                "Refusing to mark truncated progressive download complete ({w} < {t} bytes)"
+            );
+            self.mark_failed(format!("truncated download ({w}/{t} bytes)"));
+            return false;
+        }
+        if t == 0 && w > 0 {
             self.total.store(w, Ordering::Release);
         }
         self.complete.store(true, Ordering::Release);
@@ -115,9 +142,13 @@ impl ProgressiveBuffer {
         let _g = self.state_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.state_cv.notify_all();
         self.async_notify.notify_waiters();
+        true
     }
 
     pub fn mark_failed(&self, message: String) {
+        if self.complete.load(Ordering::Acquire) {
+            return;
+        }
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
         self.failed.store(true, Ordering::Release);
         if self.active_readers.load(Ordering::Acquire) == 0 {
@@ -128,11 +159,15 @@ impl ProgressiveBuffer {
         self.async_notify.notify_waiters();
     }
 
+    /// Cleans up an incomplete buffer when its writer future is dropped/aborted.
+    pub fn mark_aborted_if_incomplete(&self) {
+        if !self.is_complete() && !self.is_failed() {
+            self.mark_failed("download aborted".into());
+        }
+    }
+
     pub fn last_error(&self) -> Option<String> {
-        self.error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn active_path(&self) -> &Path {
@@ -174,8 +209,11 @@ impl ProgressiveBuffer {
     /// fails, or cancellation fires.
     pub async fn wait_for_bytes(&self, target_bytes: u64) -> Result<(), String> {
         loop {
+            let cancel = self.current_cancel();
             let notified = self.async_notify.notified();
-            if self.is_cancelled() {
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
             if self.is_failed() {
@@ -188,8 +226,8 @@ impl ProgressiveBuffer {
             }
             tokio::select! {
                 _ = notified => {}
-                _ = self.cancel.cancelled() => return Err("cancelled".into()),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
         }
     }
@@ -257,9 +295,13 @@ impl Read for ProgressiveReader {
         if out.is_empty() {
             return Ok(0);
         }
+        let mut zero_reads = 0u32;
         loop {
             if self.buf.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "track cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "track cancelled",
+                ));
             }
             let written = self.buf.bytes_written();
             if self.pos < written {
@@ -270,6 +312,15 @@ impl Read for ProgressiveReader {
                     self.pos += n as u64;
                     return Ok(n);
                 }
+                zero_reads += 1;
+                if zero_reads >= 5 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "progressive file shorter than recorded byte count",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
             }
             if self.buf.is_complete() {
                 // Re-read once more if final bytes flushed right before complete flag
@@ -344,6 +395,14 @@ impl Seek for ProgressiveReader {
         }
         if self.buf.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "seek cancelled"));
+        }
+        if self.buf.is_failed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                self.buf
+                    .last_error()
+                    .unwrap_or_else(|| "stream download failed".into()),
+            ));
         }
         self.pos = target_u64;
         let _ = self.file.seek(SeekFrom::Start(self.pos));
@@ -430,5 +489,90 @@ mod tests {
         assert!(res.is_err());
         assert!(start.elapsed().as_millis() < 500);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn progressive_reader_seek_returns_broken_pipe_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("seek_fail.part");
+        let dest = tmp.path().join("seek_fail.m4a");
+        let _w = File::create(&part).unwrap();
+        let pb = ProgressiveBuffer::new(part, dest, CancelToken::new());
+        let mut reader = pb.open_reader().unwrap();
+
+        let pb_f = pb.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            pb_f.mark_failed("upstream 500".into());
+        });
+        let err = reader.seek(SeekFrom::Start(4096)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn progressive_reader_does_not_busy_loop_on_short_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("short.part");
+        let dest = tmp.path().join("short.m4a");
+        let mut w = File::create(&part).unwrap();
+        w.write_all(b"AB").unwrap();
+        w.flush().unwrap();
+
+        let pb = ProgressiveBuffer::new(part, dest, CancelToken::new());
+        // Claim 100 bytes were written even though file only holds 2 bytes.
+        pb.record_written(100);
+        let mut reader = pb.open_reader().unwrap();
+
+        let mut head = [0u8; 2];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"AB");
+
+        let err = reader.read(&mut [0u8; 16]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn mark_complete_rejects_truncated_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("trunc.part");
+        let dest = tmp.path().join("trunc.m4a");
+        let mut w = File::create(&part).unwrap();
+        w.write_all(b"12345").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let pb = ProgressiveBuffer::new(part, dest.clone(), CancelToken::new());
+        pb.set_total(10);
+        pb.record_written(5);
+        assert!(!pb.mark_complete());
+        assert!(!pb.is_complete());
+        assert!(pb.is_failed());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn set_cancel_swaps_cancelled_token_for_fresh_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("promote.part");
+        let dest = tmp.path().join("promote.m4a");
+        let mut w = File::create(&part).unwrap();
+        w.write_all(b"HELLO").unwrap();
+        w.flush().unwrap();
+
+        let old_cancel = CancelToken::new();
+        let pb = ProgressiveBuffer::new(part, dest, old_cancel.clone());
+        pb.record_written(5);
+        old_cancel.cancel();
+        assert!(pb.is_cancelled());
+
+        let fresh_cancel = CancelToken::new();
+        pb.set_cancel(fresh_cancel.clone());
+        assert!(!pb.is_cancelled());
+        assert!(pb.wait_for_bytes(5).await.is_ok());
+
+        fresh_cancel.cancel();
+        assert!(pb.is_cancelled());
+        assert!(pb.wait_for_bytes(10).await.is_err());
     }
 }

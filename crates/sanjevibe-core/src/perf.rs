@@ -53,6 +53,8 @@ impl CancelToken {
     pub async fn cancelled(&self) {
         loop {
             let notified = self.inner.async_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -323,7 +325,9 @@ impl StageTimer {
 /// Deterministic fast jitter (`0.5..=1.5` factor) without adding a `rand` dependency.
 pub fn jittered_backoff_ms(base_ms: u64, attempt: u32, max_ms: u64, seed: u64) -> u64 {
     let exp = base_ms.saturating_mul(1u64 << attempt.min(5)).min(max_ms);
-    let mut x = seed.wrapping_add(attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut x = seed
+        .wrapping_add(attempt as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
@@ -348,10 +352,32 @@ mod tests {
         tokio::task::yield_now().await;
         token.cancel();
         assert!(token.is_cancelled());
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_token_has_no_lost_wakeup_under_tight_race() {
+        for _ in 0..500 {
+            let token = CancelToken::new();
+            let t_wait = token.clone();
+            let t_cancel = token.clone();
+            let waiter = tokio::spawn(async move {
+                t_wait.cancelled().await;
+            });
+            let canceller = tokio::spawn(async move {
+                t_cancel.cancel();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let _ = tokio::join!(waiter, canceller);
+            })
             .await
-            .unwrap()
-            .unwrap());
+            .expect("lost wakeup detected in CancelToken::cancelled()");
+        }
     }
 
     #[test]

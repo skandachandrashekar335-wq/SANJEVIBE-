@@ -43,7 +43,11 @@ pub fn clamp_queue_index(index: usize, len: usize) -> Option<usize> {
 
 /// Compact badge label for the two-tier queue button (`"2"` when manual queue has items).
 pub fn format_queue_badge(manual_len: usize, up_next_len: usize) -> Option<String> {
-    let count = if manual_len > 0 { manual_len } else { up_next_len };
+    let count = if manual_len > 0 {
+        manual_len
+    } else {
+        up_next_len
+    };
     if count == 0 {
         None
     } else if count > 99 {

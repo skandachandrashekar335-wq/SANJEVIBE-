@@ -10,10 +10,10 @@ use crate::models::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::Split;
 use ringbuf::HeapRb;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const RING_SECONDS: usize = 3;
 const RATE_EASE_SECONDS: f64 = 8.0;
@@ -72,6 +72,24 @@ struct EngineInner {
     active_preset_id: Option<String>,
     previous_normal_profile: Option<SavedNormalProfile>,
     epochs: [u64; 2],
+    deck_cancels: [Option<crate::perf::CancelToken>; 2],
+}
+
+/// Consistent point-in-time snapshot of playback status captured under a single lock.
+#[derive(Debug, Clone)]
+pub struct EngineStatusSnapshot {
+    pub is_playing: bool,
+    pub is_mixing: bool,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub analysis: Option<TrackAnalysis>,
+    pub rms_amplitude: f32,
+    pub beat_pulse: f32,
+    pub volume: f32,
+    pub mixer_config: MixerConfig,
+    pub active_preset_id: Option<String>,
+    pub has_previous_normal_profile: bool,
+    pub underrun_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +107,8 @@ pub struct AudioEngine {
     atomics: Arc<SharedAtomics>,
     decoder_txs: [Sender<DecoderCmd>; 2],
     inner: Mutex<EngineInner>,
-    pending_host: Mutex<Option<(AudioCallbackProcessor, u32)>>,
+    pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
+    host_starting: Arc<AtomicBool>,
     host_shutdown: Mutex<Option<Sender<()>>>,
 }
 
@@ -123,17 +142,26 @@ impl AudioEngine {
             chosen_rate as f64,
         ));
 
-        let (pending_host, host_shutdown) = if open_device {
+        let pending_host = Arc::new(Mutex::new(None));
+        let host_starting = Arc::new(AtomicBool::new(false));
+        let mut host_shutdown = None;
+
+        if open_device {
+            let proc_owned = processor.take().unwrap();
             if cfg!(target_os = "android") {
                 // Defer Oboe/AAudio stream creation until first Play/Resume so cold launch never blocks or probes audio early.
-                (Some((processor.take().unwrap(), chosen_rate)), None)
+                *pending_host.lock().unwrap() = Some((proc_owned, chosen_rate));
             } else {
-                let proc_owned = processor.take().unwrap();
-                (None, Some(Self::spawn_cpal_host(proc_owned, chosen_rate, atomics.clone())))
+                host_starting.store(true, Ordering::Release);
+                host_shutdown = Some(Self::spawn_cpal_host(
+                    proc_owned,
+                    chosen_rate,
+                    atomics.clone(),
+                    pending_host.clone(),
+                    host_starting.clone(),
+                ));
             }
-        } else {
-            (None, None)
-        };
+        }
 
         Self {
             sample_rate: chosen_rate,
@@ -153,9 +181,106 @@ impl AudioEngine {
                 active_preset_id: None,
                 previous_normal_profile: None,
                 epochs: [0, 0],
+                deck_cancels: [None, None],
             }),
-            pending_host: Mutex::new(pending_host),
+            pending_host,
+            host_starting,
             host_shutdown: Mutex::new(host_shutdown),
+        }
+    }
+
+    fn build_typed_stream(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        sample_format: cpal::SampleFormat,
+        proc_slot: Arc<Mutex<Option<AudioCallbackProcessor>>>,
+        atomics: Arc<SharedAtomics>,
+    ) -> Result<cpal::Stream, String> {
+        let ch = (config.channels as usize).max(1);
+        let err_fn = move |err: cpal::StreamError| {
+            tracing::warn!("cpal output stream error: {err}");
+            match err {
+                cpal::StreamError::DeviceNotAvailable
+                | cpal::StreamError::BackendSpecific { .. } => {
+                    atomics.host_running.store(false, Ordering::Release);
+                }
+            }
+        };
+
+        match sample_format {
+            cpal::SampleFormat::F32 => device
+                .build_output_stream(
+                    config,
+                    move |data: &mut [f32], _| {
+                        if let Ok(mut guard) = proc_slot.try_lock() {
+                            if let Some(ref mut p) = *guard {
+                                p.process_block(data, ch);
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+            cpal::SampleFormat::I16 => {
+                let mut scratch = vec![0.0f32; 8192];
+                device
+                    .build_output_stream(
+                        config,
+                        move |data: &mut [i16], _| {
+                            if scratch.len() < data.len() {
+                                scratch.resize(data.len(), 0.0);
+                            }
+                            let slice = &mut scratch[..data.len()];
+                            if let Ok(mut guard) = proc_slot.try_lock() {
+                                if let Some(ref mut p) = *guard {
+                                    p.process_block(slice, ch);
+                                } else {
+                                    slice.fill(0.0);
+                                }
+                            } else {
+                                slice.fill(0.0);
+                            }
+                            for (dst, &src) in data.iter_mut().zip(slice.iter()) {
+                                let clamped = src.clamp(-1.0, 1.0);
+                                *dst = (clamped * i16::MAX as f32) as i16;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+            }
+            cpal::SampleFormat::U16 => {
+                let mut scratch = vec![0.0f32; 8192];
+                device
+                    .build_output_stream(
+                        config,
+                        move |data: &mut [u16], _| {
+                            if scratch.len() < data.len() {
+                                scratch.resize(data.len(), 0.0);
+                            }
+                            let slice = &mut scratch[..data.len()];
+                            if let Ok(mut guard) = proc_slot.try_lock() {
+                                if let Some(ref mut p) = *guard {
+                                    p.process_block(slice, ch);
+                                } else {
+                                    slice.fill(0.0);
+                                }
+                            } else {
+                                slice.fill(0.0);
+                            }
+                            for (dst, &src) in data.iter_mut().zip(slice.iter()) {
+                                let clamped = src.clamp(-1.0, 1.0);
+                                *dst = ((clamped * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+            }
+            other => Err(format!("unsupported cpal sample format: {other:?}")),
         }
     }
 
@@ -163,50 +288,137 @@ impl AudioEngine {
         proc_owned: AudioCallbackProcessor,
         chosen_rate: u32,
         atomics: Arc<SharedAtomics>,
+        pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
+        host_starting: Arc<AtomicBool>,
     ) -> Sender<()> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let _ = std::thread::Builder::new()
+        let proc_slot = Arc::new(Mutex::new(Some(proc_owned)));
+        let proc_slot_thread = proc_slot.clone();
+        let proc_slot_cleanup = proc_slot.clone();
+        let pending_cleanup = pending_host.clone();
+        let host_starting_cleanup = host_starting.clone();
+        let atomics_cleanup = atomics.clone();
+
+        let spawn_res = std::thread::Builder::new()
             .name("sanjevibe-cpal-host".into())
             .spawn(move || {
                 // Probe and open hardware audio strictly off the UI thread with panic isolation.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(device) = cpal::default_host().default_output_device() {
-                        if let Ok(default_cfg) = device.default_output_config() {
-                            let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
-                            preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
-                            let ch = (preferred_cfg.channels as usize).max(1);
-                            let proc_cell = std::cell::RefCell::new(proc_owned);
-                            if let Ok(stream) = device.build_output_stream(
-                                &preferred_cfg,
-                                move |data: &mut [f32], _| {
-                                    // Safety: cpal guarantees serialized callback execution on the audio thread
-                                    if let Ok(mut guard) = proc_cell.try_borrow_mut() {
-                                        guard.process_block(data, ch);
-                                    }
-                                },
-                                |err| {
-                                    tracing::warn!("cpal output stream error: {err}");
-                                },
-                                None,
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Some(device) = cpal::default_host().default_output_device() else {
+                        tracing::warn!("cpal init failed: no default output device");
+                        return;
+                    };
+                    let default_cfg = match device.default_output_config() {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            tracing::warn!("cpal init failed: default_output_config error: {err}");
+                            return;
+                        }
+                    };
+                    let sample_format = default_cfg.sample_format();
+                    let default_rate = default_cfg.sample_rate();
+                    let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
+                    preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
+
+                    let stream = match Self::build_typed_stream(
+                        &device,
+                        &preferred_cfg,
+                        sample_format,
+                        proc_slot_thread.clone(),
+                        atomics.clone(),
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::warn!(
+                                "cpal build_output_stream failed at {chosen_rate} Hz ({sample_format:?}): {err}; trying default rate {} Hz",
+                                default_rate.0
+                            );
+                            if default_rate.0 == chosen_rate {
+                                return;
+                            }
+                            let mut fallback_cfg = preferred_cfg;
+                            fallback_cfg.sample_rate = default_rate;
+                            match Self::build_typed_stream(
+                                &device,
+                                &fallback_cfg,
+                                sample_format,
+                                proc_slot_thread.clone(),
+                                atomics.clone(),
                             ) {
-                                if stream.play().is_ok() {
-                                    atomics.host_running.store(true, Ordering::Release);
-                                    let _ = stop_rx.recv();
-                                    atomics.host_running.store(false, Ordering::Release);
+                                Ok(s) => s,
+                                Err(err2) => {
+                                    tracing::warn!(
+                                        "cpal fallback build_output_stream failed at {} Hz ({sample_format:?}): {err2}",
+                                        default_rate.0
+                                    );
+                                    return;
                                 }
                             }
                         }
+                    };
+
+                    if let Err(err) = stream.play() {
+                        tracing::warn!("cpal stream.play() failed: {err}");
+                        drop(stream);
+                        return;
                     }
+                    atomics.host_running.store(true, Ordering::Release);
+                    let _ = stop_rx.recv();
+                    atomics.host_running.store(false, Ordering::Release);
+                    drop(stream);
                 }));
+
+                if res.is_err() {
+                    tracing::warn!("cpal host thread panicked during audio initialization");
+                }
+                atomics_cleanup.host_running.store(false, Ordering::Release);
+                // Keep pending_host retryable if stream init/play failed before shutdown.
+                if let Some(recovered) = proc_slot_cleanup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    *pending_cleanup.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((recovered, chosen_rate));
+                }
+                host_starting_cleanup.store(false, Ordering::Release);
             });
+
+        if let Err(err) = spawn_res {
+            tracing::warn!("failed to spawn cpal host thread: {err}");
+            if let Some(recovered) = proc_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                *pending_host.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((recovered, chosen_rate));
+            }
+            host_starting.store(false, Ordering::Release);
+        }
         stop_tx
     }
 
     fn ensure_host_started(&self) {
-        if let Some((proc_owned, chosen_rate)) = self.pending_host.lock().unwrap().take() {
-            let tx = Self::spawn_cpal_host(proc_owned, chosen_rate, self.atomics.clone());
-            *self.host_shutdown.lock().unwrap() = Some(tx);
+        if self.atomics.host_running.load(Ordering::Acquire) {
+            return;
         }
+        if self
+            .host_starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending = self.pending_host.lock().unwrap().take();
+        let Some((proc_owned, chosen_rate)) = pending else {
+            self.host_starting.store(false, Ordering::Release);
+            return;
+        };
+        let tx = Self::spawn_cpal_host(
+            proc_owned,
+            chosen_rate,
+            self.atomics.clone(),
+            self.pending_host.clone(),
+            self.host_starting.clone(),
+        );
+        *self.host_shutdown.lock().unwrap() = Some(tx);
     }
 
     pub fn underrun_count(&self) -> u64 {
@@ -226,6 +438,10 @@ impl AudioEngine {
         inner.rate_ease = None;
         inner.paused_at = None;
         self.atomics.automix_active.store(false, Ordering::Release);
+        self.atomics
+            .automix_progress_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
+        self.reset_manual_dj_locked(&mut inner);
 
         for idx in 0..2 {
             self.stop_deck_locked(&mut inner, idx);
@@ -233,7 +449,9 @@ impl AudioEngine {
 
         inner.active = 0;
         self.atomics.active_deck.store(0, Ordering::Release);
-        self.load_and_play_locked_with_cancel(&mut inner, 0, prepared, start_sec, true, 1.0, cancel);
+        self.load_and_play_locked_with_cancel(
+            &mut inner, 0, prepared, start_sec, true, 1.0, cancel,
+        );
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -248,6 +466,10 @@ impl AudioEngine {
         inner.rate_ease = None;
         inner.paused_at = None;
         self.atomics.automix_active.store(false, Ordering::Release);
+        self.atomics
+            .automix_progress_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
+        self.reset_manual_dj_locked(&mut inner);
 
         for idx in 0..2 {
             self.stop_deck_locked(&mut inner, idx);
@@ -343,9 +565,14 @@ impl AudioEngine {
         let epoch = inner.epochs[active];
         self.atomics.deck_playing[active].store(false, Ordering::Release);
         self.atomics.deck_flush_epoch[active].store(epoch, Ordering::Release);
+        self.atomics.deck_eof_reached[active].store(false, Ordering::Release);
+        self.atomics.deck_finished[active].store(false, Ordering::Release);
+        self.atomics.deck_open_failed[active].store(false, Ordering::Release);
+        self.atomics.deck_has_first_frame[active].store(false, Ordering::Release);
+        self.wait_briefly_for_flush_ack(active, epoch);
         inner.decks[active].segment_start_sec = clamped;
         inner.decks[active].base_frames_snapshot =
-            self.atomics.deck_frames_consumed[active].load(Ordering::Relaxed);
+            self.atomics.deck_frames_consumed[active].load(Ordering::Acquire);
 
         let _ = self.decoder_txs[active].send(DecoderCmd::Seek {
             start_sec: clamped,
@@ -370,20 +597,21 @@ impl AudioEngine {
     /// Manual skip to scheduled/incoming track immediately. Returns new song ID if already staged.
     pub fn cut_to_scheduled(&self) -> Option<String> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(ref tr) = inner.transition {
-            if !tr.swapped {
-                let incoming = 1 - inner.active;
-                let prev = inner.active;
-                inner.transition = None;
-                inner.rate_ease = None;
-                self.atomics.automix_active.store(false, Ordering::Release);
-                self.stop_deck_locked(&mut inner, prev);
-                inner.active = incoming;
-                self.atomics.active_deck.store(incoming as u8, Ordering::Release);
-                self.atomics.deck_tempo_rate_bits[incoming]
-                    .store(1.0_f32.to_bits(), Ordering::Release);
-                return inner.decks[incoming].song_id.clone();
-            }
+        if inner.transition.take().is_some() {
+            let incoming = 1 - inner.active;
+            let prev = inner.active;
+            inner.rate_ease = None;
+            self.atomics.automix_active.store(false, Ordering::Release);
+            self.atomics
+                .automix_progress_bits
+                .store(0.0_f32.to_bits(), Ordering::Release);
+            self.stop_deck_locked(&mut inner, prev);
+            inner.active = incoming;
+            self.atomics
+                .active_deck
+                .store(incoming as u8, Ordering::Release);
+            self.atomics.deck_tempo_rate_bits[incoming].store(1.0_f32.to_bits(), Ordering::Release);
+            return inner.decks[incoming].song_id.clone();
         }
         let sched = inner.scheduled.take()?;
         inner.transition = None;
@@ -397,7 +625,14 @@ impl AudioEngine {
         self.atomics
             .active_deck
             .store(next_deck as u8, Ordering::Release);
-        self.load_and_play_locked(&mut inner, next_deck, &sched.track, sched.plan.start_b, true, 1.0);
+        self.load_and_play_locked(
+            &mut inner,
+            next_deck,
+            &sched.track,
+            sched.plan.start_b,
+            true,
+            1.0,
+        );
         Some(sched.track.song_id)
     }
 
@@ -674,6 +909,29 @@ impl AudioEngine {
         compute_beat_pulse(pos, inner.decks[inner.active].analysis.as_ref())
     }
 
+    /// Reads playback status under a single mutex lock instead of 9+ separate acquisitions.
+    pub fn status_snapshot(&self) -> EngineStatusSnapshot {
+        let inner = self.inner.lock().unwrap();
+        let active = inner.active;
+        let position_sec = self.deck_position_locked(&inner, active);
+        let analysis = inner.decks[active].analysis.clone();
+        let beat_pulse = compute_beat_pulse(position_sec, analysis.as_ref());
+        EngineStatusSnapshot {
+            is_playing: self.is_playing_locked(&inner),
+            is_mixing: inner.transition.is_some(),
+            position_sec,
+            duration_sec: inner.decks[active].duration_sec,
+            analysis,
+            rms_amplitude: self.atomics.rms_amplitude(),
+            beat_pulse,
+            volume: f32::from_bits(self.atomics.master_volume_bits.load(Ordering::Relaxed)),
+            mixer_config: inner.mixer_config.clone(),
+            active_preset_id: inner.active_preset_id.clone(),
+            has_previous_normal_profile: inner.previous_normal_profile.is_some(),
+            underrun_count: self.atomics.underrun_count.load(Ordering::Relaxed),
+        }
+    }
+
     /// 60 Hz step driver: arms beat-accurate AutoMix transitions, updates equal-power + bass-swap
     /// progress, eases tempo ratio back to 1.0, and surfaces track-swap / track-finished events.
     pub fn step(&self) -> Vec<EngineTickEvent> {
@@ -684,10 +942,68 @@ impl AudioEngine {
         let active = inner.active;
         let incoming = 1 - active;
 
-        // 1. Check if active deck finished naturally
+        // 0. Check fatal decoder open/unrecoverable failure even when !host_running or duration <= 5s
+        if self.atomics.deck_playing[active].load(Ordering::Relaxed)
+            && self.atomics.deck_open_failed[active].load(Ordering::Acquire)
+        {
+            self.atomics.deck_open_failed[active].store(false, Ordering::Release);
+            if inner.transition.is_some()
+                && !self.atomics.deck_open_failed[incoming].load(Ordering::Acquire)
+            {
+                let tr = inner.transition.take().unwrap();
+                self.finish_transition_to_incoming_locked(
+                    &mut inner,
+                    active,
+                    incoming,
+                    tr,
+                    now,
+                    &mut events,
+                );
+                return events;
+            }
+            self.atomics.deck_playing[active].store(false, Ordering::Release);
+            if let Some(song_id) = inner.decks[active].song_id.clone() {
+                tracing::warn!(
+                    "Deck {active} open/decode failed for song={song_id} (host_running={}, dur={:.1}s)",
+                    self.atomics.host_running.load(Ordering::Relaxed),
+                    inner.decks[active].duration_sec
+                );
+                events.push(EngineTickEvent::DecodeFailed { song_id });
+                return events;
+            }
+        }
+
+        // 1. Check if active deck finished naturally or hit premature EOF mid-AutoMix
         if self.atomics.deck_playing[active].load(Ordering::Relaxed)
             && self.atomics.deck_finished[active].load(Ordering::Acquire)
         {
+            if let Some(tr) = inner.transition.take() {
+                if self.atomics.deck_open_failed[incoming].load(Ordering::Acquire)
+                    || (self.atomics.deck_finished[incoming].load(Ordering::Acquire)
+                        && !self.atomics.deck_has_first_frame[incoming].load(Ordering::Acquire))
+                {
+                    // Incoming failed too: abort transition and end cleanly.
+                    self.atomics.deck_playing[active].store(false, Ordering::Release);
+                    self.atomics.automix_active.store(false, Ordering::Release);
+                    self.atomics
+                        .automix_progress_bits
+                        .store(0.0_f32.to_bits(), Ordering::Release);
+                    self.stop_deck_locked(&mut inner, incoming);
+                    events.push(EngineTickEvent::MixingChanged(false));
+                    events.push(EngineTickEvent::Finished);
+                    return events;
+                }
+                self.finish_transition_to_incoming_locked(
+                    &mut inner,
+                    active,
+                    incoming,
+                    tr,
+                    now,
+                    &mut events,
+                );
+                return events;
+            }
+
             self.atomics.deck_playing[active].store(false, Ordering::Release);
             let consumed = self.atomics.deck_frames_consumed[active].load(Ordering::Relaxed);
             let base = inner.decks[active].base_frames_snapshot;
@@ -700,23 +1016,6 @@ impl AudioEngine {
                     );
                     events.push(EngineTickEvent::DecodeFailed { song_id });
                     return events;
-                }
-            }
-            if let Some(ref mut tr) = inner.transition {
-                if !tr.swapped {
-                    tr.swapped = true;
-                    inner.active = incoming;
-                    self.atomics
-                        .active_deck
-                        .store(incoming as u8, Ordering::Release);
-                    if let Some(id) = inner.decks[incoming].song_id.clone() {
-                        events.push(EngineTickEvent::Swapped { new_song_id: id });
-                    }
-                    return events;
-                } else {
-                    inner.transition = None;
-                    self.atomics.automix_active.store(false, Ordering::Release);
-                    events.push(EngineTickEvent::MixingChanged(false));
                 }
             }
             if inner.scheduled.is_none() {
@@ -778,60 +1077,107 @@ impl AudioEngine {
 
         // 3. Advance running transition progress & bass swap curve
         let mut finish_transition = false;
+        let mut abort_transition = false;
         let mut swapped_song: Option<String> = None;
         let mut ease_from: Option<f64> = None;
-        let incoming_song_id = inner.decks[1 - inner.active].song_id.clone();
+        let incoming_idx = 1 - inner.active;
+        let incoming_song_id = inner.decks[incoming_idx].song_id.clone();
 
-        if let Some(ref mut tr) = inner.transition {
-            let elapsed = now.duration_since(tr.started_at).as_secs_f64();
-            let p = if tr.plan.overlap > 0.0 {
-                (elapsed / tr.plan.overlap).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+        if inner.transition.is_some() {
+            let incoming_open_failed =
+                self.atomics.deck_open_failed[incoming_idx].load(Ordering::Acquire);
+            let incoming_finished =
+                self.atomics.deck_finished[incoming_idx].load(Ordering::Acquire);
+            let incoming_has_first_frame =
+                self.atomics.deck_has_first_frame[incoming_idx].load(Ordering::Acquire);
+            let incoming_decoded = self.atomics.deck_frames_consumed[incoming_idx]
+                .load(Ordering::Relaxed)
+                .saturating_sub(inner.decks[incoming_idx].base_frames_snapshot);
+            let incoming_dur = inner.decks[incoming_idx].duration_sec;
 
-            self.atomics
-                .automix_progress_bits
-                .store((p as f32).to_bits(), Ordering::Relaxed);
+            if incoming_open_failed
+                || (incoming_finished
+                    && (!incoming_has_first_frame
+                        || (incoming_decoded < (self.sample_rate as u64 / 4)
+                            && incoming_dur > 5.0)))
+            {
+                tracing::warn!(
+                    "Aborting AutoMix transition: incoming deck {incoming_idx} failed/stalled (open_failed={incoming_open_failed}, finished={incoming_finished}, has_first_frame={incoming_has_first_frame}, decoded_frames={incoming_decoded})"
+                );
+                abort_transition = true;
+            } else if !incoming_has_first_frame {
+                // Hold Deck A audible until incoming Deck B has pushed decoded frames.
+                if let Some(ref mut tr) = inner.transition {
+                    tr.started_at = now;
+                }
+                self.atomics
+                    .automix_progress_bits
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            } else if let Some(ref mut tr) = inner.transition {
+                let elapsed = now.duration_since(tr.started_at).as_secs_f64();
+                let p = if tr.plan.overlap > 0.0 {
+                    (elapsed / tr.plan.overlap).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
 
-            if p >= 0.5 && !tr.swapped {
-                tr.swapped = true;
-                swapped_song = incoming_song_id;
-            }
-            if p >= 1.0 {
-                finish_transition = true;
-                if (tr.plan.rate_b - 1.0).abs() > 1e-4 {
-                    ease_from = Some(tr.plan.rate_b);
+                self.atomics
+                    .automix_progress_bits
+                    .store((p as f32).to_bits(), Ordering::Relaxed);
+
+                if p >= 0.5 && !tr.swapped {
+                    tr.swapped = true;
+                    swapped_song = incoming_song_id;
+                }
+                if p >= 1.0 {
+                    finish_transition = true;
+                    if (tr.plan.rate_b - 1.0).abs() > 1e-4 {
+                        ease_from = Some(tr.plan.rate_b);
+                    }
                 }
             }
         }
 
-        if let Some(id) = swapped_song {
-            events.push(EngineTickEvent::Swapped { new_song_id: id });
-        }
-
-        if finish_transition {
-            let old_active = inner.active;
-            let new_active = 1 - old_active;
+        if abort_transition {
             self.atomics.automix_active.store(false, Ordering::Release);
-            self.stop_deck_locked(&mut inner, old_active);
-            inner.active = new_active;
             self.atomics
-                .active_deck
-                .store(new_active as u8, Ordering::Release);
+                .automix_progress_bits
+                .store(0.0_f32.to_bits(), Ordering::Release);
+            self.stop_deck_locked(&mut inner, incoming_idx);
             inner.transition = None;
-            if let Some(rate) = ease_from {
-                inner.rate_ease = Some(RateEase {
-                    from_rate: rate,
-                    started_at: now,
-                });
-            }
             events.push(EngineTickEvent::MixingChanged(false));
+        } else {
+            if let Some(id) = swapped_song {
+                events.push(EngineTickEvent::Swapped { new_song_id: id });
+            }
+
+            if finish_transition {
+                let old_active = inner.active;
+                let new_active = 1 - old_active;
+                self.atomics.automix_active.store(false, Ordering::Release);
+                self.atomics
+                    .automix_progress_bits
+                    .store(0.0_f32.to_bits(), Ordering::Release);
+                self.stop_deck_locked(&mut inner, old_active);
+                inner.active = new_active;
+                self.atomics
+                    .active_deck
+                    .store(new_active as u8, Ordering::Release);
+                inner.transition = None;
+                if let Some(rate) = ease_from {
+                    inner.rate_ease = Some(RateEase {
+                        from_rate: rate,
+                        started_at: now,
+                    });
+                }
+                events.push(EngineTickEvent::MixingChanged(false));
+            }
         }
 
         // 4. Ease tempo ratio smoothly back to 1.0 after beat-matched blend finishes
         if let Some(ref re) = inner.rate_ease {
-            let x = (now.duration_since(re.started_at).as_secs_f64() / RATE_EASE_SECONDS).clamp(0.0, 1.0);
+            let x = (now.duration_since(re.started_at).as_secs_f64() / RATE_EASE_SECONDS)
+                .clamp(0.0, 1.0);
             let cur_rate = re.from_rate + (1.0 - re.from_rate) * smoothstep(x);
             self.atomics.deck_tempo_rate_bits[inner.active]
                 .store((cur_rate as f32).to_bits(), Ordering::Relaxed);
@@ -843,12 +1189,71 @@ impl AudioEngine {
         events
     }
 
+    fn finish_transition_to_incoming_locked(
+        &self,
+        inner: &mut EngineInner,
+        active: usize,
+        incoming: usize,
+        tr: ActiveTransition,
+        now: Instant,
+        events: &mut Vec<EngineTickEvent>,
+    ) {
+        self.atomics.automix_active.store(false, Ordering::Release);
+        self.atomics
+            .automix_progress_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
+        self.stop_deck_locked(inner, active);
+        inner.active = incoming;
+        self.atomics
+            .active_deck
+            .store(incoming as u8, Ordering::Release);
+        if (tr.plan.rate_b - 1.0).abs() > 1e-4 {
+            inner.rate_ease = Some(RateEase {
+                from_rate: tr.plan.rate_b,
+                started_at: now,
+            });
+        } else {
+            self.atomics.deck_tempo_rate_bits[incoming].store(1.0_f32.to_bits(), Ordering::Release);
+        }
+        if !tr.swapped {
+            if let Some(id) = inner.decks[incoming].song_id.clone() {
+                events.push(EngineTickEvent::Swapped { new_song_id: id });
+            }
+        }
+        events.push(EngineTickEvent::MixingChanged(false));
+    }
+
+    fn reset_manual_dj_locked(&self, inner: &mut EngineInner) {
+        inner.dj_controls.manual_active = false;
+        inner.dj_controls.crossfade = 0.0;
+        inner.dj_controls.deck_a_gain = 1.0;
+        inner.dj_controls.deck_b_gain = 1.0;
+        self.atomics.write_dj_controls(&inner.dj_controls);
+    }
+
+    fn wait_briefly_for_flush_ack(&self, idx: usize, epoch: u64) {
+        if !self.atomics.host_running.load(Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..8 {
+            if self.atomics.deck_flushed_ack[idx].load(Ordering::Acquire) >= epoch
+                || self.atomics.deck_flush_epoch[idx].load(Ordering::Acquire) != epoch
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn is_playing_locked(&self, inner: &EngineInner) -> bool {
         self.atomics.deck_playing[inner.active].load(Ordering::Relaxed)
     }
 
     fn deck_position_locked(&self, inner: &EngineInner, idx: usize) -> f64 {
         let meta = &inner.decks[idx];
+        if meta.song_id.is_none() {
+            return 0.0;
+        }
         let consumed = self.atomics.deck_frames_consumed[idx].load(Ordering::Relaxed);
         let delta_frames = consumed.saturating_sub(meta.base_frames_snapshot);
         let pos = meta.segment_start_sec + (delta_frames as f64 / self.sample_rate as f64);
@@ -861,14 +1266,22 @@ impl AudioEngine {
 
     fn stop_deck_locked(&self, inner: &mut EngineInner, idx: usize) {
         self.atomics.deck_playing[idx].store(false, Ordering::Release);
+        if let Some(cancel) = inner.deck_cancels[idx].take() {
+            cancel.cancel();
+        }
         inner.epochs[idx] += 1;
         let epoch = inner.epochs[idx];
         self.atomics.deck_flush_epoch[idx].store(epoch, Ordering::Release);
         self.atomics.deck_eof_reached[idx].store(false, Ordering::Release);
         self.atomics.deck_finished[idx].store(false, Ordering::Release);
+        self.atomics.deck_open_failed[idx].store(false, Ordering::Release);
+        self.atomics.deck_has_first_frame[idx].store(false, Ordering::Release);
         self.atomics.deck_tempo_rate_bits[idx].store(1.0_f32.to_bits(), Ordering::Release);
         let _ = self.decoder_txs[idx].send(DecoderCmd::Stop { epoch });
-        inner.decks[idx] = DeckMeta::default();
+        inner.decks[idx] = DeckMeta {
+            base_frames_snapshot: self.atomics.deck_frames_consumed[idx].load(Ordering::Relaxed),
+            ..DeckMeta::default()
+        };
     }
 
     fn load_and_play_locked(
@@ -881,13 +1294,7 @@ impl AudioEngine {
         tempo_rate: f64,
     ) {
         self.load_and_play_locked_with_cancel(
-            inner,
-            idx,
-            prepared,
-            start_sec,
-            autoplay,
-            tempo_rate,
-            None,
+            inner, idx, prepared, start_sec, autoplay, tempo_rate, None,
         );
     }
 
@@ -904,18 +1311,23 @@ impl AudioEngine {
     ) {
         inner.epochs[idx] += 1;
         let epoch = inner.epochs[idx];
+        inner.deck_cancels[idx] = cancel.clone();
         self.atomics.deck_playing[idx].store(false, Ordering::Release);
         self.atomics.deck_flush_epoch[idx].store(epoch, Ordering::Release);
         self.atomics.deck_eof_reached[idx].store(false, Ordering::Release);
         self.atomics.deck_finished[idx].store(false, Ordering::Release);
+        self.atomics.deck_open_failed[idx].store(false, Ordering::Release);
+        self.atomics.deck_has_first_frame[idx].store(false, Ordering::Release);
         self.atomics.deck_tempo_rate_bits[idx]
             .store((tempo_rate as f32).to_bits(), Ordering::Release);
 
+        // Flush any in-flight callback consumption before snapshotting base_frames_snapshot.
+        self.wait_briefly_for_flush_ack(idx, epoch);
         inner.decks[idx] = DeckMeta {
             song_id: Some(prepared.song_id.clone()),
             analysis: Some(prepared.analysis.clone()),
             segment_start_sec: start_sec,
-            base_frames_snapshot: self.atomics.deck_frames_consumed[idx].load(Ordering::Relaxed),
+            base_frames_snapshot: self.atomics.deck_frames_consumed[idx].load(Ordering::Acquire),
             duration_sec: prepared.analysis.duration,
         };
 
@@ -948,5 +1360,226 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         let _ = self.decoder_txs[0].send(DecoderCmd::Shutdown);
         let _ = self.decoder_txs[1].send(DecoderCmd::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn mock_prepared(song_id: &str, duration: f64) -> PreparedAudio {
+        PreparedAudio {
+            song_id: song_id.to_string(),
+            audio_path: PathBuf::from(format!("/nonexistent/{song_id}.m4a")),
+            progressive: None,
+            analysis: TrackAnalysis {
+                duration,
+                bpm: 120.0,
+                beat_offset: 0.0,
+                confidence: 0.9,
+                leading_silence: 0.0,
+                audio_end: duration,
+                loudness_dbfs: Some(-10.0),
+            },
+        }
+    }
+
+    fn seed_deck_state(
+        engine: &AudioEngine,
+        idx: usize,
+        song_id: &str,
+        duration: f64,
+        playing: bool,
+    ) {
+        let mut inner = engine.inner.lock().unwrap();
+        inner.decks[idx] = DeckMeta {
+            song_id: Some(song_id.to_string()),
+            analysis: Some(mock_prepared(song_id, duration).analysis),
+            segment_start_sec: 0.0,
+            base_frames_snapshot: engine.atomics.deck_frames_consumed[idx].load(Ordering::Relaxed),
+            duration_sec: duration,
+        };
+        engine.atomics.deck_open_failed[idx].store(false, Ordering::Release);
+        engine.atomics.deck_finished[idx].store(false, Ordering::Release);
+        engine.atomics.deck_eof_reached[idx].store(false, Ordering::Release);
+        engine.atomics.deck_has_first_frame[idx].store(false, Ordering::Release);
+        engine.atomics.deck_playing[idx].store(playing, Ordering::Release);
+    }
+
+    #[test]
+    fn stop_resets_position_to_zero_after_frames_advance() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-a", 180.0, true);
+
+        engine.atomics.deck_frames_consumed[0].fetch_add(48_000 * 12, Ordering::Relaxed);
+        assert!((engine.current_position_sec() - 12.0).abs() < 1e-3);
+
+        engine.stop();
+        assert_eq!(engine.current_position_sec(), 0.0);
+
+        // Even if trailing frames arrive while stopped, position stays 0.0 when song_id is None.
+        engine.atomics.deck_frames_consumed[0].fetch_add(48_000 * 2, Ordering::Relaxed);
+        assert_eq!(engine.current_position_sec(), 0.0);
+
+        // Next track must not inherit prior consumed frames.
+        let track_b = mock_prepared("song-b", 180.0);
+        engine.start_track(&track_b, 0.0);
+        assert_eq!(engine.current_position_sec(), 0.0);
+    }
+
+    #[test]
+    fn stop_cancels_active_deck_cancel_token() {
+        let engine = AudioEngine::new_headless();
+        let cancel = crate::perf::CancelToken::new();
+        let track = mock_prepared("song-cancel", 120.0);
+        engine.start_track_with_cancel(&track, 0.0, Some(cancel.clone()));
+        assert!(!cancel.is_cancelled());
+
+        engine.stop();
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn deck_a_premature_eof_during_automix_keeps_incoming_active() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-a", 200.0, true);
+        seed_deck_state(&engine, 1, "song-b", 200.0, true);
+
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.transition = Some(ActiveTransition {
+                plan: TransitionPlan {
+                    mix_start_a: 180.0,
+                    overlap: 16.0,
+                    start_b: 0.0,
+                    rate_b: 1.04,
+                    beat_matched: true,
+                },
+                started_at: Instant::now() - Duration::from_secs(2), // p < 0.5
+                swapped: false,
+            });
+            engine.atomics.automix_active.store(true, Ordering::Release);
+            engine.atomics.deck_has_first_frame[1].store(true, Ordering::Release);
+            engine.atomics.deck_finished[0].store(true, Ordering::Release);
+        }
+
+        let events = engine.step();
+        assert!(events.iter().any(
+            |e| matches!(e, EngineTickEvent::Swapped { new_song_id } if new_song_id == "song-b")
+        ));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EngineTickEvent::MixingChanged(false))));
+        assert!(!engine.atomics.automix_active.load(Ordering::Acquire));
+        assert!(!engine.is_mixing());
+        assert_eq!(engine.atomics.active_deck.load(Ordering::Acquire), 1);
+        assert!(engine.is_playing());
+        assert!(engine.inner.lock().unwrap().rate_ease.is_some());
+    }
+
+    #[test]
+    fn manual_dj_crossfade_resets_on_start_track() {
+        let engine = AudioEngine::new_headless();
+        engine.set_dj_deck_controls(&DjDeckControls {
+            manual_active: true,
+            deck_a_gain: 0.25,
+            deck_b_gain: 0.75,
+            crossfade: 1.0,
+            bass_swap_hz: 220.0,
+            bass_swap_enabled: true,
+            tempo_nudge: 0.0,
+        });
+        assert!(engine.dj_deck_controls().manual_active);
+        assert_eq!(engine.dj_deck_controls().crossfade, 1.0);
+
+        let track = mock_prepared("song-fresh", 150.0);
+        engine.start_track(&track, 0.0);
+        let dj = engine.dj_deck_controls();
+        assert!(!dj.manual_active);
+        assert_eq!(dj.crossfade, 0.0);
+        assert_eq!(dj.deck_a_gain, 1.0);
+        assert_eq!(dj.deck_b_gain, 1.0);
+        let (_, atomic_dj) = engine.atomics.try_read_dj_controls().unwrap();
+        assert!(!atomic_dj.manual_active);
+        assert_eq!(atomic_dj.crossfade, 0.0);
+    }
+
+    #[test]
+    fn deck_open_failed_emits_decode_failed_without_host_or_duration() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-broken", 0.0, true);
+        // Simulate decoder setting deck_open_failed while host is headless and duration == 0.0.
+        engine.atomics.deck_open_failed[0].store(true, Ordering::Release);
+        assert!(!engine.atomics.host_running.load(Ordering::Acquire));
+        assert_eq!(engine.current_duration_sec(), 0.0);
+
+        let events = engine.step();
+        assert!(events.iter().any(
+            |e| matches!(e, EngineTickEvent::DecodeFailed { song_id } if song_id == "song-broken")
+        ));
+        assert!(!engine.is_playing());
+    }
+
+    #[test]
+    fn cut_to_scheduled_finalizes_transition_even_after_swapped() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-a", 200.0, true);
+        seed_deck_state(&engine, 1, "song-b", 200.0, true);
+
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.transition = Some(ActiveTransition {
+                plan: TransitionPlan {
+                    mix_start_a: 180.0,
+                    overlap: 16.0,
+                    start_b: 0.0,
+                    rate_b: 1.0,
+                    beat_matched: false,
+                },
+                started_at: Instant::now() - Duration::from_secs(10),
+                swapped: true,
+            });
+            engine.atomics.automix_active.store(true, Ordering::Release);
+        }
+
+        let swapped_id = engine.cut_to_scheduled();
+        assert_eq!(swapped_id.as_deref(), Some("song-b"));
+        assert!(!engine.is_mixing());
+        assert!(!engine.atomics.automix_active.load(Ordering::Acquire));
+        assert_eq!(engine.atomics.active_deck.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn incoming_deck_stall_aborts_transition_leaving_deck_a_active() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-a", 200.0, true);
+        seed_deck_state(&engine, 1, "song-b", 200.0, true);
+
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.transition = Some(ActiveTransition {
+                plan: TransitionPlan {
+                    mix_start_a: 180.0,
+                    overlap: 10.0,
+                    start_b: 0.0,
+                    rate_b: 1.0,
+                    beat_matched: false,
+                },
+                started_at: Instant::now() - Duration::from_secs(1),
+                swapped: false,
+            });
+            engine.atomics.automix_active.store(true, Ordering::Release);
+            engine.atomics.deck_finished[1].store(true, Ordering::Release);
+            engine.atomics.deck_has_first_frame[1].store(false, Ordering::Release);
+        }
+
+        let events = engine.step();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EngineTickEvent::MixingChanged(false))));
+        assert!(!engine.is_mixing());
+        assert_eq!(engine.atomics.active_deck.load(Ordering::Acquire), 0);
+        assert!(engine.is_playing());
     }
 }

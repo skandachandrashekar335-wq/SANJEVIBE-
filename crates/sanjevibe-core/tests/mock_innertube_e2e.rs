@@ -79,7 +79,10 @@ fn spawn_mock_innertube(
             let is_cont = body.get("continuation").is_some();
 
             let (status, resp_json) = if path.ends_with("/visitor_id") {
-                (200, json!({"responseContext": {"visitorData": "mock_vis_auth"}}))
+                (
+                    200,
+                    json!({"responseContext": {"visitorData": "mock_vis_auth"}}),
+                )
             } else if path.ends_with("/account/account_menu") {
                 if has_auth && has_cookie {
                     (
@@ -111,9 +114,25 @@ fn spawn_mock_innertube(
                     if let Some(code) = *home_status_override.lock().unwrap() {
                         (code, json!({"error": {"code": code}}))
                     } else if has_auth && has_cookie {
-                        (200, mock_shelf_json("Your Personalized Vibe", "p1", "Real User Track", "Fav Artist"))
+                        (
+                            200,
+                            mock_shelf_json(
+                                "Your Personalized Vibe",
+                                "p1",
+                                "Real User Track",
+                                "Fav Artist",
+                            ),
+                        )
                     } else {
-                        (200, mock_shelf_json("Christmas Hits", "g1", "Generic Holiday Song", "Holiday Choir"))
+                        (
+                            200,
+                            mock_shelf_json(
+                                "Christmas Hits",
+                                "g1",
+                                "Generic Holiday Song",
+                                "Holiday Choir",
+                            ),
+                        )
                     }
                 } else if browse_id == "VLLM" && !is_cont {
                     if has_auth && has_cookie {
@@ -146,16 +165,28 @@ fn spawn_mock_innertube(
                         (200, json!({}))
                     }
                 } else if is_cont && has_auth && has_cookie {
-                    (200, mock_shelf_json("Liked Page 2", "lk2", "User Favorite Two", "Star Artist"))
+                    (
+                        200,
+                        mock_shelf_json("Liked Page 2", "lk2", "User Favorite Two", "Star Artist"),
+                    )
                 } else if browse_id == "FEmusic_history" && has_auth && has_cookie {
-                    (200, mock_shelf_json("History", "h1", "Recent History Track", "History Artist"))
+                    (
+                        200,
+                        mock_shelf_json("History", "h1", "Recent History Track", "History Artist"),
+                    )
                 } else if browse_id == "FEmusic_liked_playlists" && has_auth && has_cookie {
-                    (200, mock_shelf_json("Playlists", "pl1", "Saved Mix Track", "Playlist Artist"))
+                    (
+                        200,
+                        mock_shelf_json("Playlists", "pl1", "Saved Mix Track", "Playlist Artist"),
+                    )
                 } else {
                     (200, json!({}))
                 }
             } else if path.ends_with("/next") {
-                let pl = body.get("playlistId").and_then(|v| v.as_str()).unwrap_or("");
+                let pl = body
+                    .get("playlistId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 if pl == "RDMM" && has_auth && has_cookie {
                     (
                         200,
@@ -179,7 +210,10 @@ fn spawn_mock_innertube(
                         }),
                     )
                 } else {
-                    (200, mock_shelf_json("Up Next", "rd1", "Fresh Discovery Song", "New Discovery"))
+                    (
+                        200,
+                        mock_shelf_json("Up Next", "rd1", "Fresh Discovery Song", "New Discovery"),
+                    )
                 }
             } else {
                 (200, json!({}))
@@ -241,13 +275,18 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
 
     let dir = tempfile::tempdir().expect("tempdir");
     let core = SanjeVibeCore::new_headless(dir.path()).expect("core");
-    core.innertube.set_api_base_url_for_tests(Some(base_url.clone())).await;
+    core.innertube
+        .set_api_base_url_for_tests(Some(base_url.clone()))
+        .await;
 
     // 1. Cold start Guest Home works cleanly
     let guest_payload = core.sync_home_taste().await.expect("guest sync");
     assert_eq!(guest_payload.account_scope, "guest");
     assert!(!guest_payload.diagnostics.session_valid);
-    assert!(guest_payload.sections.iter().any(|s| s.title == "Christmas Hits"));
+    assert!(guest_payload
+        .sections
+        .iter()
+        .any(|s| s.title == "Christmas Hits"));
     let guest_epoch = guest_payload.epoch;
 
     // 2. Login Account A -> epoch advances, guest purged, WEB_REMIX + SAPISIDHASH sent, continuation fetched
@@ -265,16 +304,39 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
     assert_eq!(payload_a.diagnostics.liked_songs_count, 2); // page 1 + continuation page 2!
     assert_eq!(payload_a.diagnostics.history_count, 1);
     assert_eq!(payload_a.diagnostics.rdmm_count, 1);
-    assert!(payload_a.explore_shelves.iter().any(|s| s.title == "Your YouTube My Mix (RDMM)"));
-    let titles_a: Vec<&str> = payload_a.sections.iter().map(|s| s.title.as_str()).collect();
-    assert!(titles_a.contains(&"Your YouTube My Mix (RDMM)"), "titles={titles_a:?}");
-    assert!(titles_a.contains(&"Made for Your Vibe"), "titles={titles_a:?}");
-    assert!(titles_a.contains(&"Your Liked Songs & Favorites"), "titles={titles_a:?}");
-    assert!(!titles_a.contains(&"Christmas Hits"), "guest shelf leaked! {titles_a:?}");
+    assert!(payload_a
+        .explore_shelves
+        .iter()
+        .any(|s| s.title == "Your YouTube My Mix (RDMM)"));
+    let titles_a: Vec<&str> = payload_a
+        .sections
+        .iter()
+        .map(|s| s.title.as_str())
+        .collect();
+    assert!(
+        titles_a.contains(&"Your YouTube My Mix (RDMM)"),
+        "titles={titles_a:?}"
+    );
+    assert!(
+        titles_a.contains(&"Made for Your Vibe"),
+        "titles={titles_a:?}"
+    );
+    assert!(
+        titles_a.contains(&"Your Liked Songs & Favorites"),
+        "titles={titles_a:?}"
+    );
+    assert!(
+        !titles_a.contains(&"Christmas Hits"),
+        "guest shelf leaked! {titles_a:?}"
+    );
 
     // Verify SAPISIDHASH + Cookie + X-Goog-AuthUser actually arrived on mock server
     let recorded = reqs.lock().unwrap().clone();
-    assert!(recorded.iter().any(|r| r.path.ends_with("/browse") && r.has_auth && r.has_cookie && r.has_auth_user && r.client_name == "67"));
+    assert!(recorded.iter().any(|r| r.path.ends_with("/browse")
+        && r.has_auth
+        && r.has_cookie
+        && r.has_auth_user
+        && r.client_name == "67"));
     // Verify stream client remains VISIONOS untouched
     assert_eq!(VISIONOS.client_name, "VISIONOS");
 
@@ -282,8 +344,14 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
     *home_override.lock().unwrap() = Some(401);
     let resilient = core.sync_home_taste().await.expect("resilient sync");
     assert!(resilient.diagnostics.session_valid);
-    assert!(!resilient.sections.iter().any(|s| s.title == "Christmas Hits"));
-    assert!(resilient.sections.iter().any(|s| s.title == "Your Liked Songs & Favorites"));
+    assert!(!resilient
+        .sections
+        .iter()
+        .any(|s| s.title == "Christmas Hits"));
+    assert!(resilient
+        .sections
+        .iter()
+        .any(|s| s.title == "Your Liked Songs & Favorites"));
     *home_override.lock().unwrap() = None;
 
     // 4. Vibe pivot + dislike suppression + restart persistence
@@ -302,8 +370,24 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
         thumbnail: None,
         duration: 180,
     };
-    core.cache.db.record_taste_event(&TasteEvent::new(&cluster_b, TasteSignalKind::CompleteHigh, None, now + 10)).unwrap();
-    core.cache.db.record_taste_event(&TasteEvent::new(&disliked, TasteSignalKind::Dislike, None, now + 20)).unwrap();
+    core.cache
+        .db
+        .record_taste_event(&TasteEvent::new(
+            &cluster_b,
+            TasteSignalKind::CompleteHigh,
+            None,
+            now + 10,
+        ))
+        .unwrap();
+    core.cache
+        .db
+        .record_taste_event(&TasteEvent::new(
+            &disliked,
+            TasteSignalKind::Dislike,
+            None,
+            now + 20,
+        ))
+        .unwrap();
 
     // Restart core against same SQLite dir
     drop(core);
@@ -311,7 +395,10 @@ async fn end_to_end_guest_login_continuation_pivot_401_resilience_and_account_is
     let events = core2.cache.db.list_taste_events(MAX_TASTE_EVENTS).unwrap();
     let snap = compute_adaptive_snapshot(&events, now + 30);
     assert!(snap.hard_blocked_ids.contains("lk1"));
-    assert_eq!(snap.dominant_seed.as_ref().map(|s| s.id.as_str()), Some("b1"));
+    assert_eq!(
+        snap.dominant_seed.as_ref().map(|s| s.id.as_str()),
+        Some("b1")
+    );
 
     // 5. Account scope isolation between Account A and Account B
     let auth_a = LocalAuthState {
@@ -344,5 +431,9 @@ async fn reset_during_guest_fetch_cannot_repopulate_the_old_feed() {
     let epoch = core.current_home_epoch().await;
     core.reset_taste_profile().await.unwrap();
     assert!(core.current_home_epoch().await > epoch);
-    assert!(pending.await.unwrap_err().to_string().contains("superseded"));
+    assert!(pending
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("superseded"));
 }

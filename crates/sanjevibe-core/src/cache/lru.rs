@@ -65,6 +65,23 @@ pub struct CacheLru {
     limit_bytes: u64,
 }
 
+fn safe_component(song_id: &str) -> String {
+    if let Ok(ok) = sanitize_video_id(song_id) {
+        return ok;
+    }
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(song_id.as_bytes());
+    let d = h.finalize();
+    let mut out = String::from("bad_");
+    for b in &d[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+const STALE_PART_MAX_AGE_SECS: u64 = 10 * 60;
+
 impl CacheLru {
     pub fn new(cache_root: impl AsRef<Path>, limit_bytes: u64) -> Result<Self> {
         let dir = cache_root.as_ref().join("audio");
@@ -81,27 +98,39 @@ impl CacheLru {
     }
 
     pub fn audio_path(&self, song_id: &str) -> PathBuf {
-        self.dir.join(format!("{song_id}.m4a"))
+        let safe = safe_component(song_id);
+        self.dir.join(format!("{safe}.m4a"))
     }
 
     pub fn aac_audio_path(&self, song_id: &str) -> PathBuf {
-        self.dir.join(format!("{song_id}.aac"))
+        let safe = safe_component(song_id);
+        self.dir.join(format!("{safe}.aac"))
     }
 
     pub fn existing_audio_path(&self, song_id: &str) -> Option<PathBuf> {
+        if sanitize_video_id(song_id).is_err() {
+            return None;
+        }
         let m4a = self.audio_path(song_id);
-        if m4a.exists() {
+        if std::fs::metadata(&m4a)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
             return Some(m4a);
         }
         let aac = self.aac_audio_path(song_id);
-        if aac.exists() {
+        if std::fs::metadata(&aac)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
             return Some(aac);
         }
         None
     }
 
     pub fn analysis_path(&self, song_id: &str) -> PathBuf {
-        self.dir.join(format!("{song_id}.analysis.json"))
+        let safe = safe_component(song_id);
+        self.dir.join(format!("{safe}.analysis.json"))
     }
 
     /// Touches an existing cached audio file's mtime so LRU recognizes it as recently accessed.
@@ -113,13 +142,37 @@ impl CacheLru {
         }
     }
 
-    /// Scans the audio cache directory and removes least-recently-used entries above `limit_bytes`.
+    /// Scans the audio cache directory, sweeps stale unpinned `.part` files older than 10 minutes,
+    /// and removes least-recently-used entries above `limit_bytes`.
     pub fn enforce_limit(&self, pinned_ids: &HashSet<String>) -> Result<usize> {
         let mut entries = Vec::new();
+        let now = SystemTime::now();
         for dir_entry in std::fs::read_dir(&self.dir)? {
             let Ok(dir_entry) = dir_entry else { continue };
             let path = dir_entry.path();
-            if !matches!(path.extension().and_then(|e| e.to_str()), Some("m4a" | "aac")) {
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("part") {
+                let song_prefix = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|n| n.split('.').next())
+                    .unwrap_or("");
+                if !pinned_ids.contains(song_prefix) {
+                    if let Ok(meta) = dir_entry.metadata() {
+                        let age_secs = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| now.duration_since(t).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if age_secs > STALE_PART_MAX_AGE_SECS {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !matches!(ext, Some("m4a" | "aac")) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

@@ -25,6 +25,52 @@ use tokio::sync::Mutex;
 
 const PLAYBACK_DEADLINE_SECS: u64 = 18;
 
+static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_part_path(dest: &Path, generation: u64, request_id: u64) -> PathBuf {
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+    dest.with_file_name(format!("{stem}.{generation}.{request_id}.{seq}.part"))
+}
+
+struct InflightGuard {
+    map: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+    done: bool,
+}
+
+impl InflightGuard {
+    async fn finish(mut self) {
+        self.done = true;
+        self.map.lock().await.remove(&self.key);
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut map) = self.map.try_lock() {
+                map.remove(&self.key);
+                self.notify.notify_waiters();
+            } else {
+                let map = self.map.clone();
+                let key = self.key.clone();
+                let notify = self.notify.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        map.lock().await.remove(&key);
+                        notify.notify_waiters();
+                    });
+                } else {
+                    notify.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PrefetchPolicy {
     BoundedPrebuffer { budget_bytes: u64 },
@@ -77,18 +123,27 @@ pub struct CacheManager {
     pub db: Arc<LibraryDb>,
     pub lru: CacheLru,
     http: reqwest::Client,
-    inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
+    inflight: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
     prefetch_slot: Mutex<Option<PrefetchEntry>>,
 }
 
 impl CacheManager {
     pub fn new(data_dir: impl AsRef<Path>, cache_limit_bytes: u64) -> Result<Self> {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5
+                || !downloader::is_allowed_media_url(attempt.url().as_str())
+            {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(16))
+            .connect_timeout(std::time::Duration::from_secs(6))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(6)
             .tcp_nodelay(true)
+            .redirect(redirect_policy)
             .build()?;
         Self::with_http(data_dir, cache_limit_bytes, http)
     }
@@ -108,7 +163,7 @@ impl CacheManager {
             db,
             lru,
             http,
-            inflight: Mutex::new(std::collections::HashMap::new()),
+            inflight: Arc::new(Mutex::new(std::collections::HashMap::new())),
             prefetch_slot: Mutex::new(None),
         })
     }
@@ -256,6 +311,8 @@ impl CacheManager {
                     });
                 }
                 if !existing_buf.is_failed() && entry.bytes_fetched > 0 {
+                    // Swap any older/cancelled token from prefetch with the active track's fresh token.
+                    existing_buf.set_cancel(cancel.clone());
                     let http_bg = self.http.clone();
                     let buf_bg = existing_buf.clone();
                     let cancel_bg = cancel.clone();
@@ -264,6 +321,9 @@ impl CacheManager {
                     let ua_bg = entry.stream.user_agent;
                     let origin_bg = entry.stream.origin;
                     let start_off = entry.bytes_fetched;
+                    let pinned_bg = pinned_ids.clone();
+                    let lru_dir = self.lru.dir().to_path_buf();
+                    let lru_limit = self.lru.limit_bytes();
                     tokio::spawn(async move {
                         let res = download_progressive_with_headers(
                             &http_bg,
@@ -277,8 +337,13 @@ impl CacheManager {
                             None,
                         )
                         .await;
-                        if let Err(e) = res {
-                            buf_bg.mark_failed(e.to_string());
+                        match res {
+                            Ok(_) => {
+                                let _ =
+                                    CacheLru::new(lru_dir.parent().unwrap_or(&lru_dir), lru_limit)
+                                        .and_then(|c| c.enforce_limit(&pinned_bg));
+                            }
+                            Err(e) => buf_bg.mark_failed(e.to_string()),
                         }
                     });
                     if let Some(ref m) = metrics {
@@ -307,13 +372,16 @@ impl CacheManager {
             } else {
                 m4a_dest
             };
-            let part = dest.with_extension("part");
+            let part = unique_part_path(&dest, generation, request_id);
             let buf = ProgressiveBuffer::new(part, dest.clone(), cancel.clone());
             let http_bg = self.http.clone();
             let buf_bg = buf.clone();
             let cancel_bg = cancel.clone();
             let metrics_bg = metrics.clone();
             let stream_bg = entry.stream.clone();
+            let pinned_bg = pinned_ids.clone();
+            let lru_dir = self.lru.dir().to_path_buf();
+            let lru_limit = self.lru.limit_bytes();
             tokio::spawn(async move {
                 let res = if !stream_bg.url.is_empty() {
                     download_progressive_with_headers(
@@ -342,8 +410,12 @@ impl CacheManager {
                 } else {
                     Err(CoreError::NotFound("prefetched stream missing URL".into()))
                 };
-                if let Err(e) = res {
-                    buf_bg.mark_failed(e.to_string());
+                match res {
+                    Ok(_) => {
+                        let _ = CacheLru::new(lru_dir.parent().unwrap_or(&lru_dir), lru_limit)
+                            .and_then(|c| c.enforce_limit(&pinned_bg));
+                    }
+                    Err(e) => buf_bg.mark_failed(e.to_string()),
                 }
             });
             let init_target = adaptive_initial_buffer_bytes(1_500_000.0, false);
@@ -352,7 +424,9 @@ impl CacheManager {
                 buf.wait_for_bytes(init_target),
             )
             .await
-            .map_err(|_| CoreError::InvalidState("Timed out waiting for initial audio buffer".into()))?
+            .map_err(|_| {
+                CoreError::InvalidState("Timed out waiting for initial audio buffer".into())
+            })?
             .map_err(CoreError::InvalidState)?;
             let init_buf_ms = timer.lap_ms();
             if let Some(ref m) = metrics {
@@ -384,7 +458,8 @@ impl CacheManager {
         }
         let m4a_dest = self.lru.audio_path(&song.id);
         let aac_dest = self.lru.aac_audio_path(&song.id);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS);
         let mut excluded: Vec<&'static str> = Vec::new();
         let mut remembered_hls: Option<(String, &'static str)> = None;
         let mut last_err: Option<CoreError> = None;
@@ -416,7 +491,9 @@ impl CacheManager {
                     break;
                 }
                 Err(_) => {
-                    last_err = Some(CoreError::InvalidState("Stream resolution timed out".into()));
+                    last_err = Some(CoreError::InvalidState(
+                        "Stream resolution timed out".into(),
+                    ));
                     break;
                 }
             };
@@ -424,7 +501,7 @@ impl CacheManager {
                 remembered_hls = Some((hls.clone(), resolved.user_agent));
             }
 
-            let part = m4a_dest.with_extension("part");
+            let part = unique_part_path(&m4a_dest, generation, request_id);
             let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
             let http_bg = self.http.clone();
             let buf_bg = buf.clone();
@@ -437,7 +514,6 @@ impl CacheManager {
             let pinned_bg = pinned_ids.clone();
             let lru_dir = self.lru.dir().to_path_buf();
             let lru_limit = self.lru.limit_bytes();
-            let hls_bg = remembered_hls.clone();
 
             tokio::spawn(async move {
                 let res = download_progressive_with_headers(
@@ -457,32 +533,16 @@ impl CacheManager {
                         let _ = CacheLru::new(lru_dir.parent().unwrap_or(&lru_dir), lru_limit)
                             .and_then(|c| c.enforce_limit(&pinned_bg));
                     }
-                    Err(CoreError::Http { status: 403, .. }) if !cancel_bg.is_cancelled() => {
-                        if let Some((hls_url, hls_ua)) = hls_bg {
-                            if let Some(ref m) = metrics_bg {
-                                m.recovery_attempts.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let _ = std::fs::remove_file(buf_bg.part_path());
-                            if let Err(e) = download_hls_progressive(
-                                &http_bg,
-                                &hls_url,
-                                hls_ua,
-                                None,
-                                buf_bg.clone(),
-                                cancel_bg,
-                                metrics_bg.as_deref(),
-                            )
-                            .await
-                            {
-                                buf_bg.mark_failed(e.to_string());
-                            }
-                        } else {
-                            buf_bg.mark_failed("stream rejected (HTTP 403)".into());
-                        }
+                    Err(CoreError::Http { status: 403, .. }) => {
+                        // Do NOT delete the open `.part` file or write ADTS AAC into `.m4a`;
+                        // fail cleanly so client rotation or the dedicated `.aac` HLS buffer runs.
+                        buf_bg.mark_failed("stream rejected (HTTP 403)".into());
                     }
                     Err(e) => {
                         if !cancel_bg.is_cancelled() {
-                            tracing::warn!("Progressive download failed for song={song_id_bg}: {e}");
+                            tracing::warn!(
+                                "Progressive download failed for song={song_id_bg}: {e}"
+                            );
                         }
                         buf_bg.mark_failed(e.to_string());
                     }
@@ -542,25 +602,35 @@ impl CacheManager {
         if let Some((hls_url, hls_ua)) = match remembered_hls {
             Some(pair) => Some(pair),
             None => {
-                if !cancel.is_cancelled() {
-                    innertube
-                        .resolve_hls_stream(&song.id)
+                let rem_resolve = deadline.saturating_duration_since(std::time::Instant::now());
+                if !cancel.is_cancelled() && !rem_resolve.is_zero() {
+                    tokio::time::timeout(rem_resolve, innertube.resolve_hls_stream(&song.id))
                         .await
                         .ok()
+                        .and_then(std::result::Result::ok)
                         .and_then(|r| r.hls_manifest_url.map(|u| (u, r.user_agent)))
                 } else {
                     None
                 }
             }
         } {
-            let part = aac_dest.with_extension("part");
+            let rem_wait = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem_wait.is_zero() {
+                return Err(CoreError::InvalidState(
+                    "Playback deadline expired before HLS fallback".into(),
+                ));
+            }
+            let part = unique_part_path(&aac_dest, generation, request_id);
             let buf = ProgressiveBuffer::new(part, aac_dest.clone(), cancel.clone());
             let http_bg = self.http.clone();
             let buf_bg = buf.clone();
             let cancel_bg = cancel.clone();
             let metrics_bg = metrics.clone();
+            let pinned_bg = pinned_ids.clone();
+            let lru_dir = self.lru.dir().to_path_buf();
+            let lru_limit = self.lru.limit_bytes();
             tokio::spawn(async move {
-                if let Err(e) = download_hls_progressive(
+                match download_hls_progressive(
                     &http_bg,
                     &hls_url,
                     hls_ua,
@@ -571,12 +641,13 @@ impl CacheManager {
                 )
                 .await
                 {
-                    buf_bg.mark_failed(e.to_string());
+                    Ok(_) => {
+                        let _ = CacheLru::new(lru_dir.parent().unwrap_or(&lru_dir), lru_limit)
+                            .and_then(|c| c.enforce_limit(&pinned_bg));
+                    }
+                    Err(e) => buf_bg.mark_failed(e.to_string()),
                 }
             });
-            let rem_wait = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .max(std::time::Duration::from_secs(4));
             tokio::time::timeout(rem_wait, buf.wait_for_bytes(64 * 1024))
                 .await
                 .map_err(|_| CoreError::InvalidState("HLS initial buffer timed out".into()))?
@@ -664,7 +735,7 @@ impl CacheManager {
                 Ok(true)
             }
             PrefetchPolicy::BoundedPrebuffer { budget_bytes } => {
-                let part = m4a_dest.with_extension("part");
+                let part = unique_part_path(&m4a_dest, 0, 0);
                 let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
                 let bytes = match download_progressive_with_headers(
                     &self.http,
@@ -748,37 +819,59 @@ impl CacheManager {
                 is_cold = false;
                 p
             } else {
-                let notify = {
+                let lead_notify = {
                     let mut map = self.inflight.lock().await;
                     if let Some(existing) = map.get(&song.id) {
-                        Some(existing.clone())
-                    } else {
-                        map.insert(song.id.clone(), Arc::new(tokio::sync::Notify::new()));
-                        None
+                        let notified = existing.clone().notified_owned();
+                        drop(map);
+                        notified.await;
+                        return self
+                            .lru
+                            .existing_audio_path(&song.id)
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!(
+                                    "Audio download did not complete for {}",
+                                    song.id
+                                ))
+                            })
+                            .map(|p| {
+                                self.lru.touch(&song.id);
+                                let _ = self.lru.enforce_limit(pinned_ids);
+                                PreparedAudio {
+                                    song_id: song.id.clone(),
+                                    audio_path: p,
+                                    analysis: TrackAnalysis {
+                                        duration: song.duration as f64,
+                                        bpm: 120.0,
+                                        beat_offset: 0.0,
+                                        confidence: 0.0,
+                                        leading_silence: 0.0,
+                                        audio_end: song.duration as f64,
+                                        loudness_dbfs: None,
+                                    },
+                                    progressive: None,
+                                }
+                            });
                     }
+                    let n = Arc::new(tokio::sync::Notify::new());
+                    map.insert(song.id.clone(), n.clone());
+                    n
                 };
-                if let Some(waiter) = notify {
-                    waiter.notified().await;
-                    self.lru
-                        .existing_audio_path(&song.id)
-                        .ok_or_else(|| CoreError::NotFound(format!("Audio download did not complete for {}", song.id)))?
-                } else {
-                    let m4a_dest = self.lru.audio_path(&song.id);
-                    let aac_dest = self.lru.aac_audio_path(&song.id);
-                    let res = self
-                        .download_with_client_fallback_progress(
-                            &song.id,
-                            innertube,
-                            &m4a_dest,
-                            &aac_dest,
-                            None,
-                        )
-                        .await;
-                    if let Some(n) = self.inflight.lock().await.remove(&song.id) {
-                        n.notify_waiters();
-                    }
-                    res?
-                }
+                let guard = InflightGuard {
+                    map: self.inflight.clone(),
+                    key: song.id.clone(),
+                    notify: lead_notify,
+                    done: false,
+                };
+                let m4a_dest = self.lru.audio_path(&song.id);
+                let aac_dest = self.lru.aac_audio_path(&song.id);
+                let res = self
+                    .download_with_client_fallback_progress(
+                        &song.id, innertube, &m4a_dest, &aac_dest, None,
+                    )
+                    .await;
+                guard.finish().await;
+                res?
             };
             self.lru.touch(&song.id);
             let _ = self.lru.enforce_limit(pinned_ids);
@@ -883,37 +976,40 @@ impl CacheManager {
                 p
             } else {
                 // Coalesce concurrent downloads for the same song
-                let notify = {
+                let maybe_wait = {
                     let mut map = self.inflight.lock().await;
                     if let Some(existing) = map.get(&song.id) {
-                        Some(existing.clone())
+                        Ok(existing.clone().notified_owned())
                     } else {
-                        map.insert(song.id.clone(), Arc::new(tokio::sync::Notify::new()));
-                        None
+                        let n = Arc::new(tokio::sync::Notify::new());
+                        map.insert(song.id.clone(), n.clone());
+                        Err(n)
                     }
                 };
-                if let Some(waiter) = notify {
-                    waiter.notified().await;
-                    self.lru
-                        .existing_audio_path(&song.id)
-                        .unwrap_or_else(|| self.lru.audio_path(&song.id))
-                } else {
-                    let m4a_dest = self.lru.audio_path(&song.id);
-                    let aac_dest = self.lru.aac_audio_path(&song.id);
-                    let res = self
-                        .download_with_client_fallback_progress(
-                            &song.id,
-                            innertube,
-                            &m4a_dest,
-                            &aac_dest,
-                            None,
-                        )
-                        .await;
-
-                    if let Some(n) = self.inflight.lock().await.remove(&song.id) {
-                        n.notify_waiters();
+                match maybe_wait {
+                    Ok(notified) => {
+                        notified.await;
+                        self.lru
+                            .existing_audio_path(&song.id)
+                            .unwrap_or_else(|| self.lru.audio_path(&song.id))
                     }
-                    res?
+                    Err(lead_notify) => {
+                        let guard = InflightGuard {
+                            map: self.inflight.clone(),
+                            key: song.id.clone(),
+                            notify: lead_notify,
+                            done: false,
+                        };
+                        let m4a_dest = self.lru.audio_path(&song.id);
+                        let aac_dest = self.lru.aac_audio_path(&song.id);
+                        let res = self
+                            .download_with_client_fallback_progress(
+                                &song.id, innertube, &m4a_dest, &aac_dest, None,
+                            )
+                            .await;
+                        guard.finish().await;
+                        res?
+                    }
                 }
             };
             self.lru.touch(&song.id);
@@ -1086,11 +1182,7 @@ impl CacheManager {
             });
             match self
                 .download_with_client_fallback_progress(
-                    &song.id,
-                    innertube,
-                    &m4a_dest,
-                    &aac_dest,
-                    prog_cb,
+                    &song.id, innertube, &m4a_dest, &aac_dest, prog_cb,
                 )
                 .await
             {
@@ -1209,7 +1301,10 @@ impl CacheManager {
             .await
             {
                 Ok(()) => return Ok(m4a_dest.to_path_buf()),
-                Err(CoreError::Http { status: 403, message }) => {
+                Err(CoreError::Http {
+                    status: 403,
+                    message,
+                }) => {
                     tracing::warn!(
                         "HTTP 403 downloading song={song_id} via client={}: {message}; invalidating and trying next client",
                         resolved.client_name

@@ -55,6 +55,7 @@ import {
 import {
   getLatestTelemetry,
   publishPlaybackTelemetry,
+  resetPlaybackTelemetry,
 } from "./lib/playback-store";
 import { mergeTastePreferences } from "./lib/taste-sync";
 import {
@@ -86,6 +87,12 @@ import {
 } from "./lib/sanjevibe-api";
 
 import { isCoarsePlaybackChanged } from "./lib/playback-change";
+
+const EMPTY_SECTIONS: BrowseSection[] = [];
+
+function formatErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 const INITIAL_PLAYBACK: PlaybackStateEvent = {
   track: null,
@@ -177,6 +184,9 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const authCancelRef = useRef(0);
   const playbackGenRef = useRef(0);
+  const playbackSeqRef = useRef(0);
+  const playbackEpochRef = useRef("");
+  const playReqIdRef = useRef(0);
   const homeEpochRef = useRef(0);
   const lastResumeSyncMsRef = useRef(0);
   const lastResumeSessionValidRef = useRef<boolean | null>(null);
@@ -259,31 +269,46 @@ export default function App() {
         return;
       }
       if (!isTauriRuntime()) return;
+      const reportShortcutError = (action: string) => (err: unknown) => {
+        setStatusMessage(`Could not ${action}: ${formatErrorMessage(err)}`);
+      };
       if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        void sanjeVibeApi.togglePlayPause().then((snap) => {
-          publishPlaybackTelemetry(snap);
-          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
-        });
+        void sanjeVibeApi
+          .togglePlayPause()
+          .then((snap) => {
+            publishPlaybackTelemetry(snap);
+            setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+          })
+          .catch(reportShortcutError("toggle playback"));
       } else if (e.key === "ArrowLeft" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        void sanjeVibeApi.previousTrack().then((snap) => {
-          publishPlaybackTelemetry(snap);
-          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
-        });
+        void sanjeVibeApi
+          .previousTrack()
+          .then((snap) => {
+            publishPlaybackTelemetry(snap);
+            setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+          })
+          .catch(reportShortcutError("skip to previous track"));
       } else if (e.key === "ArrowRight" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        void sanjeVibeApi.nextTrack().then((snap) => {
-          publishPlaybackTelemetry(snap);
-          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
-        });
+        void sanjeVibeApi
+          .nextTrack()
+          .then((snap) => {
+            publishPlaybackTelemetry(snap);
+            setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+          })
+          .catch(reportShortcutError("skip to next track"));
       } else if (e.key === "ArrowLeft" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         const cur = getLatestTelemetry().positionSec;
-        void sanjeVibeApi.seekTo(Math.max(0, cur - 5)).then((snap) => {
-          publishPlaybackTelemetry(snap);
-          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
-        });
+        void sanjeVibeApi
+          .seekTo(Math.max(0, cur - 5))
+          .then((snap) => {
+            publishPlaybackTelemetry(snap);
+            setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+          })
+          .catch(reportShortcutError("seek"));
       } else if (e.key === "ArrowRight" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         const t = getLatestTelemetry();
@@ -291,10 +316,13 @@ export default function App() {
           t.durationSec > 0
             ? Math.min(t.durationSec, t.positionSec + 5)
             : t.positionSec + 5;
-        void sanjeVibeApi.seekTo(targetSec).then((snap) => {
-          publishPlaybackTelemetry(snap);
-          setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
-        });
+        void sanjeVibeApi
+          .seekTo(targetSec)
+          .then((snap) => {
+            publishPlaybackTelemetry(snap);
+            setPlayback((prev) => (isCoarsePlaybackChanged(prev, snap) ? snap : prev));
+          })
+          .catch(reportShortcutError("seek"));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -455,13 +483,15 @@ export default function App() {
     const unsub = subscribeFirebaseAuth((user) => {
       if (active) setFirebaseUser(user);
     });
-    void completeFirebaseRedirect().then((redirectUser) => {
-      if (active && redirectUser) {
-        setFirebaseUser(redirectUser);
-        setAuthModalOpen(false);
-        void syncMusicTasteWithCloud(redirectUser);
-      }
-    });
+    if (!isTauriRuntime()) {
+      void completeFirebaseRedirect().then((redirectUser) => {
+        if (active && redirectUser) {
+          setFirebaseUser(redirectUser);
+          setAuthModalOpen(false);
+          void syncMusicTasteWithCloud(redirectUser);
+        }
+      });
+    }
     return () => {
       active = false;
       unsub();
@@ -469,19 +499,49 @@ export default function App() {
   }, [isVinylMode, syncMusicTasteWithCloud]);
 
   const applyPlaybackSnapshot = useCallback((next: PlaybackStateEvent) => {
+    const incomingEpoch = next.coreEpoch ?? "";
     const incomingGen = next.generation ?? 0;
-    // Drop stale out-of-order responses from superseded track selections.
-    if (incomingGen > 0 && incomingGen < playbackGenRef.current) {
-      return;
-    }
-    if (incomingGen > playbackGenRef.current) {
+    const incomingSeq = next.seq ?? 0;
+    const epochChanged =
+      Boolean(incomingEpoch) &&
+      Boolean(playbackEpochRef.current) &&
+      incomingEpoch !== playbackEpochRef.current;
+
+    if (epochChanged) {
+      playbackEpochRef.current = incomingEpoch;
       playbackGenRef.current = incomingGen;
+      playbackSeqRef.current = incomingSeq;
+    } else {
+      if (incomingEpoch && !playbackEpochRef.current) {
+        playbackEpochRef.current = incomingEpoch;
+      }
+      // Once a positive generation is seen, reject any lower generation (including 0).
+      if (playbackGenRef.current > 0 && incomingGen < playbackGenRef.current) {
+        return;
+      }
+      // Within the same generation, reject out-of-order sequence updates.
+      if (
+        incomingGen === playbackGenRef.current &&
+        incomingSeq > 0 &&
+        playbackSeqRef.current > 0 &&
+        incomingSeq < playbackSeqRef.current
+      ) {
+        return;
+      }
+      if (incomingGen > playbackGenRef.current) {
+        playbackGenRef.current = incomingGen;
+        playbackSeqRef.current = incomingSeq;
+      } else if (incomingSeq > playbackSeqRef.current) {
+        playbackSeqRef.current = incomingSeq;
+      }
     }
+
     publishPlaybackTelemetry(next);
     setPlayback((prev) => (isCoarsePlaybackChanged(prev, next) ? next : prev));
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     let unlistenTelemetry: (() => void) | undefined;
     let unlistenAuth: (() => void) | undefined;
@@ -490,17 +550,21 @@ export default function App() {
     if (isTauriRuntime()) {
       void sanjeVibeApi
         .getPlaybackState()
-        .then(applyPlaybackSnapshot)
+        .then((snap) => {
+          if (!cancelled) applyPlaybackSnapshot(snap);
+        })
         .catch(() => {});
       void sanjeVibeApi.onPlaybackState(applyPlaybackSnapshot).then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       });
       void sanjeVibeApi
         .onPlaybackTelemetry((tel) => {
           publishPlaybackTelemetry(tel);
         })
         .then((fn) => {
-          unlistenTelemetry = fn;
+          if (cancelled) fn();
+          else unlistenTelemetry = fn;
         });
       void sanjeVibeApi
         .onAuthUpdated((nextAuth) => {
@@ -511,7 +575,8 @@ export default function App() {
           setStatusMessage("YouTube Music session received.");
         })
         .then((fn) => {
-          unlistenAuth = fn;
+          if (cancelled) fn();
+          else unlistenAuth = fn;
         });
       void sanjeVibeApi
         .onHomeUpdated((payload) => {
@@ -524,7 +589,8 @@ export default function App() {
           }
         })
         .then((fn) => {
-          unlistenHome = fn;
+          if (cancelled) fn();
+          else unlistenHome = fn;
         });
       void sanjeVibeApi
         .onDownloadProgress((ev) => {
@@ -534,7 +600,8 @@ export default function App() {
           }
         })
         .then((fn) => {
-          unlistenDownload = fn;
+          if (cancelled) fn();
+          else unlistenDownload = fn;
         });
 
       // Android: restore encrypted session once from Android Keystore into Rust memory
@@ -544,18 +611,34 @@ export default function App() {
           __SANJEVIBE_NATIVE_AUTH__?: {
             loadSecureSession?: () => Promise<{ cookie: string; authUser?: string | null } | null>;
           };
+          SanjeVibeAndroidAuth?: {
+            loadSecureSession?: () => void;
+          };
+          __svLoadResolve?: (v: { cookie: string; authUser?: string | null } | null) => void;
         };
-        const loader = win.__SANJEVIBE_NATIVE_AUTH__?.loadSecureSession;
-        if (loader) {
-          void loader()
+        const loadSession = (): Promise<{ cookie: string; authUser?: string | null } | null> | null => {
+          if (win.__SANJEVIBE_NATIVE_AUTH__?.loadSecureSession) {
+            return win.__SANJEVIBE_NATIVE_AUTH__.loadSecureSession();
+          }
+          if (win.SanjeVibeAndroidAuth?.loadSecureSession) {
+            return new Promise((resolve) => {
+              win.__svLoadResolve = resolve;
+              win.SanjeVibeAndroidAuth!.loadSecureSession!();
+            });
+          }
+          return null;
+        };
+        const sessionPromise = loadSession();
+        if (sessionPromise) {
+          void sessionPromise
             .then(async (session) => {
-              if (!session?.cookie) return;
+              if (cancelled || !session?.cookie) return;
               const payload = await sanjeVibeApi.importYtmusicSession(
                 session.cookie,
                 undefined,
                 session.authUser ?? undefined
               );
-              if (applyHomePayload(payload)) {
+              if (!cancelled && applyHomePayload(payload)) {
                 void refreshLibrary();
               }
             })
@@ -603,6 +686,7 @@ export default function App() {
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
       delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
         .__SANJEVIBE_ON_RESUME__;
@@ -706,10 +790,40 @@ export default function App() {
     setAuthModalOpen(true);
   }, []);
 
+  // Close top-level modals on Android hardware/gesture back press before delegating to MobileShell.
+  useEffect(() => {
+    if (!isMobile || (!authModalOpen && !csvImportOpen)) return;
+    const win = window as unknown as { __SANJEVIBE_ON_BACK__?: () => boolean };
+    const prev = win.__SANJEVIBE_ON_BACK__;
+    win.__SANJEVIBE_ON_BACK__ = () => {
+      if (authModalOpen) {
+        authCancelRef.current += 1;
+        setAuthModalOpen(false);
+        setAuthError(null);
+        setFirebaseSigningIn(false);
+        return true;
+      }
+      if (csvImportOpen) {
+        setCsvImportOpen(false);
+        return true;
+      }
+      return prev ? prev() : false;
+    };
+    return () => {
+      if (prev) {
+        win.__SANJEVIBE_ON_BACK__ = prev;
+      } else {
+        delete win.__SANJEVIBE_ON_BACK__;
+      }
+    };
+  }, [isMobile, authModalOpen, csvImportOpen]);
+
   const handlePlaySongs = useCallback(
     (songs: Song[], index: number) => {
       const target = songs[index];
       if (!target) return;
+      const reqId = ++playReqIdRef.current;
+      resetPlaybackTelemetry(target.duration ?? 0, "resolving");
       // Instant optimistic UI feedback while Rust aborts prior tasks & prepares audio asynchronously
       setPlayback((prev) => ({
         ...prev,
@@ -718,7 +832,10 @@ export default function App() {
         isLoading: true,
         isPlaying: false,
         isMixing: false,
-        durationSec: target.duration,
+        positionSec: 0,
+        bufferRatio: 0,
+        phase: "resolving",
+        durationSec: target.duration ?? 0,
         queue: songs,
         queueIndex: index,
         error: null,
@@ -727,17 +844,54 @@ export default function App() {
         songs.length === 1 && index === 0
           ? sanjeVibeApi.playSong(target)
           : sanjeVibeApi.playQueue(songs, index);
-      void call.then(applyPlaybackSnapshot).catch((e: unknown) => {
-        const msg = e instanceof Error ? e.message : String(e);
-        setPlayback((prev) => ({ ...prev, isLoading: false, error: msg }));
-      });
+      void call
+        .then((snap) => {
+          if (reqId !== playReqIdRef.current) return;
+          applyPlaybackSnapshot(snap);
+        })
+        .catch((e: unknown) => {
+          if (reqId !== playReqIdRef.current) return;
+          const msg = formatErrorMessage(e);
+          resetPlaybackTelemetry(target.duration ?? 0, "failed");
+          setPlayback((prev) => ({
+            ...prev,
+            isLoading: false,
+            isPlaying: false,
+            phase: "failed",
+            error: msg,
+          }));
+          setStatusMessage(`Playback failed: ${msg}`);
+        });
     },
     [applyPlaybackSnapshot]
   );
 
+  const handleRetryPlayback = useCallback(() => {
+    const target = playback.track;
+    if (!target) return;
+    if (playback.queue.length > 0 && playback.queue[playback.queueIndex]?.id === target.id) {
+      handlePlaySongs(playback.queue, playback.queueIndex);
+    } else {
+      handlePlaySongs([target], 0);
+    }
+  }, [playback.track, playback.queue, playback.queueIndex, handlePlaySongs]);
+
+  const handleDismissPlaybackError = useCallback(() => {
+    setPlayback((prev) => ({
+      ...prev,
+      error: null,
+      phase: prev.phase === "failed" ? "idle" : prev.phase,
+    }));
+  }, []);
+
   const handleToggleLike = useCallback(
     (song: Song) => {
-      void sanjeVibeApi.toggleLike(song).then(() => refreshLibrary());
+      void sanjeVibeApi
+        .toggleLike(song)
+        .then(() => refreshLibrary())
+        .catch((err) =>
+          setStatusMessage(`Could not update like: ${formatErrorMessage(err)}`)
+        );
     },
     [refreshLibrary]
   );
@@ -871,45 +1025,114 @@ export default function App() {
   }, []);
 
   const handleSeek = useCallback(
-    (sec: number) => void sanjeVibeApi.seekTo(sec).then(applyPlaybackSnapshot),
+    (sec: number) =>
+      void sanjeVibeApi
+        .seekTo(sec)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Seek failed: ${formatErrorMessage(err)}`)
+        ),
     [applyPlaybackSnapshot]
   );
 
   const handleTogglePlay = useCallback(
-    () => void sanjeVibeApi.togglePlayPause().then(applyPlaybackSnapshot),
+    () =>
+      void sanjeVibeApi
+        .togglePlayPause()
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Playback error: ${formatErrorMessage(err)}`)
+        ),
     [applyPlaybackSnapshot]
   );
 
-  const handleNext = useCallback(
-    () => void sanjeVibeApi.nextTrack().then(applyPlaybackSnapshot),
-    [applyPlaybackSnapshot]
-  );
+  const handleNext = useCallback(() => {
+    const reqId = ++playReqIdRef.current;
+    const nextTrack = playback.manualQueue[0] ?? playback.queue[playback.queueIndex + 1];
+    resetPlaybackTelemetry(nextTrack?.duration ?? 0, "resolving");
+    void sanjeVibeApi
+      .nextTrack()
+      .then((snap) => {
+        if (reqId !== playReqIdRef.current) return;
+        applyPlaybackSnapshot(snap);
+      })
+      .catch((err) => {
+        if (reqId !== playReqIdRef.current) return;
+        const msg = formatErrorMessage(err);
+        setStatusMessage(`Could not skip track: ${msg}`);
+      });
+  }, [applyPlaybackSnapshot, playback.manualQueue, playback.queue, playback.queueIndex]);
 
-  const handlePrevious = useCallback(
-    () => void sanjeVibeApi.previousTrack().then(applyPlaybackSnapshot),
-    [applyPlaybackSnapshot]
-  );
+  const handlePrevious = useCallback(() => {
+    const reqId = ++playReqIdRef.current;
+    const prevTrack = playback.queue[playback.queueIndex - 1] ?? playback.track;
+    resetPlaybackTelemetry(prevTrack?.duration ?? 0, "resolving");
+    void sanjeVibeApi
+      .previousTrack()
+      .then((snap) => {
+        if (reqId !== playReqIdRef.current) return;
+        applyPlaybackSnapshot(snap);
+      })
+      .catch((err) => {
+        if (reqId !== playReqIdRef.current) return;
+        const msg = formatErrorMessage(err);
+        setStatusMessage(`Could not play previous track: ${msg}`);
+      });
+  }, [applyPlaybackSnapshot, playback.queue, playback.queueIndex, playback.track]);
 
   const handleVolumeChange = useCallback(
     (vol: number) =>
-      void sanjeVibeApi.setVolume(vol).then(applyPlaybackSnapshot),
+      void sanjeVibeApi
+        .setVolume(vol)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Volume update failed: ${formatErrorMessage(err)}`)
+        ),
     [applyPlaybackSnapshot]
   );
 
   const handleToggleCurrentLike = useCallback(() => {
     if (!playback.track) return;
-    void sanjeVibeApi.toggleLike(playback.track).then(() => refreshLibrary());
+    void sanjeVibeApi
+      .toggleLike(playback.track)
+      .then(() => refreshLibrary())
+      .catch((err) =>
+        setStatusMessage(`Could not update like: ${formatErrorMessage(err)}`)
+      );
   }, [playback.track, refreshLibrary]);
 
   const handleToggleShuffle = useCallback(() => {
     if (!isTauriRuntime()) return;
-    void sanjeVibeApi.toggleShuffle().then(applyPlaybackSnapshot);
+    void sanjeVibeApi
+      .toggleShuffle()
+      .then(applyPlaybackSnapshot)
+      .catch((err) =>
+        setStatusMessage(`Could not toggle shuffle: ${formatErrorMessage(err)}`)
+      );
   }, [applyPlaybackSnapshot]);
 
   const handleCycleRepeat = useCallback(
     (next: RepeatMode) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.setRepeatMode(next).then(applyPlaybackSnapshot);
+      void sanjeVibeApi
+        .setRepeatMode(next)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not change repeat mode: ${formatErrorMessage(err)}`)
+        );
+    },
+    [applyPlaybackSnapshot]
+  );
+
+  const handleSetRepeatMode = useCallback(
+    (mode: RepeatMode) => {
+      if (!isTauriRuntime()) return;
+      void sanjeVibeApi
+        .setRepeatMode(mode)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not change repeat mode: ${formatErrorMessage(err)}`)
+        );
     },
     [applyPlaybackSnapshot]
   );
@@ -922,9 +1145,61 @@ export default function App() {
       }
       void sanjeVibeApi
         .setAutoplaySimilarSongs(enabled)
-        .then(applyPlaybackSnapshot);
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not toggle AutoPlay: ${formatErrorMessage(err)}`)
+        );
     },
     [applyPlaybackSnapshot]
+  );
+
+  const handleToggleAutoplayBar = useCallback(() => {
+    handleToggleAutoplaySimilarSongs(!(playback.autoplaySimilarSongs ?? true));
+  }, [handleToggleAutoplaySimilarSongs, playback.autoplaySimilarSongs]);
+
+  const handlePlayQueueIndex = useCallback(
+    (idx: number) => {
+      if (!isTauriRuntime()) return;
+      const target = playback.queue[idx];
+      const reqId = ++playReqIdRef.current;
+      resetPlaybackTelemetry(target?.duration ?? 0, "resolving");
+      if (target) {
+        setPlayback((prev) => ({
+          ...prev,
+          track: target,
+          artworkUrl: upgradeArtworkUrl(target.thumbnail, target.id, 1200),
+          isLoading: true,
+          isPlaying: false,
+          isMixing: false,
+          positionSec: 0,
+          bufferRatio: 0,
+          phase: "resolving",
+          durationSec: target.duration ?? 0,
+          queueIndex: idx,
+          error: null,
+        }));
+      }
+      void sanjeVibeApi
+        .playQueue(playback.queue, idx)
+        .then((snap) => {
+          if (reqId !== playReqIdRef.current) return;
+          applyPlaybackSnapshot(snap);
+        })
+        .catch((err) => {
+          if (reqId !== playReqIdRef.current) return;
+          const msg = formatErrorMessage(err);
+          resetPlaybackTelemetry(target?.duration ?? 0, "failed");
+          setPlayback((prev) => ({
+            ...prev,
+            isLoading: false,
+            isPlaying: false,
+            phase: "failed",
+            error: msg,
+          }));
+          setStatusMessage(`Playback failed: ${msg}`);
+        });
+    },
+    [applyPlaybackSnapshot, playback.queue]
   );
 
   const handleSaveBrandPageId = useCallback(
@@ -1078,9 +1353,16 @@ export default function App() {
         __SANJEVIBE_NATIVE_AUTH__?: {
           clearSecureSession?: () => void;
         };
+        SanjeVibeAndroidAuth?: {
+          clearSecureSession?: () => void;
+        };
       };
       try {
-        win.__SANJEVIBE_NATIVE_AUTH__?.clearSecureSession?.();
+        if (win.__SANJEVIBE_NATIVE_AUTH__?.clearSecureSession) {
+          win.__SANJEVIBE_NATIVE_AUTH__.clearSecureSession();
+        } else {
+          win.SanjeVibeAndroidAuth?.clearSecureSession?.();
+        }
       } catch {
         // Non-fatal; Rust clear_auth_state still runs below
       }
@@ -1113,16 +1395,26 @@ export default function App() {
 
   const handleClearManualQueue = useCallback(() => {
     if (!isTauriRuntime()) return;
-    void sanjeVibeApi.clearManualQueue().then((snap) => {
-      applyPlaybackSnapshot(snap);
-      setStatusMessage("Cleared manual queue.");
-    });
+    void sanjeVibeApi
+      .clearManualQueue()
+      .then((snap) => {
+        applyPlaybackSnapshot(snap);
+        setStatusMessage("Cleared manual queue.");
+      })
+      .catch((err) =>
+        setStatusMessage(`Could not clear queue: ${formatErrorMessage(err)}`)
+      );
   }, [applyPlaybackSnapshot]);
 
   const handleRemoveManualQueueAt = useCallback(
     (index: number) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.removeManualQueueAt(index).then(applyPlaybackSnapshot);
+      void sanjeVibeApi
+        .removeManualQueueAt(index)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not update queue: ${formatErrorMessage(err)}`)
+        );
     },
     [applyPlaybackSnapshot]
   );
@@ -1130,7 +1422,12 @@ export default function App() {
   const handleMoveManualQueue = useCallback(
     (from: number, to: number) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.moveManualQueue(from, to).then(applyPlaybackSnapshot);
+      void sanjeVibeApi
+        .moveManualQueue(from, to)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not reorder queue: ${formatErrorMessage(err)}`)
+        );
     },
     [applyPlaybackSnapshot]
   );
@@ -1138,7 +1435,12 @@ export default function App() {
   const handleRemoveUpNextAt = useCallback(
     (contextIndex: number) => {
       if (!isTauriRuntime()) return;
-      void sanjeVibeApi.removeUpNextAt(contextIndex).then(applyPlaybackSnapshot);
+      void sanjeVibeApi
+        .removeUpNextAt(contextIndex)
+        .then(applyPlaybackSnapshot)
+        .catch((err) =>
+          setStatusMessage(`Could not update queue: ${formatErrorMessage(err)}`)
+        );
     },
     [applyPlaybackSnapshot]
   );
@@ -1378,7 +1680,7 @@ export default function App() {
           featuredSelection={featuredSelection}
           tasteProfile={tasteProfile}
           feedRevision={feedRevision}
-          homeSections={homeSectionsSynced ?? []}
+          homeSections={homeSectionsSynced ?? EMPTY_SECTIONS}
           homeLoading={homeSyncing}
           onRefreshHomeTaste={() => void refreshTasteSelection(true)}
           mixerConfig={mixerConfig}
@@ -1414,10 +1716,7 @@ export default function App() {
                   : "off";
             handleCycleRepeat(next);
           }}
-          onSetRepeatMode={(mode: RepeatMode) => {
-            if (!isTauriRuntime()) return;
-            void sanjeVibeApi.setRepeatMode(mode).then(applyPlaybackSnapshot);
-          }}
+          onSetRepeatMode={handleSetRepeatMode}
           onToggleAutoplaySimilar={() =>
             handleToggleAutoplaySimilarSongs(!playback.autoplaySimilarSongs)
           }
@@ -1427,12 +1726,7 @@ export default function App() {
           onRemoveManualQueueAt={handleRemoveManualQueueAt}
           onMoveManualQueue={handleMoveManualQueue}
           onRemoveUpNextAt={handleRemoveUpNextAt}
-          onPlayQueueIndex={(idx) => {
-            if (!isTauriRuntime()) return;
-            void sanjeVibeApi
-              .playQueue(playback.queue, idx)
-              .then(applyPlaybackSnapshot);
-          }}
+          onPlayQueueIndex={handlePlayQueueIndex}
           onCreatePlaylist={(name) => handleCreatePlaylist(name)}
           onDeletePlaylist={handleDeletePlaylist}
           onRefreshLibrary={() => void refreshLibrary()}
@@ -1619,8 +1913,27 @@ export default function App() {
           )}
 
           {playback.error && (
-            <div className="mx-auto mb-5 max-w-[1200px] rounded-[8px] border border-[#EF4444]/40 bg-[#1A1014] px-4 py-2 text-xs text-[#FCA5A5]">
-              Playback error: {playback.error}
+            <div className="mx-auto mb-5 flex max-w-[1200px] items-center gap-3 rounded-[8px] border border-[#EF4444]/40 bg-[#1A1014] px-4 py-2 text-xs text-[#FCA5A5]">
+              <span className="min-w-0 flex-1">
+                Playback error: {playback.error}
+              </span>
+              {playback.track && (
+                <button
+                  type="button"
+                  onClick={handleRetryPlayback}
+                  className="shrink-0 rounded-full bg-[#EF4444]/20 px-3 py-1 text-[11px] font-semibold text-[#FECACA] hover:bg-[#EF4444]/30"
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleDismissPlaybackError}
+                aria-label="Dismiss playback error"
+                className="shrink-0 p-1 text-[#FCA5A5]/80 hover:text-[#FECACA]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -1818,6 +2131,7 @@ export default function App() {
         lyricsOpen={lyricsOpen}
         queueOpen={activeTab === "queue" && selectedPlaylistId === null}
         onTogglePlay={handleTogglePlay}
+        onRetryPlayback={handleRetryPlayback}
         onNext={handleNext}
         onPrevious={handlePrevious}
         onSeek={handleSeek}
@@ -1826,9 +2140,7 @@ export default function App() {
         onToggleDownload={handleDownloadOffline}
         onToggleShuffle={handleToggleShuffle}
         onCycleRepeat={handleCycleRepeat}
-        onToggleAutoplay={() =>
-          handleToggleAutoplaySimilarSongs(!(playback.autoplaySimilarSongs ?? true))
-        }
+        onToggleAutoplay={handleToggleAutoplayBar}
         onToggleLyrics={handleToggleLyrics}
         onToggleQueue={handleToggleQueue}
         onOpenExternalDisplay={handleOpenExternalDisplay}

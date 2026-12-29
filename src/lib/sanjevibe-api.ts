@@ -389,6 +389,8 @@ export type PlaybackPhase =
 
 export interface PlaybackTelemetryEvent {
   generation: number;
+  seq?: number;
+  coreEpoch?: string;
   positionSec: number;
   durationSec: number;
   rmsAmplitude: number;
@@ -428,6 +430,8 @@ export interface PlaybackStateEvent {
   mixSourceLabel?: string | null;
   phase?: PlaybackPhase;
   generation?: number;
+  seq?: number;
+  coreEpoch?: string;
   bufferRatio?: number;
   underruns?: number;
   error: string | null;

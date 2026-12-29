@@ -12,15 +12,17 @@ use crate::innertube::client::{
     TVHTML5_SIMPLY_EMBEDDED_PLAYER, VISIONOS, WEB, WEB_REMIX,
 };
 use crate::innertube::parser::{
-    extract_continuation_token, parse_browse_page, parse_google_suggestions, parse_hls_manifest_url,
-    parse_innertube_suggestions, parse_search_page, parse_songs, parse_stream_candidates,
-    rank_items_for_short_query,
+    extract_continuation_token, parse_browse_page, parse_google_suggestions,
+    parse_hls_manifest_url, parse_innertube_suggestions, parse_search_page, parse_songs,
+    parse_stream_candidates, rank_items_for_short_query,
 };
 use crate::lyrics::clean_title;
 use crate::models::{
     BrowseItem, BrowsePage, BrowseSection, LocalAuthState, RefKind, SearchFilter, SearchPage, Song,
 };
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -100,10 +102,18 @@ pub struct InnerTubeClient {
 }
 
 fn is_allowed_innertube_redirect(url: &url::Url) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    let Some(host) = url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+    if let Some(port) = url.port() {
+        if port != 443 {
+            return false;
+        }
+    }
+    let Some(host) = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
         return false;
     };
     const SUFFIXES: &[&str] = &[
@@ -137,9 +147,10 @@ impl InnerTubeClient {
                 attempt.follow()
             }
         });
+        // No global whole-body timeout here: this pooled client is shared with streaming audio
+        // downloads (>12s tracks). InnerTube JSON endpoints apply per-request timeouts instead.
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(6))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(6)
             .tcp_nodelay(true)
@@ -177,7 +188,10 @@ impl InnerTubeClient {
         tracing::info!(
             "innertube prewarm completed in {} ms (visionos_visitor_ready={})",
             t0.elapsed().as_millis(),
-            self.own_visitors.read().await.contains_key(VISIONOS.client_name)
+            self.own_visitors
+                .read()
+                .await
+                .contains_key(VISIONOS.client_name)
         );
     }
 
@@ -225,6 +239,7 @@ impl InnerTubeClient {
         // stream playback isolation is strictly preserved!
         *self.last_visitor_data.write().await = None;
         self.own_visitors.write().await.remove("WEB_REMIX");
+        self.stream_cache.write().await.clear();
         self.search_cache.write().await.clear();
         self.cookie_backoff.lock().await.record_success();
     }
@@ -301,7 +316,13 @@ impl InnerTubeClient {
             .append_pair("gl", &gl);
 
         let mut merged = Vec::new();
-        if let Ok(resp) = self.http.get(url).send().await {
+        if let Ok(resp) = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
             if let Ok(json) = resp.json::<Value>().await {
                 merged = parse_google_suggestions(&json);
             }
@@ -473,7 +494,10 @@ impl InnerTubeClient {
         let body = serde_json::json!({
             "context": self.build_context(&WEB_REMIX, true, None, None).await,
         });
-        let json = self.post_innertube(&WEB_REMIX, &url, body, true).await.ok()?;
+        let json = self
+            .post_innertube(&WEB_REMIX, &url, body, true)
+            .await
+            .ok()?;
         if is_innertube_response_logged_out(&json) {
             return None;
         }
@@ -515,12 +539,7 @@ impl InnerTubeClient {
             "browseId": "FEmusic_home",
         });
         match self
-            .post_innertube(
-                &WEB_REMIX,
-                &format!("{api_base}/browse"),
-                home_body,
-                true,
-            )
+            .post_innertube(&WEB_REMIX, &format!("{api_base}/browse"), home_body, true)
             .await
         {
             Ok(json) => is_innertube_response_signed_in(&json),
@@ -630,7 +649,9 @@ impl InnerTubeClient {
         let cont = parser::extract_continuation_token(&json);
         let songs = parser::parse_youtube_web_mix(&json)
             .into_iter()
-            .filter(|s| video_id.is_none_or(|v| s.id != v) && (s.duration == 0 || s.duration <= 12 * 60))
+            .filter(|s| {
+                video_id.is_none_or(|v| s.id != v) && (s.duration == 0 || s.duration <= 12 * 60)
+            })
             .collect();
         Ok((songs, cont))
     }
@@ -771,12 +792,7 @@ impl InnerTubeClient {
         });
         let web_base = self.youtube_web_api_base().await;
         let json = self
-            .post_innertube(
-                &WEB,
-                &format!("{web_base}/next"),
-                body,
-                has_login,
-            )
+            .post_innertube(&WEB, &format!("{web_base}/next"), body, has_login)
             .await?;
         Ok(parse_songs(&json)
             .into_iter()
@@ -808,7 +824,12 @@ impl InnerTubeClient {
         Ok(songs)
     }
 
-    pub async fn browse_ref(&self, kind: RefKind, id: &str, params: Option<&str>) -> Result<BrowsePage> {
+    pub async fn browse_ref(
+        &self,
+        kind: RefKind,
+        id: &str,
+        params: Option<&str>,
+    ) -> Result<BrowsePage> {
         match kind {
             RefKind::Album => self.album(id).await,
             RefKind::Artist => self.artist(id).await,
@@ -819,7 +840,10 @@ impl InnerTubeClient {
                     header: None,
                     sections: vec![BrowseSection {
                         title: "Playlist".to_string(),
-                        items: songs.into_iter().map(|song| BrowseItem::Song { song }).collect(),
+                        items: songs
+                            .into_iter()
+                            .map(|song| BrowseItem::Song { song })
+                            .collect(),
                     }],
                 })
             }
@@ -854,7 +878,9 @@ impl InnerTubeClient {
         cancel: &crate::perf::CancelToken,
     ) -> Result<ResolvedStream> {
         if cancel.is_cancelled() {
-            return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+            return Err(CoreError::InvalidState(
+                "stream resolution cancelled".into(),
+            ));
         }
         if excluded_clients.is_empty() {
             let cache = self.stream_cache.read().await;
@@ -867,10 +893,17 @@ impl InnerTubeClient {
 
         // VISIONOS goes FIRST: it mints its own visitorData and avoids the byte-1MiB 403 gate
         // currently enforced on ANDROID_VR / IOS direct URLs.
-        let clients = [&VISIONOS, &ANDROID_VR, &IOS, &TVHTML5_SIMPLY_EMBEDDED_PLAYER];
+        let clients = [
+            &VISIONOS,
+            &ANDROID_VR,
+            &IOS,
+            &TVHTML5_SIMPLY_EMBEDDED_PLAYER,
+        ];
         for profile in clients {
             if cancel.is_cancelled() {
-                return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+                return Err(CoreError::InvalidState(
+                    "stream resolution cancelled".into(),
+                ));
             }
             if excluded_clients.contains(&profile.client_name) {
                 continue;
@@ -944,9 +977,11 @@ impl InnerTubeClient {
                 );
             }
             let skip_probe = profile.client_name == VISIONOS.client_name;
-            for cand in candidates {
+            for cand in candidates.into_iter().take(2) {
                 if cancel.is_cancelled() {
-                    return Err(CoreError::InvalidState("stream resolution cancelled".into()));
+                    return Err(CoreError::InvalidState(
+                        "stream resolution cancelled".into(),
+                    ));
                 }
                 let ok = if skip_probe {
                     true
@@ -1021,7 +1056,10 @@ impl InnerTubeClient {
             .and_then(|v| v.get("lengthSeconds"))
             .and_then(|l| l.as_str())
             .and_then(|s| s.parse::<u32>().ok());
-        tracing::info!("Resolved HLS manifest for video={video_id} via client={}", profile.client_name);
+        tracing::info!(
+            "Resolved HLS manifest for video={video_id} via client={}",
+            profile.client_name
+        );
         Ok(ResolvedStream {
             url: String::new(),
             hls_manifest_url: Some(hls_url),
@@ -1068,15 +1106,20 @@ impl InnerTubeClient {
         } else {
             format!("{}/youtubei/v1/visitor_id", profile.api_origin)
         };
-        let json = self
-            .post_innertube_with_visitor(profile, &url, body, false, None)
-            .await?;
+        let json = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.post_innertube_with_visitor(profile, &url, body, false, None),
+        )
+        .await
+        .map_err(|_| CoreError::InvalidState("visitor_id mint timed out (>3s)".into()))??;
         let visitor = json
             .get("responseContext")
             .and_then(|c| c.get("visitorData"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .ok_or_else(|| CoreError::NotFound("visitorData missing in visitor_id response".into()))?;
+            .ok_or_else(|| {
+                CoreError::NotFound("visitorData missing in visitor_id response".into())
+            })?;
         self.own_visitors
             .write()
             .await
@@ -1192,10 +1235,7 @@ impl InnerTubeClient {
                 ORIGIN,
                 HeaderValue::from_static("https://music.youtube.com"),
             )
-            .header(
-                USER_AGENT,
-                HeaderValue::from_static(client::USER_AGENT_WEB),
-            )
+            .header(USER_AGENT, HeaderValue::from_static(client::USER_AGENT_WEB))
             .body(r#"[000,"-0000000000000000000"]"#)
             .timeout(Duration::from_secs(10))
             .send()
@@ -1207,9 +1247,15 @@ impl InnerTubeClient {
         };
         if rotated {
             // Do NOT reset backoff here — only reset after an authenticated InnerTube 2xx response.
-            tracing::debug!("Silently rotated YouTube Music session cookies; retrying request once");
+            tracing::debug!(
+                "Silently rotated YouTube Music session cookies; retrying request once"
+            );
         } else {
-            let delay = self.cookie_backoff.lock().await.record_failure(Instant::now());
+            let delay = self
+                .cookie_backoff
+                .lock()
+                .await
+                .record_failure(Instant::now());
             tracing::debug!(
                 "Silent cookie rotation did not refresh session; backing off for {}s",
                 delay.as_secs()
@@ -1226,8 +1272,15 @@ impl InnerTubeClient {
         set_login: bool,
         visitor_override: Option<&str>,
     ) -> Result<Value> {
-        self.post_innertube_inner(profile, endpoint_url, body, set_login, visitor_override, false)
-            .await
+        self.post_innertube_inner(
+            profile,
+            endpoint_url,
+            body,
+            set_login,
+            visitor_override,
+            false,
+        )
+        .await
     }
 
     async fn post_innertube_inner(
@@ -1320,6 +1373,7 @@ impl InnerTubeClient {
             .post(endpoint_url)
             .query(&[("prettyPrint", "false")])
             .headers(headers)
+            .timeout(Duration::from_secs(12))
             .json(&body)
             .send()
             .await?;
@@ -1335,8 +1389,7 @@ impl InnerTubeClient {
                 || lower.contains("geo")
                 || lower.contains("country")
                 || lower.contains("unplayable");
-            let should_try_rotation =
-                code == 401 || (code == 403 && !is_player_non_auth);
+            let should_try_rotation = code == 401 || (code == 403 && !is_player_non_auth);
 
             if has_login_cookie && should_try_rotation {
                 if !is_retry && self.try_silent_cookie_rotation().await {
@@ -1351,7 +1404,11 @@ impl InnerTubeClient {
                     .await;
                 }
                 if is_retry {
-                    let delay = self.cookie_backoff.lock().await.record_failure(Instant::now());
+                    let delay = self
+                        .cookie_backoff
+                        .lock()
+                        .await
+                        .record_failure(Instant::now());
                     tracing::debug!(
                         "Retried authenticated InnerTube request still returned HTTP {code}; backing off for {}s",
                         delay.as_secs()
@@ -1421,7 +1478,10 @@ fn extract_related_browse_id(json: &Value) -> Option<String> {
         let tr = t.get("tabRenderer")?;
         let title = tr.get("title").and_then(|v| v.as_str()).unwrap_or("");
         if title.eq_ignore_ascii_case("related") {
-            if let Some(id) = tr.pointer("/endpoint/browseEndpoint/browseId").and_then(|v| v.as_str()) {
+            if let Some(id) = tr
+                .pointer("/endpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+            {
                 if !id.is_empty() {
                     return Some(id.to_string());
                 }
@@ -1495,7 +1555,9 @@ mod tests {
         assert!(header.starts_with("SAPISIDHASH 1700000000_"));
         let hex = header.split('_').nth(1).unwrap();
         assert_eq!(hex.len(), 40);
-        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         // Deterministic value check
         let again = compute_sapisidhash_at("my_sapisid_123", ORIGIN_YOUTUBE_MUSIC, 1700000000);
         assert_eq!(header, again);
@@ -1523,7 +1585,9 @@ mod tests {
             None,
         );
         assert_eq!(
-            ctx_with_brand.pointer("/user/onBehalfOfUser").and_then(|v| v.as_str()),
+            ctx_with_brand
+                .pointer("/user/onBehalfOfUser")
+                .and_then(|v| v.as_str()),
             Some("112233445566778899001")
         );
 

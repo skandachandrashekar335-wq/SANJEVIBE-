@@ -2,8 +2,7 @@ pub mod parser;
 pub mod transliterate;
 
 pub use parser::{
-    active_line_index, base_title, build_lrclib_queries, clean_title, parse_lrc,
-    parse_lyrics_plus,
+    active_line_index, base_title, build_lrclib_queries, clean_title, parse_lrc, parse_lyrics_plus,
 };
 pub use transliterate::{needs_romanization, romanize};
 
@@ -80,9 +79,7 @@ impl LyricsClient {
         duration_secs: u32,
     ) -> Result<Vec<LyricLine>> {
         let clean = base_title(title, artist);
-        let mut lines = self
-            .fetch_lyricsplus(&clean, artist, duration_secs)
-            .await;
+        let mut lines = self.fetch_lyricsplus(&clean, artist, duration_secs).await;
 
         if lines.is_empty() {
             lines = self.fetch_lrclib(title, artist, duration_secs).await;
@@ -114,7 +111,13 @@ impl LyricsClient {
                     qp.append_pair("duration", &duration_secs.to_string());
                 }
             }
-            let Ok(resp) = self.http.get(url).timeout(Duration::from_secs(8)).send().await else {
+            let Ok(resp) = self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+            else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -133,12 +136,7 @@ impl LyricsClient {
         Vec::new()
     }
 
-    async fn fetch_lrclib(
-        &self,
-        title: &str,
-        artist: &str,
-        duration_secs: u32,
-    ) -> Vec<LyricLine> {
+    async fn fetch_lrclib(&self, title: &str, artist: &str, duration_secs: u32) -> Vec<LyricLine> {
         for query in build_lrclib_queries(title, artist) {
             let Ok(mut url) = url::Url::parse("https://lrclib.net/api/search") else {
                 continue;

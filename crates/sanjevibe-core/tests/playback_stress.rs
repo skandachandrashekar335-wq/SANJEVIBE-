@@ -36,7 +36,7 @@ fn build_synthetic_wav(sr: u32, bpm: f64, lead_sec: f64, body_sec: f64, tail_sec
     let period = 60.0 / bpm;
     let mut t = lead_sec;
     let click_len = (0.015 * sr as f64) as usize;
-    while t < lead_sec + body_sec {
+    while t <= lead_sec + body_sec {
         let start = (t * sr as f64) as usize;
         for i in 0..click_len {
             if start + i < total_samples {
@@ -87,96 +87,133 @@ async fn rapid_10_30_and_100_skip_bursts_converge_to_final_track() {
             final_snap.track.as_ref().map(|t| t.id.as_str()),
             Some(expected_id.as_str())
         );
-        assert_eq!(core.coordinator.desired_track_id().as_deref(), Some(expected_id.as_str()));
+        assert_eq!(
+            core.coordinator.desired_track_id().as_deref(),
+            Some(expected_id.as_str())
+        );
         assert_eq!(core.coordinator.current_gen(), last_gen);
-        eprintln!("stress_burst_{burst}: total_ms={elapsed_ms:.2} cancelled={}", core.perf_snapshot().cancelled_requests);
+        eprintln!(
+            "stress_burst_{burst}: total_ms={elapsed_ms:.2} cancelled={}",
+            core.perf_snapshot().cancelled_requests
+        );
     }
 
     let perf = core.perf_snapshot();
-    assert!(perf.cancelled_requests >= 50, "expected stale tasks cancelled, got {}", perf.cancelled_requests);
+    assert!(
+        perf.cancelled_requests >= 50,
+        "expected stale tasks cancelled, got {}",
+        perf.cancelled_requests
+    );
 }
 
 #[tokio::test]
 async fn progressive_streaming_starts_playback_before_full_body_finishes() {
+    use std::io::Read;
+
+    // 1. Production SSRF security policy intentionally rejects http://127.0.0.1 inside
+    // integration tests (cfg!(test) is false here). Verify downloader fails promptly AND marks
+    // ProgressiveBuffer failed so wait_for_bytes returns Err immediately instead of hanging.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let total_size = 768 * 1024usize;
-    let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
-    let payload_srv = payload.clone();
-
-    // Server serves bytes 0..262143 instantly, then stalls bytes 262144.. for 700ms!
-    let srv = tokio::spawn(async move {
-        let mut served = 0usize;
-        while served < 3 {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
-            let mut buf = [0u8; 4096];
-            let Ok(n) = sock.read(&mut buf).await else { continue };
-            if n == 0 { continue; }
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let range_line = req
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                .unwrap_or("Range: bytes=0-262143");
-            let spec = range_line.split('=').nth(1).unwrap_or("0-262143").trim();
-            let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "262143"));
-            let start = s_str.parse::<usize>().unwrap_or(0);
-            let end = e_str.parse::<usize>().unwrap_or(total_size - 1).min(total_size - 1);
-            if start > 0 {
-                tokio::time::sleep(Duration::from_millis(700)).await;
-            }
-            let slice = &payload_srv[start..=end];
-            let hdr = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                slice.len()
-            );
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.write_all(slice).await;
-            served += 1;
-            if end + 1 >= total_size {
-                break;
-            }
-        }
-    });
-
     let tmp = tempfile::tempdir().unwrap();
+    let rejected_pb = ProgressiveBuffer::new(
+        tmp.path().join("rejected.part"),
+        tmp.path().join("rejected.m4a"),
+        CancelToken::new(),
+    );
+    let client = reqwest::Client::new();
+    let t_reject = Instant::now();
+    let dl_res = download_progressive_with_headers(
+        &client,
+        &format!("http://{addr}/videoplayback?itag=140"),
+        "SanjeVibeTest/2.0",
+        None,
+        rejected_pb.clone(),
+        CancelToken::new(),
+        None,
+        0,
+        None,
+    )
+    .await;
+    assert!(
+        dl_res.is_err(),
+        "disallowed loopback URL must be rejected outside unit tests"
+    );
+    assert!(
+        rejected_pb.is_failed(),
+        "rejected URL must mark ProgressiveBuffer failed so readers never hang"
+    );
+    let wait_res = rejected_pb.wait_for_bytes(192 * 1024).await;
+    assert!(
+        wait_res.is_err(),
+        "wait_for_bytes must return Err immediately on failed buffer"
+    );
+    assert!(
+        t_reject.elapsed() < Duration::from_secs(1),
+        "SSRF rejection took too long: {:?}",
+        t_reject.elapsed()
+    );
+
+    // 2. End-to-end ProgressiveBuffer + ProgressiveReader streaming before full completion:
+    // writer delivers first 192 KiB immediately, then stalls 400ms before delivering the rest.
+    let total_size = 768 * 1024usize;
+    let initial_size = 192 * 1024usize;
+    let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
     let part = tmp.path().join("prog.part");
     let dest = tmp.path().join("prog.m4a");
     let cancel = CancelToken::new();
-    let pb = ProgressiveBuffer::new(part, dest.clone(), cancel.clone());
-    let metrics = Arc::new(PlaybackMetrics::new());
-    let client = reqwest::Client::new();
-    let pb_dl = pb.clone();
-    let m_dl = metrics.clone();
-    let dl_task = tokio::spawn(async move {
-        download_progressive_with_headers(
-            &client,
-            &format!("http://{addr}/videoplayback?itag=140"),
-            "SanjeVibeTest/2.0",
-            None,
-            pb_dl,
-            cancel,
-            Some(&m_dl),
-            0,
-            None,
-        )
-        .await
+    let pb = ProgressiveBuffer::new(part.clone(), dest.clone(), cancel);
+    pb.set_total(total_size as u64);
+
+    let mut writer = std::fs::File::create(&part).unwrap();
+    writer.write_all(&payload[..initial_size]).unwrap();
+    writer.flush().unwrap();
+    pb.record_written(initial_size as u64);
+
+    let pb_writer = pb.clone();
+    let payload_writer = payload.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        writer.write_all(&payload_writer[initial_size..]).unwrap();
+        writer.flush().unwrap();
+        pb_writer.record_written(total_size as u64);
+        pb_writer.mark_complete();
     });
 
-    // Must become playable (< 350ms) LONG before the 700ms delayed second chunk arrives!
+    // Must become playable long before the 400ms delayed remainder arrives.
     let t0 = Instant::now();
-    pb.wait_for_bytes(192 * 1024).await.expect("initial playable chunk ready");
+    pb.wait_for_bytes(initial_size as u64)
+        .await
+        .expect("initial playable chunk ready");
     let time_to_playable_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(
-        time_to_playable_ms < 450.0,
+        time_to_playable_ms < 250.0,
         "progressive start waited for full download: {time_to_playable_ms:.2}ms"
     );
-    assert!(!pb.is_complete(), "should be playable before full file completes");
+    assert!(
+        !pb.is_complete(),
+        "buffer must become playable before full file completes"
+    );
 
-    dl_task.await.unwrap().expect("background progressive download completes");
-    srv.await.unwrap();
+    let pb_reader = pb.clone();
+    let read_back = tokio::task::spawn_blocking(move || {
+        let mut reader = pb_reader.open_reader().expect("open progressive reader");
+        let mut out = Vec::with_capacity(total_size);
+        reader
+            .read_to_end(&mut out)
+            .expect("read complete progressive stream");
+        out
+    })
+    .await
+    .unwrap();
+
+    writer_handle.await.unwrap();
     assert!(pb.is_complete());
+    assert_eq!(read_back, payload);
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
-    eprintln!("progressive_stream: time_to_playable={time_to_playable_ms:.2}ms total_bytes={total_size}");
+    eprintln!(
+        "progressive_stream: time_to_playable={time_to_playable_ms:.2}ms total_bytes={total_size}"
+    );
 }
 
 #[tokio::test]
@@ -214,7 +251,11 @@ async fn cached_vs_prefetched_and_account_clear_isolation() {
     }
     let perf = core.perf_snapshot();
     assert_eq!(perf.cache_hits, 10);
-    assert!(perf.cached_switch.p95_ms < 50.0, "cached p95 too high: {:.2}ms", perf.cached_switch.p95_ms);
+    assert!(
+        perf.cached_switch.p95_ms < 50.0,
+        "cached p95 too high: {:.2}ms",
+        perf.cached_switch.p95_ms
+    );
     eprintln!(
         "cached_switch: p50={:.2}ms p95={:.2}ms p99={:.2}ms",
         perf.cached_switch.p50_ms, perf.cached_switch.p95_ms, perf.cached_switch.p99_ms
@@ -268,14 +309,19 @@ async fn failed_cancelled_and_network_dropped_outcomes_never_pollute_taste() {
     // Rapid next/previous on unstarted tracks must NOT increment skip_count in SQLite
     let dir = tempfile::tempdir().unwrap();
     let core = SanjeVibeCore::new_headless(dir.path()).unwrap();
-    core.play_queue(vec![song("s1"), song("s2"), song("s3")], 0).await.unwrap();
+    core.play_queue(vec![song("s1"), song("s2"), song("s3")], 0)
+        .await
+        .unwrap();
     core.next_track().await.unwrap();
     core.next_track().await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     for id in ["s1", "s2", "s3"] {
         let rec = core.cache.db.get_track(id).unwrap();
         let skips = rec.map(|r| r.skip_count).unwrap_or(0);
-        assert_eq!(skips, 0, "rapid unstarted switch must not record skip for {id}");
+        assert_eq!(
+            skips, 0,
+            "rapid unstarted switch must not record skip for {id}"
+        );
     }
 }
 
@@ -287,13 +333,17 @@ async fn hung_or_403_mock_stream_aborts_on_cancel_without_minute_long_wait() {
     let rc = req_count.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             rc.fetch_add(1, Ordering::Relaxed);
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
             // Hold connection open (simulates stalled CDN / slow response body)
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let _ = sock.write_all(b"HTTP/1.1 504 Timeout\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 504 Timeout\r\nContent-Length: 0\r\n\r\n")
+                .await;
         }
     });
 
@@ -325,7 +375,11 @@ async fn hung_or_403_mock_stream_aborts_on_cancel_without_minute_long_wait() {
     )
     .await;
     assert!(res.is_err());
-    assert!(t0.elapsed().as_millis() < 1_000, "cancel took too long: {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed().as_millis() < 1_000,
+        "cancel took too long: {:?}",
+        t0.elapsed()
+    );
 }
 
 #[test]
@@ -345,7 +399,9 @@ fn sqlite_indexes_and_10k_bounded_queries_stay_fast() {
         .explain_query_plan("SELECT video_id FROM tracks WHERE disliked = 1")
         .unwrap();
     assert!(
-        plan_disliked.iter().any(|p| p.contains("idx_tracks_disliked")),
+        plan_disliked
+            .iter()
+            .any(|p| p.contains("idx_tracks_disliked")),
         "expected index scan for disliked query, got {plan_disliked:?}"
     );
     let plan_liked = db
@@ -378,13 +434,158 @@ fn streaming_analyzer_detects_bpm_silence_edges_and_honors_cancel() {
     let t0 = Instant::now();
     let analysis = analyze_file_with_cancel(&path, None).expect("streaming analysis ok");
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!((analysis.bpm - 120.0).abs() <= 2.0, "got bpm {}", analysis.bpm);
-    assert!((analysis.leading_silence - 1.5).abs() <= 0.15, "got lead {}", analysis.leading_silence);
-    assert!((analysis.audio_end - 17.5).abs() <= 0.25, "got end {}", analysis.audio_end);
+    assert!(
+        (analysis.bpm - 120.0).abs() <= 2.0,
+        "got bpm {}",
+        analysis.bpm
+    );
+    assert!(
+        (analysis.leading_silence - 1.5).abs() <= 0.15,
+        "got lead {}",
+        analysis.leading_silence
+    );
+    assert!(
+        (analysis.audio_end - 17.5).abs() <= 0.25,
+        "got end {}",
+        analysis.audio_end
+    );
     assert!(analysis.loudness_dbfs.is_some());
-    eprintln!("streaming_analyzer: bpm={:.2} lead={:.2} end={:.2} elapsed={ms:.2}ms", analysis.bpm, analysis.leading_silence, analysis.audio_end);
+    eprintln!(
+        "streaming_analyzer: bpm={:.2} lead={:.2} end={:.2} elapsed={ms:.2}ms",
+        analysis.bpm, analysis.leading_silence, analysis.audio_end
+    );
 
     let pre_cancelled = CancelToken::new();
     pre_cancelled.cancel();
     assert!(analyze_file_with_cancel(&path, Some(&pre_cancelled)).is_err());
+}
+
+#[tokio::test]
+async fn stale_timestamp_resets_on_stop_and_track_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = SanjeVibeCore::new_headless(dir.path()).unwrap();
+
+    let _ = core.play_song(song("track_a")).await.unwrap();
+    let snap_b = core.play_song(song("track_b")).await.unwrap();
+    assert_eq!(core.audio.current_position_sec(), 0.0);
+    assert_eq!(snap_b.position_sec, 0.0);
+
+    let stopped = core.stop_playback().await;
+    assert_eq!(core.audio.current_position_sec(), 0.0);
+    assert_eq!(stopped.position_sec, 0.0);
+    assert_eq!(core.coordinator.phase(), PlaybackPhase::Idle);
+}
+
+#[tokio::test]
+async fn rapid_a_b_a_burst_converges_without_part_clobber() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = SanjeVibeCore::new_headless(dir.path()).unwrap();
+
+    let s1 = core.play_song(song("A")).await.unwrap();
+    let s2 = core.play_song(song("B")).await.unwrap();
+    let s3 = core.play_song(song("A")).await.unwrap();
+
+    assert!(s1.generation < s2.generation && s2.generation < s3.generation);
+    assert_eq!(s3.track.as_ref().map(|t| t.id.as_str()), Some("A"));
+    assert_eq!(core.coordinator.desired_track_id().as_deref(), Some("A"));
+    assert_eq!(core.coordinator.current_gen(), s3.generation);
+
+    let snap = core.snapshot().await;
+    assert_eq!(snap.track.as_ref().map(|t| t.id.as_str()), Some("A"));
+    assert_eq!(snap.generation, s3.generation);
+}
+
+#[tokio::test]
+async fn replace_abort_and_set_phase_reject_stale_generation() {
+    let coord = sanjevibe_core::playback_coordinator::PlaybackCoordinator::new(Arc::new(
+        PlaybackMetrics::new(),
+    ));
+    let (stale_gen, stale_tok) = coord.begin_selection(Some("stale".into()));
+    let (active_gen, active_tok) = coord.begin_selection(Some("active".into()));
+    assert!(stale_tok.is_cancelled());
+    assert!(!active_tok.is_cancelled());
+
+    // Stale generation must not overwrite active phase.
+    assert!(!coord.set_phase_if_current(stale_gen, PlaybackPhase::Playing));
+    assert_eq!(coord.phase(), PlaybackPhase::Resolving);
+
+    // Active generation transitions phase normally.
+    assert!(coord.set_phase_if_current(active_gen, PlaybackPhase::Playing));
+    assert_eq!(coord.phase(), PlaybackPhase::Playing);
+
+    // Stale load abort handle must be ignored/aborted immediately without replacing active slot.
+    let stale_task = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let active_task = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let stale_handle = stale_task.abort_handle();
+    let active_handle = active_task.abort_handle();
+
+    coord.replace_load_abort(active_gen, active_handle);
+    coord.replace_load_abort(stale_gen, stale_handle);
+
+    tokio::task::yield_now().await;
+    assert!(
+        stale_task.is_finished(),
+        "stale handle must be aborted immediately"
+    );
+    assert!(
+        !active_task.is_finished(),
+        "stale replace_load_abort must not cancel active load task"
+    );
+
+    // Cancelling all cleans up the active load task.
+    coord.cancel_all();
+    tokio::task::yield_now().await;
+    assert!(active_task.is_finished());
+}
+
+#[tokio::test]
+async fn failed_autoplay_candidate_isolation_and_queue_mutation_clears_next_prepared() {
+    use sanjevibe_core::RepeatMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = SanjeVibeCore::new_headless(dir.path()).unwrap();
+
+    core.play_queue(vec![song("q1"), song("q2"), song("q3")], 0)
+        .await
+        .unwrap();
+    let after_pin = core.play_next(song("manual_1")).await;
+    assert_eq!(
+        after_pin
+            .manual_queue
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["manual_1"]
+    );
+
+    let after_clear = core.clear_manual_queue().await;
+    assert!(after_clear.manual_queue.is_empty());
+    assert!(!core.audio.is_mixing());
+
+    let after_repeat = core.set_repeat_mode(RepeatMode::All).await;
+    assert_eq!(after_repeat.repeat_mode, RepeatMode::All);
+    assert!(!core.audio.is_mixing());
+
+    let after_shuffle = core.toggle_shuffle().await;
+    assert!(after_shuffle.shuffle_enabled);
+    assert_eq!(
+        after_shuffle.track.as_ref().map(|t| t.id.as_str()),
+        Some("q1")
+    );
+    assert!(!core.audio.is_mixing());
+
+    let after_unshuffle = core.toggle_shuffle().await;
+    assert!(!after_unshuffle.shuffle_enabled);
+    assert_eq!(
+        after_unshuffle
+            .queue
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q1", "q2", "q3"]
+    );
 }

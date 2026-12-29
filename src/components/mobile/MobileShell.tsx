@@ -6,16 +6,21 @@ import {
   Heart,
   Home,
   Library,
+  Loader2,
   Pause,
   Play,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   User,
+  X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArtworkImage } from "../ArtworkImage";
 import { WhatsNewPopover } from "../WhatsNewPopover";
+import { deriveTransportUiState } from "../../lib/playback-change";
 import { usePlaybackTelemetry } from "../../lib/playback-store";
+import type { PlaybackStateEvent } from "../../lib/sanjevibe-api";
 import { MobileHome, MobileExplore } from "./MobileHome";
 import { MobileSearch } from "./MobileSearch";
 import {
@@ -52,6 +57,7 @@ import type {
 } from "./types";
 
 const APPEARANCE_KEY = "sanjevibe.mobile.appearance.v1";
+const TAP_DEDUP_MS = 150;
 
 function loadAppearance(): MobileAppearancePrefs {
   try {
@@ -68,18 +74,117 @@ function loadAppearance(): MobileAppearancePrefs {
   }
 }
 
-function MiniProgressBar() {
+function MiniPlayer({
+  playback,
+  isLiked,
+  onOpenNowPlaying,
+  onToggleLike,
+  onTogglePlay,
+  onRetryPlayback,
+}: {
+  playback: PlaybackStateEvent;
+  isLiked: boolean;
+  onOpenNowPlaying: () => void;
+  onToggleLike: () => void;
+  onTogglePlay: () => void;
+  onRetryPlayback: () => void;
+}) {
   const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
+  const track = playback.track;
+  const lastTapRef = useRef(0);
+  if (!track) return null;
+
   const pct =
-    telemetry.durationSec > 0
-      ? Math.min(100, Math.max(0, (telemetry.positionSec / telemetry.durationSec) * 100))
+    ui.durationSec > 0
+      ? Math.min(100, Math.max(0, (ui.positionSec / ui.durationSec) * 100))
       : 0;
+
+  const handlePrimaryTap = () => {
+    const now = performance.now();
+    if (now - lastTapRef.current < TAP_DEDUP_MS) return;
+    lastTapRef.current = now;
+    if (ui.isFailed) {
+      onRetryPlayback();
+    } else {
+      onTogglePlay();
+    }
+  };
+
   return (
-    <div className="absolute inset-x-0 bottom-0 h-[2px] bg-white/[0.08]">
-      <div
-        className="h-full bg-[#3B82F6] transition-[width] duration-150"
-        style={{ width: `${pct}%` }}
-      />
+    <div className="fixed inset-x-2.5 bottom-[calc(64px+env(safe-area-inset-bottom,0px)+6px)] z-40 h-16 overflow-hidden rounded-[14px] border border-white/[0.1] bg-[#161E29]/98 shadow-xl">
+      <div className="flex h-full items-center gap-3 px-2.5">
+        <button
+          type="button"
+          onClick={onOpenNowPlaying}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+        >
+          <ArtworkImage
+            src={playback.artworkUrl ?? track.thumbnail}
+            videoId={track.id}
+            alt={track.title}
+            className="h-11 w-11 shrink-0 rounded-[8px] object-cover"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
+              {track.title}
+            </p>
+            <p className="truncate text-[12px] text-[#94A3B8]">
+              {ui.statusLabel ? (
+                <span className={ui.isFailed ? "text-[#FCA5A5]" : "text-[#3B82F6]"}>
+                  {ui.statusLabel}
+                </span>
+              ) : (
+                track.artist
+              )}
+            </p>
+          </div>
+        </button>
+        <button
+          type="button"
+          aria-label={isLiked ? "Unlike" : "Like"}
+          onClick={onToggleLike}
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+            isLiked ? "text-[#3B82F6]" : "text-[#94A3B8]"
+          }`}
+        >
+          <Heart className={`h-5 w-5 ${isLiked ? "fill-current" : ""}`} />
+        </button>
+        <button
+          type="button"
+          aria-label={
+            ui.isFailed
+              ? "Retry playback"
+              : ui.isBusy
+              ? ui.statusLabel ?? "Loading"
+              : ui.displayPlaying
+              ? "Pause"
+              : "Play"
+          }
+          onClick={handlePrimaryTap}
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+            ui.isFailed
+              ? "bg-[#EF4444] text-[#F4F6F9]"
+              : "bg-[#F4F6F9] text-[#0B0F14]"
+          }`}
+        >
+          {ui.isFailed ? (
+            <RotateCcw className="h-5 w-5" />
+          ) : ui.isBusy ? (
+            <Loader2 className="h-5 w-5 animate-spin" />
+          ) : ui.displayPlaying ? (
+            <Pause className="h-5 w-5 fill-current" />
+          ) : (
+            <Play className="ml-0.5 h-5 w-5 fill-current" />
+          )}
+        </button>
+      </div>
+      <div className="absolute inset-x-0 bottom-0 h-[2px] bg-white/[0.08]">
+        <div
+          className="h-full bg-[#3B82F6] transition-[width] duration-150"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
     </div>
   );
 }
@@ -92,6 +197,67 @@ export function MobileShell(props: MobileShellProps) {
   const [vinylOpen, setVinylOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [appearance, setAppearance] = useState<MobileAppearancePrefs>(loadAppearance);
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
+
+  const errorKey = props.playback.error
+    ? `${props.playback.generation ?? 0}:${props.playback.track?.id ?? ""}:${props.playback.error}`
+    : null;
+  const errorDismissed = errorKey !== null && dismissedErrorKey === errorKey;
+
+  const handleDismissPlaybackError = useCallback(() => {
+    if (errorKey) setDismissedErrorKey(errorKey);
+  }, [errorKey]);
+
+  const handleRetryPlayback = useCallback(() => {
+    const track = props.playback.track;
+    if (!track) return;
+    setDismissedErrorKey(null);
+    if (props.playback.queue.length > 0) {
+      props.onPlaySong(track, props.playback.queue, props.playback.queueIndex);
+    } else {
+      props.onPlaySong(track, [track], 0);
+    }
+  }, [props.playback.track, props.playback.queue, props.playback.queueIndex, props.onPlaySong]);
+
+  // Wire Android hardware/gesture back button to close overlays or pop routeStack.
+  const backStateRef = useRef({
+    vinylOpen,
+    queueOpen,
+    nowPlayingOpen,
+    routeLength: routeStack.length,
+  });
+  backStateRef.current = {
+    vinylOpen,
+    queueOpen,
+    nowPlayingOpen,
+    routeLength: routeStack.length,
+  };
+  useEffect(() => {
+    const win = window as unknown as { __SANJEVIBE_ON_BACK__?: () => boolean };
+    win.__SANJEVIBE_ON_BACK__ = () => {
+      const s = backStateRef.current;
+      if (s.vinylOpen) {
+        setVinylOpen(false);
+        return true;
+      }
+      if (s.queueOpen) {
+        setQueueOpen(false);
+        return true;
+      }
+      if (s.nowPlayingOpen) {
+        setNowPlayingOpen(false);
+        return true;
+      }
+      if (s.routeLength > 1) {
+        setRouteStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete win.__SANJEVIBE_ON_BACK__;
+    };
+  }, []);
 
   const currentRoute = routeStack[routeStack.length - 1] ?? { kind: "home" };
 
@@ -241,9 +407,29 @@ export function MobileShell(props: MobileShellProps) {
               : "pb-[calc(80px+env(safe-area-inset-bottom,0px))]"
         }`}
       >
-        {props.playback.error && (
-          <div className="mx-4 mt-3 rounded-[10px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-[12px] text-[#FCA5A5]">
-            Playback error: {props.playback.error}
+        {props.playback.error && !errorDismissed && (
+          <div className="mx-4 mt-3 flex items-center gap-2 rounded-[10px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-[12px] text-[#FCA5A5]">
+            <span className="min-w-0 flex-1">
+              Playback error: {props.playback.error}
+            </span>
+            {props.playback.track && (
+              <button
+                type="button"
+                onClick={handleRetryPlayback}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#EF4444]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FECACA]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleDismissPlaybackError}
+              aria-label="Dismiss playback error"
+              className="shrink-0 p-1 text-[#FCA5A5]/80 hover:text-[#FECACA]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
         {props.statusMessage && (
@@ -456,53 +642,16 @@ export function MobileShell(props: MobileShellProps) {
 
       {/* Floating 64px Mini-Player */}
       {showMiniPlayer && props.playback.track && (
-        <div className="fixed inset-x-2.5 bottom-[calc(64px+env(safe-area-inset-bottom,0px)+6px)] z-40 h-16 overflow-hidden rounded-[14px] border border-white/[0.1] bg-[#161E29]/98 shadow-xl">
-          <div className="flex h-full items-center gap-3 px-2.5">
-            <button
-              type="button"
-              onClick={() => setNowPlayingOpen(true)}
-              className="flex min-w-0 flex-1 items-center gap-3 text-left"
-            >
-              <ArtworkImage
-                src={props.playback.artworkUrl ?? props.playback.track.thumbnail}
-                videoId={props.playback.track.id}
-                alt={props.playback.track.title}
-                className="h-11 w-11 shrink-0 rounded-[8px] object-cover"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[14px] font-semibold text-[#F4F6F9]">
-                  {props.playback.track.title}
-                </p>
-                <p className="truncate text-[12px] text-[#94A3B8]">
-                  {props.playback.track.artist}
-                </p>
-              </div>
-            </button>
-            <button
-              type="button"
-              aria-label={isCurrentLiked ? "Unlike" : "Like"}
-              onClick={() => props.playback.track && props.onToggleLike(props.playback.track)}
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
-                isCurrentLiked ? "text-[#3B82F6]" : "text-[#94A3B8]"
-              }`}
-            >
-              <Heart className={`h-5 w-5 ${isCurrentLiked ? "fill-current" : ""}`} />
-            </button>
-            <button
-              type="button"
-              aria-label={props.playback.isPlaying ? "Pause" : "Play"}
-              onClick={props.onTogglePlay}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#F4F6F9] text-[#0B0F14]"
-            >
-              {props.playback.isPlaying ? (
-                <Pause className="h-5 w-5 fill-current" />
-              ) : (
-                <Play className="ml-0.5 h-5 w-5 fill-current" />
-              )}
-            </button>
-          </div>
-          <MiniProgressBar />
-        </div>
+        <MiniPlayer
+          playback={props.playback}
+          isLiked={isCurrentLiked}
+          onOpenNowPlaying={() => setNowPlayingOpen(true)}
+          onToggleLike={() =>
+            props.playback.track && props.onToggleLike(props.playback.track)
+          }
+          onTogglePlay={props.onTogglePlay}
+          onRetryPlayback={handleRetryPlayback}
+        />
       )}
 
       {/* 4-Tab Bottom Navigation Bar */}
@@ -544,9 +693,12 @@ export function MobileShell(props: MobileShellProps) {
         <MobileNowPlaying
           playback={props.playback}
           isLiked={isCurrentLiked}
+          errorDismissed={errorDismissed}
           onNotify={props.onNotify}
           onClose={() => setNowPlayingOpen(false)}
           onTogglePlay={props.onTogglePlay}
+          onRetryPlayback={handleRetryPlayback}
+          onDismissPlaybackError={handleDismissPlaybackError}
           onNext={props.onNext}
           onPrevious={props.onPrevious}
           onSeek={props.onSeek}

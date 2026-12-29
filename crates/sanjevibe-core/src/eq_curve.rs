@@ -64,9 +64,15 @@ pub fn compute_eq_curve(
             continue;
         }
         let coeffs = match band.filter_type {
-            EqBandFilterType::LowShelf => BiquadCoeffs::low_shelf(sr, band.freq_hz, band.q, band.gain_db),
-            EqBandFilterType::HighShelf => BiquadCoeffs::high_shelf(sr, band.freq_hz, band.q, band.gain_db),
-            EqBandFilterType::Peaking => BiquadCoeffs::peaking(sr, band.freq_hz, band.q, band.gain_db),
+            EqBandFilterType::LowShelf => {
+                BiquadCoeffs::low_shelf(sr, band.freq_hz, band.q, band.gain_db)
+            }
+            EqBandFilterType::HighShelf => {
+                BiquadCoeffs::high_shelf(sr, band.freq_hz, band.q, band.gain_db)
+            }
+            EqBandFilterType::Peaking => {
+                BiquadCoeffs::peaking(sr, band.freq_hz, band.q, band.gain_db)
+            }
         };
         let mut bq = Biquad::bypass();
         bq.set_coeffs(coeffs);
@@ -83,13 +89,28 @@ pub fn compute_eq_curve(
             push_coeffs(BiquadCoeffs::high_pass(sr, ex.vocal_hpf_hz, FRAC_1_SQRT_2));
         }
         if ex.bass_shelf_db.abs() > 0.05 {
-            push_coeffs(BiquadCoeffs::low_shelf(sr, 95.0, FRAC_1_SQRT_2, ex.bass_shelf_db));
+            push_coeffs(BiquadCoeffs::low_shelf(
+                sr,
+                95.0,
+                FRAC_1_SQRT_2,
+                ex.bass_shelf_db,
+            ));
         }
         if ex.vocal_presence_db.abs() > 0.05 {
-            push_coeffs(BiquadCoeffs::peaking(sr, 2_200.0, 0.7, ex.vocal_presence_db));
+            push_coeffs(BiquadCoeffs::peaking(
+                sr,
+                2_200.0,
+                0.7,
+                ex.vocal_presence_db,
+            ));
         }
         if ex.spatial_air_db.abs() > 0.05 {
-            push_coeffs(BiquadCoeffs::high_shelf(sr, 10_000.0, FRAC_1_SQRT_2, ex.spatial_air_db));
+            push_coeffs(BiquadCoeffs::high_shelf(
+                sr,
+                10_000.0,
+                FRAC_1_SQRT_2,
+                ex.spatial_air_db,
+            ));
         }
     }
 
@@ -211,7 +232,11 @@ mod tests {
         let pts = compute_eq_curve(&bands, 48_000.0, 128, 0.0, None);
         let near_1k = pts
             .iter()
-            .min_by(|a, b| (a.freq_hz - 1000.0).abs().total_cmp(&(b.freq_hz - 1000.0).abs()))
+            .min_by(|a, b| {
+                (a.freq_hz - 1000.0)
+                    .abs()
+                    .total_cmp(&(b.freq_hz - 1000.0).abs())
+            })
             .unwrap();
         assert!(near_1k.db > 5.0 && near_1k.db < 6.5, "got {}", near_1k.db);
 
@@ -225,13 +250,17 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert!(hpf_pts[0].db < -10.0, "20 Hz must be attenuated by 120 Hz HPF");
+        assert!(
+            hpf_pts[0].db < -10.0,
+            "20 Hz must be attenuated by 120 Hz HPF"
+        );
         assert!(hpf_pts.last().unwrap().db.abs() < 0.2);
     }
 
     #[test]
     fn svg_and_freq_formatting_produce_valid_output() {
-        let bands = build_eq_bands_from_arrays(&[3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0], None);
+        let bands =
+            build_eq_bands_from_arrays(&[3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0], None);
         let svg = compute_eq_curve_svg(&bands, 48_000.0, 32, 0.0, None, 680.0, 150.0, 14.0);
         assert!(svg.line_path.starts_with('M'));
         assert!(svg.fill_path.ends_with(" Z"));

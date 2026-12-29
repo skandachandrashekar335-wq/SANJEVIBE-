@@ -6,8 +6,10 @@ use std::sync::OnceLock;
 fn bracket_noise_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\s*[\(\[][^\)\]]*(official|lyric|video|audio|visualizer|mv|hd|4k)[^\)\]]*[\)\]]")
-            .unwrap()
+        Regex::new(
+            r"(?i)\s*[\(\[][^\)\]]*(official|lyric|video|audio|visualizer|mv|hd|4k)[^\)\]]*[\)\]]",
+        )
+        .unwrap()
     })
 }
 
@@ -52,7 +54,10 @@ pub fn build_lrclib_queries(title: &str, artist: &str) -> Vec<Vec<(&'static str,
     let base = base_title(title, artist);
     let clean = clean_title(title);
     let candidates = vec![
-        vec![("track_name", base.clone()), ("artist_name", artist.to_string())],
+        vec![
+            ("track_name", base.clone()),
+            ("artist_name", artist.to_string()),
+        ],
         vec![("track_name", clean), ("artist_name", artist.to_string())],
         vec![("q", format!("{base} {artist}").trim().to_string())],
         vec![("q", base)],
@@ -193,11 +198,18 @@ fn parse_enhanced_words(body: &str) -> (String, Vec<LyricWord>) {
     let caps: Vec<_> = re.captures_iter(body).collect();
     for (idx, m) in matches.iter().enumerate() {
         let start = m.end();
-        let end = matches.get(idx + 1).map(|n| n.start()).unwrap_or(body.len());
+        let end = matches
+            .get(idx + 1)
+            .map(|n| n.start())
+            .unwrap_or(body.len());
         let fragment = body[start..end].to_string();
         if let (Some(mins), Some(secs)) = (
-            caps[idx].get(1).and_then(|g| g.as_str().parse::<f64>().ok()),
-            caps[idx].get(2).and_then(|g| g.as_str().parse::<f64>().ok()),
+            caps[idx]
+                .get(1)
+                .and_then(|g| g.as_str().parse::<f64>().ok()),
+            caps[idx]
+                .get(2)
+                .and_then(|g| g.as_str().parse::<f64>().ok()),
         ) {
             let t = mins * 60.0 + secs;
             full_text.push_str(&fragment);

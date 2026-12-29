@@ -142,8 +142,10 @@ impl ResamplerAndTimeStretch {
                 let idx = (pos as usize).min(frames - 1);
                 let next = (idx + 1).min(frames - 1);
                 let frac = (pos - idx as f64) as f32;
-                let l = self.src_frames_l[idx] + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
-                let r = self.src_frames_r[idx] + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
+                let l = self.src_frames_l[idx]
+                    + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
+                let r = self.src_frames_r[idx]
+                    + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
                 self.resampled_l.push(l);
                 self.resampled_r.push(r);
             }
@@ -198,15 +200,19 @@ impl ResamplerAndTimeStretch {
             // Linear crossfade over WSOLA_HALF overlap, save second half as next tail
             for k in 0..WSOLA_HALF {
                 let fade = k as f32 / WSOLA_HALF as f32;
-                let ol = self.wsola_prev_l[k] * (1.0 - fade) + self.wsola_in_l[best_offset + k] * fade;
-                let or = self.wsola_prev_r[k] * (1.0 - fade) + self.wsola_in_r[best_offset + k] * fade;
+                let ol =
+                    self.wsola_prev_l[k] * (1.0 - fade) + self.wsola_in_l[best_offset + k] * fade;
+                let or =
+                    self.wsola_prev_r[k] * (1.0 - fade) + self.wsola_in_r[best_offset + k] * fade;
                 self.out_interleaved.push(ol);
                 self.out_interleaved.push(or);
             }
-            self.wsola_prev_l
-                .copy_from_slice(&self.wsola_in_l[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN]);
-            self.wsola_prev_r
-                .copy_from_slice(&self.wsola_in_r[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN]);
+            self.wsola_prev_l.copy_from_slice(
+                &self.wsola_in_l[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN],
+            );
+            self.wsola_prev_r.copy_from_slice(
+                &self.wsola_in_r[best_offset + WSOLA_HALF..best_offset + WSOLA_WIN],
+            );
             self.wsola_in_pos += analysis_hop;
         }
 
@@ -231,12 +237,15 @@ fn decoder_loop(
 ) {
     let mut active: Option<ActiveStream> = None;
     let mut active_cancel: Option<CancelToken> = None;
+    let mut pending_cmd: Option<DecoderCmd> = None;
     let mut processor = ResamplerAndTimeStretch::new(target_sample_rate as f64);
     let mut current_epoch: u64 = 0;
 
     loop {
         // Drain pending commands non-blockingly when actively decoding, or block when idle
-        let cmd_opt = if active.is_some() {
+        let cmd_opt = if let Some(c) = pending_cmd.take() {
+            Some(c)
+        } else if active.is_some() {
             rx.try_recv().ok()
         } else {
             match rx.recv() {
@@ -254,6 +263,8 @@ fn decoder_loop(
                     active_cancel = None;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
                     continue;
                 }
                 DecoderCmd::Load {
@@ -268,6 +279,8 @@ fn decoder_loop(
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if cancel.as_ref().is_some_and(|c| c.is_cancelled())
                         || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch
@@ -287,7 +300,10 @@ fn decoder_loop(
                             active = Some(stream);
                         }
                         Err(err) => {
-                            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            if cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                                || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
+                                    != epoch
+                            {
                                 active = None;
                                 continue;
                             }
@@ -296,7 +312,9 @@ fn decoder_loop(
                                 path.display()
                             );
                             active = None;
+                            atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                             atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                            atomics.deck_finished[deck_idx].store(true, Ordering::Release);
                         }
                     }
                     continue;
@@ -306,18 +324,22 @@ fn decoder_loop(
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if let Some(ref mut stream) = active {
                         let secs = start_sec.max(0.0);
                         let whole = secs.trunc() as u64;
                         let frac = secs.fract();
-                        let _ = stream.format.seek(
+                        if let Err(err) = stream.format.seek(
                             SeekMode::Accurate,
                             SeekTo::Time {
                                 time: Time::new(whole, frac),
                                 track_id: Some(stream.track_id),
                             },
-                        );
+                        ) {
+                            tracing::warn!("Deck {deck_idx} seek to {secs:.2}s failed: {err}");
+                        }
                         stream.decoder.reset();
                     }
                     continue;
@@ -331,9 +353,19 @@ fn decoder_loop(
             continue;
         }
 
-        // Wait if ring buffer already holds >75% of capacity so RAM & latency stay bounded
+        // Wait if ring buffer already holds >75% of capacity so RAM & latency stay bounded.
+        // Sleep longer when paused to avoid 250 Hz idle battery drain while waking immediately on commands.
         if prod.vacant_len() < 4096 {
-            std::thread::sleep(Duration::from_millis(4));
+            let wait_dur = if !atomics.deck_playing[deck_idx].load(Ordering::Relaxed) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(4)
+            };
+            match rx.recv_timeout(wait_dur) {
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
             continue;
         }
 
@@ -374,6 +406,10 @@ fn decoder_loop(
                                 break;
                             }
                             let pushed = prod.push_slice(&slice[offset..]);
+                            if pushed > 0 {
+                                atomics.deck_has_first_frame[deck_idx]
+                                    .store(true, Ordering::Release);
+                            }
                             offset += pushed;
                             if offset < slice.len() {
                                 std::thread::sleep(Duration::from_millis(3));
@@ -385,8 +421,18 @@ fn decoder_loop(
                         continue;
                     }
                     Err(e) => {
+                        if active_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                            || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
+                                != current_epoch
+                        {
+                            active = None;
+                            active_cancel = None;
+                            continue;
+                        }
                         tracing::warn!("Deck {deck_idx} fatal decode error: {e}");
+                        atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                         atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                        atomics.deck_finished[deck_idx].store(true, Ordering::Release);
                         active = None;
                     }
                 }
@@ -401,13 +447,17 @@ fn decoder_loop(
                 active = None;
             }
             Err(e) => {
-                if active_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                if active_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                    || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != current_epoch
+                {
                     active = None;
                     active_cancel = None;
                     continue;
                 }
                 tracing::warn!("Deck {deck_idx} stream packet error: {e}");
+                atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
+                atomics.deck_finished[deck_idx].store(true, Ordering::Release);
                 active = None;
             }
         }
@@ -460,7 +510,7 @@ fn open_stream(
         .default_track()
         .ok_or_else(|| "no audio track".to_string())?;
     let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(44_100) as f64;
+    let src_rate = track.codec_params.sample_rate.unwrap_or(44_100).max(8000) as f64;
     let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| e.to_string())?;
@@ -468,13 +518,15 @@ fn open_stream(
     if start_sec > 0.01 {
         let whole = start_sec.trunc() as u64;
         let frac = start_sec.fract();
-        let _ = format.seek(
+        if let Err(err) = format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
                 time: Time::new(whole, frac),
                 track_id: Some(track_id),
             },
-        );
+        ) {
+            tracing::warn!("Deck initial seek to {start_sec:.2}s failed: {err}");
+        }
     }
 
     Ok(ActiveStream {

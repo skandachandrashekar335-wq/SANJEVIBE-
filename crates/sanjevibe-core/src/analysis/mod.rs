@@ -98,7 +98,6 @@ pub fn analyze_file_with_cancel(
     let mut prev_mag = vec![0.0f32; spectrum.len()];
     let mut rolling = vec![0.0f32; frame_size];
     let mut rolling_filled = 0usize;
-    let mut since_hop = 0usize;
     let mut env: Vec<f32> = Vec::with_capacity(max_env_frames.min(11_025));
 
     // Rolling 50 ms RMS silence-edge & loudness accumulator (zero full-track PCM allocation!)
@@ -187,39 +186,21 @@ pub fn analyze_file_with_cancel(
 
                         // Rolling spectral-flux onset update (capped to MAX_ANALYSIS_ENV_SECS)
                         if env.len() < max_env_frames {
-                            if rolling_filled < frame_size {
-                                rolling[rolling_filled] = s;
-                                rolling_filled += 1;
-                                if rolling_filled == frame_size {
-                                    push_onset_frame(
-                                        &rolling,
-                                        &window,
-                                        &r2c,
-                                        &mut fft_in,
-                                        &mut spectrum,
-                                        &mut scratch,
-                                        &mut prev_mag,
-                                        &mut env,
-                                    );
-                                    since_hop = 0;
-                                }
-                            } else {
-                                rolling.copy_within(1.., 0);
-                                rolling[frame_size - 1] = s;
-                                since_hop += 1;
-                                if since_hop == hop {
-                                    push_onset_frame(
-                                        &rolling,
-                                        &window,
-                                        &r2c,
-                                        &mut fft_in,
-                                        &mut spectrum,
-                                        &mut scratch,
-                                        &mut prev_mag,
-                                        &mut env,
-                                    );
-                                    since_hop = 0;
-                                }
+                            rolling[rolling_filled] = s;
+                            rolling_filled += 1;
+                            if rolling_filled == frame_size {
+                                push_onset_frame(
+                                    &rolling,
+                                    &window,
+                                    &r2c,
+                                    &mut fft_in,
+                                    &mut spectrum,
+                                    &mut scratch,
+                                    &mut prev_mag,
+                                    &mut env,
+                                );
+                                rolling.copy_within(hop.., 0);
+                                rolling_filled -= hop;
                             }
                         }
                     }
@@ -251,7 +232,10 @@ pub fn analyze_file_with_cancel(
 
     let duration = total_ds_samples as f64 / ds_sr.max(1.0);
     let (lead, end) = match (first_loud_win, last_loud_win) {
-        (Some(f), Some(l)) => ((f * rms_win) as f64 / ds_sr, ((l + 1) * rms_win) as f64 / ds_sr),
+        (Some(f), Some(l)) => (
+            (f * rms_win) as f64 / ds_sr,
+            ((l + 1) * rms_win) as f64 / ds_sr,
+        ),
         _ => (0.0, duration),
     };
     let loudness_dbfs = if loud_samples > ds_sr as u64 {
@@ -318,7 +302,16 @@ pub fn analyze_mono(x: &[f32], sr: f64) -> TrackAnalysis {
     let frame_size = hop * 4;
     let env = onset_envelope(x, frame_size, hop);
     let loudness_dbfs = compute_loudness(x, sr, lead, end);
-    analyze_from_envelope(&env, sr, hop, frame_size, duration, lead, end, loudness_dbfs)
+    analyze_from_envelope(
+        &env,
+        sr,
+        hop,
+        frame_size,
+        duration,
+        lead,
+        end,
+        loudness_dbfs,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -724,10 +717,7 @@ mod tests {
         assert!((plan.rate_b - 120.0 / 124.0).abs() < 1e-4);
         assert!((plan.overlap - 16.0).abs() < 1e-4);
 
-        let incompatible = TrackAnalysis {
-            bpm: 95.0,
-            ..b
-        };
+        let incompatible = TrackAnalysis { bpm: 95.0, ..b };
         let mut fallback = plan_transition(&a, &incompatible, 0.0);
         assert!(!fallback.beat_matched);
         assert!((fallback.overlap - 12.0).abs() < 1e-4);

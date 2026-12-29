@@ -85,7 +85,8 @@ fn bench_10k_autoplay_scoring_and_filtering_stays_fast() {
     let art_ms = t_art.elapsed().as_secs_f64() * 1000.0;
 
     let t_eq = Instant::now();
-    let bands = build_eq_bands_from_arrays(&[3.0, 2.0, 1.0, 0.0, -1.0, 0.5, 1.5, 2.0, 2.5, 3.0], None);
+    let bands =
+        build_eq_bands_from_arrays(&[3.0, 2.0, 1.0, 0.0, -1.0, 0.5, 1.5, 2.0, 2.5, 3.0], None);
     let svg = compute_eq_curve_svg(&bands, 48_000.0, 140, -1.0, None, 820.0, 190.0, 16.0);
     let eq_ms = t_eq.elapsed().as_secs_f64() * 1000.0;
     assert!(svg.line_path.starts_with('M'));

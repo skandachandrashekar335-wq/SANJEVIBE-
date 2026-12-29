@@ -45,7 +45,8 @@ impl LibraryDb {
                     std::path::PathBuf::from(format!("{}{}", p.to_string_lossy(), suffix))
                 };
                 if target.exists() {
-                    let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+                    let _ =
+                        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
                 }
             }
         }
@@ -466,8 +467,7 @@ impl LibraryDb {
     /// Targeted indexed query returning only disliked track IDs.
     pub fn list_disliked_ids(&self) -> Result<std::collections::HashSet<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare_cached("SELECT video_id FROM tracks WHERE disliked = 1")?;
+        let mut stmt = conn.prepare_cached("SELECT video_id FROM tracks WHERE disliked = 1")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = std::collections::HashSet::new();
         for row in rows {
@@ -506,9 +506,17 @@ impl LibraryDb {
     }
 
     /// Runs `EXPLAIN QUERY PLAN` for verification tests (indexes active, no accidental full scans).
+    #[cfg(any(test, debug_assertions))]
     pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>> {
+        let trimmed = sql.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if !upper.starts_with("SELECT ") || trimmed.contains(';') {
+            return Err(CoreError::InvalidState(
+                "explain_query_plan only accepts a single SELECT statement".into(),
+            ));
+        }
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {trimmed}"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
         let mut out = Vec::new();
         for row in rows {
@@ -633,8 +641,9 @@ impl LibraryDb {
 
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id, name, created_at, track_ids_json FROM playlists ORDER BY id ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at, track_ids_json FROM playlists ORDER BY id ASC",
+        )?;
         let rows = stmt.query_map([], |r| {
             let id: i64 = r.get(0)?;
             let name: String = r.get(1)?;
@@ -674,8 +683,7 @@ impl LibraryDb {
 
     pub fn list_mixer_presets(&self) -> Result<Vec<MixerConfig>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT config_json FROM mixer_presets ORDER BY name ASC")?;
+        let mut stmt = conn.prepare("SELECT config_json FROM mixer_presets ORDER BY name ASC")?;
         let rows = stmt.query_map([], |r| {
             let json: String = r.get(0)?;
             Ok(json)
@@ -793,7 +801,10 @@ impl LibraryDb {
                 "Built-in Studio Presets cannot be deleted.".into(),
             ));
         }
-        conn.execute("DELETE FROM studio_presets WHERE id = ?1 AND is_builtin = 0", params![id])?;
+        conn.execute(
+            "DELETE FROM studio_presets WHERE id = ?1 AND is_builtin = 0",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -847,7 +858,9 @@ impl LibraryDb {
     pub fn load_auth_state(&self) -> Result<LocalAuthState> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
-            .query_row("SELECT state_json FROM auth_state WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT state_json FROM auth_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .optional()?;
         match json {
             Some(j) => Ok(serde_json::from_str(&j)?),
@@ -1097,18 +1110,20 @@ impl LibraryDb {
                 ))
             })?
             .filter_map(|r| r.ok())
-            .filter_map(|(video_id, title, artist, genre_tag, sig_str, weight, created_at_epoch)| {
-                let signal = TasteSignalKind::from_db_str(&sig_str)?;
-                Some(TasteEvent {
-                    video_id,
-                    title,
-                    artist,
-                    genre_tag,
-                    signal,
-                    weight,
-                    created_at_epoch,
-                })
-            })
+            .filter_map(
+                |(video_id, title, artist, genre_tag, sig_str, weight, created_at_epoch)| {
+                    let signal = TasteSignalKind::from_db_str(&sig_str)?;
+                    Some(TasteEvent {
+                        video_id,
+                        title,
+                        artist,
+                        genre_tag,
+                        signal,
+                        weight,
+                        created_at_epoch,
+                    })
+                },
+            )
             .collect();
         Ok(rows)
     }
@@ -1151,7 +1166,11 @@ impl LibraryDb {
     pub fn load_taste_profile(&self) -> Result<Option<TasteProfile>> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
-            .query_row("SELECT profile_json FROM taste_profile WHERE id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT profile_json FROM taste_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()?;
         match json {
             Some(j) => Ok(Some(serde_json::from_str(&j)?)),
@@ -1255,7 +1274,10 @@ impl LibraryDb {
             )
             .optional()?
             .flatten();
-        conn.execute("DELETE FROM downloads WHERE video_id = ?1", params![video_id])?;
+        conn.execute(
+            "DELETE FROM downloads WHERE video_id = ?1",
+            params![video_id],
+        )?;
         conn.execute(
             "UPDATE tracks SET local_file = NULL WHERE video_id = ?1",
             params![video_id],
@@ -1365,49 +1387,61 @@ impl LibraryDb {
             let existing = self.get_track(&rec.song.id)?;
             self.upsert_song(&rec.song)?;
 
-            let (new_liked, new_liked_at, new_plays, new_skips, new_last, new_disliked, new_listened, has_local) =
-                match existing {
-                    Some(ex) => {
-                        let liked = ex.liked || rec.liked;
-                        let liked_at = if ex.liked {
-                            ex.liked_at
-                        } else if rec.liked {
-                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
-                        } else {
-                            None
-                        };
-                        let last_played = match (ex.last_played, rec.last_played.clone()) {
-                            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
-                        (
-                            liked,
-                            liked_at,
-                            ex.play_count.max(rec.play_count),
-                            ex.skip_count.max(rec.skip_count),
-                            last_played,
-                            ex.disliked || rec.disliked,
-                            ex.listened_seconds.max(rec.listened_seconds),
-                            ex.local_path.is_some(),
-                        )
-                    }
-                    None => (
-                        rec.liked,
-                        if rec.liked {
-                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
-                        } else {
-                            None
-                        },
-                        rec.play_count,
-                        rec.skip_count,
-                        rec.last_played.clone(),
-                        rec.disliked,
-                        rec.listened_seconds,
-                        false,
-                    ),
-                };
+            let (
+                new_liked,
+                new_liked_at,
+                new_plays,
+                new_skips,
+                new_last,
+                new_disliked,
+                new_listened,
+                has_local,
+            ) = match existing {
+                Some(ex) => {
+                    let liked = ex.liked || rec.liked;
+                    let liked_at = if ex.liked {
+                        ex.liked_at
+                    } else if rec.liked {
+                        rec.liked_at
+                            .clone()
+                            .or_else(|| Some(Utc::now().to_rfc3339()))
+                    } else {
+                        None
+                    };
+                    let last_played = match (ex.last_played, rec.last_played.clone()) {
+                        (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    (
+                        liked,
+                        liked_at,
+                        ex.play_count.max(rec.play_count),
+                        ex.skip_count.max(rec.skip_count),
+                        last_played,
+                        ex.disliked || rec.disliked,
+                        ex.listened_seconds.max(rec.listened_seconds),
+                        ex.local_path.is_some(),
+                    )
+                }
+                None => (
+                    rec.liked,
+                    if rec.liked {
+                        rec.liked_at
+                            .clone()
+                            .or_else(|| Some(Utc::now().to_rfc3339()))
+                    } else {
+                        None
+                    },
+                    rec.play_count,
+                    rec.skip_count,
+                    rec.last_played.clone(),
+                    rec.disliked,
+                    rec.listened_seconds,
+                    false,
+                ),
+            };
 
             {
                 let conn = self.conn.lock().unwrap();
@@ -1460,28 +1494,30 @@ impl LibraryDb {
         }
         for sp in backup.studio_presets.iter().take(MAX_BACKUP_PRESETS) {
             if !sp.is_builtin {
-                let clean_eng = crate::settings_schema::sanitize_engineer_params(&crate::models::EngineerParams {
-                    eq_bands: sp.eq_bands,
-                    eq_q: sp.eq_q,
-                    preamp_db: sp.preamp_db,
-                    gain_db: sp.gain_db,
-                    stereo_width: sp.stereo_width,
-                    balance: sp.balance,
-                    bass_shelf_db: sp.bass_shelf_db,
-                    vocal_presence_db: sp.vocal_presence_db,
-                    vocal_hpf_hz: sp.vocal_hpf_hz,
-                    spatial_air_db: sp.spatial_air_db,
-                    tape_drive: sp.tape_drive,
-                    comp_threshold_db: sp.comp_threshold_db,
-                    comp_ratio: sp.comp_ratio,
-                    comp_attack_ms: sp.comp_attack_ms,
-                    comp_release_ms: sp.comp_release_ms,
-                    limiter_ceiling_db: sp.limiter_ceiling_db,
-                    crossfade_sec: sp.crossfade_sec,
-                    bass_swap_hz: sp.bass_swap_hz,
-                    automix_enabled: sp.automix_enabled,
-                    mode: sp.mode,
-                });
+                let clean_eng = crate::settings_schema::sanitize_engineer_params(
+                    &crate::models::EngineerParams {
+                        eq_bands: sp.eq_bands,
+                        eq_q: sp.eq_q,
+                        preamp_db: sp.preamp_db,
+                        gain_db: sp.gain_db,
+                        stereo_width: sp.stereo_width,
+                        balance: sp.balance,
+                        bass_shelf_db: sp.bass_shelf_db,
+                        vocal_presence_db: sp.vocal_presence_db,
+                        vocal_hpf_hz: sp.vocal_hpf_hz,
+                        spatial_air_db: sp.spatial_air_db,
+                        tape_drive: sp.tape_drive,
+                        comp_threshold_db: sp.comp_threshold_db,
+                        comp_ratio: sp.comp_ratio,
+                        comp_attack_ms: sp.comp_attack_ms,
+                        comp_release_ms: sp.comp_release_ms,
+                        limiter_ceiling_db: sp.limiter_ceiling_db,
+                        crossfade_sec: sp.crossfade_sec,
+                        bass_swap_hz: sp.bass_swap_hz,
+                        automix_enabled: sp.automix_enabled,
+                        mode: sp.mode,
+                    },
+                );
                 let mut clean_sp = sp.clone();
                 clean_sp.eq_bands = clean_eng.eq_bands;
                 clean_sp.eq_q = clean_eng.eq_q;
@@ -1886,7 +1922,9 @@ mod tests {
         assert_eq!(playlists[0].track_ids, vec!["trackB", "trackA"]);
 
         let presets = db2.list_mixer_presets().unwrap();
-        assert!(presets.iter().any(|p| p.preset_name == "My Studio EQ" && (p.bands[2].gain_db - 4.5).abs() < 1e-6));
+        assert!(presets
+            .iter()
+            .any(|p| p.preset_name == "My Studio EQ" && (p.bands[2].gain_db - 4.5).abs() < 1e-6));
     }
 
     #[test]
@@ -1963,22 +2001,28 @@ mod tests {
         let second = song("ytLiked2", "Glass Hour", "Vela", 199);
 
         // First authenticated sync surfaces the remote favorite in the local Library.
-        assert_eq!(db.mark_remote_liked(std::slice::from_ref(&liked)).unwrap(), 1);
+        assert_eq!(
+            db.mark_remote_liked(std::slice::from_ref(&liked)).unwrap(),
+            1
+        );
         let rec = db.get_track("ytLiked1").unwrap().expect("row");
         assert!(rec.liked);
         let original_liked_at = rec.liked_at.clone();
         assert!(original_liked_at.is_some());
 
         // Re-sync: no double count, original liked_at preserved (stable Favorites ordering).
-        assert_eq!(db.mark_remote_liked(&[liked.clone(), second.clone()]).unwrap(), 1);
+        assert_eq!(
+            db.mark_remote_liked(&[liked.clone(), second.clone()])
+                .unwrap(),
+            1
+        );
         let rec = db.get_track("ytLiked1").unwrap().expect("row");
         assert_eq!(rec.liked_at, original_liked_at);
-        assert!(
-            db.list_liked()
-                .unwrap()
-                .iter()
-                .any(|t| t.song.id == "ytLiked2")
-        );
+        assert!(db
+            .list_liked()
+            .unwrap()
+            .iter()
+            .any(|t| t.song.id == "ytLiked2"));
 
         // A locally unliked track must not be resurrected by an empty remote response.
         db.toggle_like(&liked).unwrap();
@@ -2017,8 +2061,13 @@ mod tests {
         let now = 1_760_000_000i64;
         db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::Like, None, now))
             .unwrap();
-        db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::QueueAdd, None, now + 1))
-            .unwrap();
+        db.record_taste_event(&TasteEvent::new(
+            &s,
+            TasteSignalKind::QueueAdd,
+            None,
+            now + 1,
+        ))
+        .unwrap();
 
         let events = db.list_taste_events(10).unwrap();
         assert_eq!(events.len(), 2);

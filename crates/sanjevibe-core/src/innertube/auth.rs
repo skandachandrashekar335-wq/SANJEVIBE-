@@ -64,11 +64,15 @@ pub fn parse_ytmusic_cookie_input(raw: &str) -> std::result::Result<String, Stri
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Please paste a YouTube Music Cookie header or Netscape cookies.txt content.".into());
+        return Err(
+            "Please paste a YouTube Music Cookie header or Netscape cookies.txt content.".into(),
+        );
     }
     let looks_netscape = trimmed.lines().any(|line| {
         let l = line.trim();
-        !l.is_empty() && (!l.starts_with('#') || l.starts_with("#HttpOnly_")) && l.split('\t').count() >= 7
+        !l.is_empty()
+            && (!l.starts_with('#') || l.starts_with("#HttpOnly_"))
+            && l.split('\t').count() >= 7
     });
 
     let header = if looks_netscape {
@@ -195,13 +199,15 @@ const ROTATABLE_AUTH_COOKIES: &[&str] = &[
 /// Merges `Set-Cookie` response headers into an existing `Cookie` header, updating only
 /// auth-relevant keys with non-empty, non-expired values. Returns `Some(merged)` only if
 /// at least one cookie value actually changed. Never logs cookie values.
-pub fn merge_set_cookie_headers(existing_cookie: &str, set_cookie_headers: &[String]) -> Option<String> {
+pub fn merge_set_cookie_headers(
+    existing_cookie: &str,
+    set_cookie_headers: &[String],
+) -> Option<String> {
     if set_cookie_headers.is_empty() {
         return None;
     }
-    let mut map: std::collections::BTreeMap<String, String> = parse_cookies(existing_cookie)
-        .into_iter()
-        .collect();
+    let mut map: std::collections::BTreeMap<String, String> =
+        parse_cookies(existing_cookie).into_iter().collect();
     let mut changed = false;
 
     for raw in set_cookie_headers {
@@ -348,7 +354,9 @@ pub fn clear_auth_from_private_file(app_dir: &std::path::Path) {
 
 /// Parses Google Takeout `watch-history.json` (YouTube / YouTube Music) into deduplicated `Song`
 /// records so users can seed real listening history locally in one tap.
-pub fn parse_takeout_watch_history(raw_json: &str) -> std::result::Result<Vec<crate::models::Song>, String> {
+pub fn parse_takeout_watch_history(
+    raw_json: &str,
+) -> std::result::Result<Vec<crate::models::Song>, String> {
     if raw_json.len() > MAX_TAKEOUT_JSON_BYTES {
         return Err("Takeout watch-history.json exceeds 25 MiB safety limit.".into());
     }
@@ -418,7 +426,10 @@ fn extract_video_id_from_url(raw_url: &str) -> Option<String> {
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return None;
     }
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let valid_host = host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be";
     if !valid_host {
         return None;
@@ -449,7 +460,8 @@ pub fn save_auth_to_keychain(state: &LocalAuthState) -> std::result::Result<(), 
         }
         return Ok(());
     }
-    let json = serde_json::to_string(state).map_err(|e| format!("Keychain serialize failed: {e}"))?;
+    let json =
+        serde_json::to_string(state).map_err(|e| format!("Keychain serialize failed: {e}"))?;
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| format!("Keychain entry error: {e}"))?;
     entry

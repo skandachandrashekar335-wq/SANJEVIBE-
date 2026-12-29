@@ -88,8 +88,7 @@ pub fn filter_and_sort_library_tracks(
                 return false;
             }
             if filter == LibraryFilter::Downloads {
-                let is_dl = downloaded_ids
-                    .map_or(t.downloaded, |set| set.contains(&t.song.id));
+                let is_dl = downloaded_ids.map_or(t.downloaded, |set| set.contains(&t.song.id));
                 if !is_dl {
                     return false;
                 }
@@ -200,10 +199,7 @@ pub fn parse_spotify_csv(csv_text: &str) -> Vec<CsvImportEntry> {
     if cleaned.is_empty() {
         return Vec::new();
     }
-    let lines: Vec<&str> = cleaned
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let lines: Vec<&str> = cleaned.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
         return Vec::new();
     }
@@ -211,9 +207,12 @@ pub fn parse_spotify_csv(csv_text: &str) -> Vec<CsvImportEntry> {
         .into_iter()
         .map(|h| h.to_lowercase())
         .collect();
-    let title_idx = headers
-        .iter()
-        .position(|h| matches!(h.as_str(), "track name" | "title" | "song" | "name" | "track"));
+    let title_idx = headers.iter().position(|h| {
+        matches!(
+            h.as_str(),
+            "track name" | "title" | "song" | "name" | "track"
+        )
+    });
     let artist_idx = headers.iter().position(|h| {
         matches!(
             h.as_str(),
@@ -429,7 +428,10 @@ pub fn format_autoplay_diagnostics_line(diag: &AutoPlayDiagnostics) -> String {
 }
 
 /// Builds a compact library overview view-model in Rust.
-pub fn build_library_summary(tracks: &[TrackRecord], playlists: &[PlaylistRecord]) -> LibrarySummary {
+pub fn build_library_summary(
+    tracks: &[TrackRecord],
+    playlists: &[PlaylistRecord],
+) -> LibrarySummary {
     let liked_count = tracks.iter().filter(|t| t.liked).count();
     let downloaded_count = tracks.iter().filter(|t| t.downloaded).count();
     let listened_secs: f64 = tracks.iter().map(|t| t.listened_seconds.max(0.0)).sum();
@@ -448,7 +450,14 @@ mod tests {
     use crate::models::Song;
     use crate::taste::EraPreference;
 
-    fn sample_track(id: &str, title: &str, artist: &str, liked: bool, dl: bool, ts: &str) -> TrackRecord {
+    fn sample_track(
+        id: &str,
+        title: &str,
+        artist: &str,
+        liked: bool,
+        dl: bool,
+        ts: &str,
+    ) -> TrackRecord {
         TrackRecord {
             song: Song {
                 id: id.into(),
@@ -471,26 +480,49 @@ mod tests {
 
     #[test]
     fn reorder_library_filter_and_sort_match_specs() {
-        assert_eq!(reorder_queue_items(&["a", "b", "c", "d"], 0, 2), vec!["b", "c", "a", "d"]);
+        assert_eq!(
+            reorder_queue_items(&["a", "b", "c", "d"], 0, 2),
+            vec!["b", "c", "a", "d"]
+        );
         let tracks = vec![
             sample_track("1", "Zebra", "Bala", true, false, "2026-12-20T00:00:00Z"),
             sample_track("2", "Alpha", "Anirudh", false, true, "2026-12-22T00:00:00Z"),
-            sample_track("3", "Mango", "AR Rahman", true, true, "2026-12-21T00:00:00Z"),
+            sample_track(
+                "3",
+                "Mango",
+                "AR Rahman",
+                true,
+                true,
+                "2026-12-21T00:00:00Z",
+            ),
         ];
-        let az: Vec<_> = filter_and_sort_library_tracks(&tracks, "", LibraryFilter::All, LibrarySort::Az, None)
-            .into_iter()
-            .map(|t| t.song.id)
-            .collect();
+        let az: Vec<_> =
+            filter_and_sort_library_tracks(&tracks, "", LibraryFilter::All, LibrarySort::Az, None)
+                .into_iter()
+                .map(|t| t.song.id)
+                .collect();
         assert_eq!(az, vec!["2", "3", "1"]);
-        let liked: Vec<_> = filter_and_sort_library_tracks(&tracks, "", LibraryFilter::Liked, LibrarySort::Recent, None)
-            .into_iter()
-            .map(|t| t.song.id)
-            .collect();
+        let liked: Vec<_> = filter_and_sort_library_tracks(
+            &tracks,
+            "",
+            LibraryFilter::Liked,
+            LibrarySort::Recent,
+            None,
+        )
+        .into_iter()
+        .map(|t| t.song.id)
+        .collect();
         assert_eq!(liked, vec!["3", "1"]);
-        let dl: Vec<_> = filter_and_sort_library_tracks(&tracks, "anirudh", LibraryFilter::Downloads, LibrarySort::Recent, None)
-            .into_iter()
-            .map(|t| t.song.id)
-            .collect();
+        let dl: Vec<_> = filter_and_sort_library_tracks(
+            &tracks,
+            "anirudh",
+            LibraryFilter::Downloads,
+            LibrarySort::Recent,
+            None,
+        )
+        .into_iter()
+        .map(|t| t.song.id)
+        .collect();
         assert_eq!(dl, vec!["2"]);
     }
 
@@ -527,7 +559,12 @@ mod tests {
             lock_autoplay_language: false,
             ..Default::default()
         };
-        let local_wins = merge_taste_preferences(&local, Some(&remote), Some("2026-12-22T12:00:00Z"), Some("2026-12-22T10:00:00Z"));
+        let local_wins = merge_taste_preferences(
+            &local,
+            Some(&remote),
+            Some("2026-12-22T12:00:00Z"),
+            Some("2026-12-22T10:00:00Z"),
+        );
         assert_eq!(local_wins.preferred_languages, vec!["tamil"]);
         assert_eq!(local_wins.era_preference, EraPreference::Modern);
 

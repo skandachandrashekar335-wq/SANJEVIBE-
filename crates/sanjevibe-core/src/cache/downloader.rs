@@ -1,7 +1,9 @@
-use crate::error::{CoreError, Result};
 use crate::cache::progressive::ProgressiveBuffer;
+use crate::error::{CoreError, Result};
 use crate::perf::{jittered_backoff_ms, CancelToken, PlaybackMetrics};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT,
+};
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -38,7 +40,10 @@ pub fn is_allowed_media_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
     };
-    let Some(host) = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else {
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
         return false;
     };
     if cfg!(test) && (host == "127.0.0.1" || host == "localhost") && parsed.scheme() == "http" {
@@ -101,6 +106,34 @@ pub async fn download_range_parallel(
     .await
 }
 
+struct ProgressiveAbortGuard {
+    buf: Arc<ProgressiveBuffer>,
+    armed: bool,
+}
+
+impl ProgressiveAbortGuard {
+    fn new(buf: Arc<ProgressiveBuffer>) -> Self {
+        Self { buf, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn fail_and_disarm(&mut self, msg: &str) {
+        self.armed = false;
+        self.buf.mark_failed(msg.to_string());
+    }
+}
+
+impl Drop for ProgressiveAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.buf.mark_aborted_if_incomplete();
+        }
+    }
+}
+
 /// Progressively downloads a remote audio stream directly into `buf`'s `.part` file,
 /// publishing bytes immediately after chunk 0 (or every 32 KiB on single-GET) so Symphonia
 /// begins decoding before the full track finishes downloading.
@@ -109,6 +142,38 @@ pub async fn download_range_parallel(
 /// total bytes via `max_bytes_override` when used for bounded P1 prefetching.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_progressive_with_headers(
+    http: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+    start_offset: u64,
+    byte_budget: Option<u64>,
+) -> Result<u64> {
+    let mut guard = ProgressiveAbortGuard::new(buf.clone());
+    let res = download_progressive_inner(
+        http,
+        url,
+        user_agent,
+        origin,
+        buf,
+        cancel,
+        metrics,
+        start_offset,
+        byte_budget,
+    )
+    .await;
+    match &res {
+        Ok(_) => guard.disarm(),
+        Err(e) => guard.fail_and_disarm(&e.to_string()),
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_progressive_inner(
     http: &reqwest::Client,
     url: &str,
     user_agent: &str,
@@ -133,11 +198,14 @@ pub async fn download_progressive_with_headers(
 
     let mut offset = start_offset;
     let first_end = if offset == 0 {
-        let cap = byte_budget.unwrap_or(FIRST_CHUNK_BYTES).min(FIRST_CHUNK_BYTES);
+        let cap = byte_budget
+            .unwrap_or(FIRST_CHUNK_BYTES)
+            .min(FIRST_CHUNK_BYTES);
         cap.saturating_sub(1)
     } else {
         offset + CHUNK_BYTES - 1
     };
+    let requested_first_len = first_end.saturating_sub(start_offset).saturating_add(1);
 
     if offset == 0 {
         let _ = tokio::fs::remove_file(buf.part_path()).await;
@@ -148,20 +216,16 @@ pub async fn download_progressive_with_headers(
     }
     let chunk_t0 = Instant::now();
     let first_res = fetch_chunk_with_fallback_cancel(
-        http,
-        url,
-        user_agent,
-        origin,
-        offset,
-        first_end,
-        &cancel,
-        metrics,
+        http, url, user_agent, origin, offset, first_end, &cancel, metrics,
     )
     .await;
 
     let (first_bytes, total_opt) = match first_res {
         Ok(res) => res,
-        Err(CoreError::Http { status: 403, message }) => {
+        Err(CoreError::Http {
+            status: 403,
+            message,
+        }) => {
             if cancel.is_cancelled() {
                 return Err(CoreError::InvalidState("download cancelled".into()));
             }
@@ -183,6 +247,11 @@ pub async fn download_progressive_with_headers(
         Err(e) => return Err(e),
     };
 
+    if offset.saturating_add(first_bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "audio stream exceeds max size cap ({MAX_AUDIO_FILE_BYTES})"
+        )));
+    }
     if let Some(t) = total_opt {
         if t > MAX_AUDIO_FILE_BYTES {
             return Err(CoreError::InvalidState(format!(
@@ -195,6 +264,7 @@ pub async fn download_progressive_with_headers(
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(start_offset == 0)
         .open(buf.part_path())
         .await?;
     file.seek(SeekFrom::Start(offset)).await?;
@@ -208,9 +278,17 @@ pub async fn download_progressive_with_headers(
 
     let total = match total_opt {
         Some(t) if t > offset => t,
-        _ => {
-            if offset == first_bytes.len() as u64 && start_offset == 0 {
-                let _ = file.sync_all().await;
+        Some(_) => {
+            file.sync_all().await?;
+            drop(file);
+            buf.mark_complete();
+            return Ok(offset);
+        }
+        None => {
+            // Only finalize chunk 0 when the server returned a genuinely short response;
+            // never finalize a full 256 KiB slice just because Content-Range total was "*".
+            if start_offset == 0 && (first_bytes.len() as u64) < requested_first_len {
+                file.sync_all().await?;
                 drop(file);
                 buf.mark_complete();
                 return Ok(offset);
@@ -267,37 +345,53 @@ pub async fn download_progressive_with_headers(
             m.network_requests.fetch_add(1, Ordering::Relaxed);
         }
         match fetch_chunk_with_fallback_cancel(
-            http,
-            url,
-            user_agent,
-            origin,
-            offset,
-            end,
-            &cancel,
-            metrics,
+            http, url, user_agent, origin, offset, end, &cancel, metrics,
         )
         .await
         {
             Ok((bytes, maybe_total)) => {
                 if let Some(t) = maybe_total {
-                    if t <= MAX_AUDIO_FILE_BYTES {
-                        buf.set_total(t);
+                    if t > MAX_AUDIO_FILE_BYTES {
+                        drop(file);
+                        return Err(CoreError::InvalidState(format!(
+                            "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+                        )));
                     }
+                    buf.set_total(t);
                 }
                 if bytes.is_empty() {
                     break;
                 }
+                if offset.saturating_add(bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
+                    drop(file);
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeded max size cap ({MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
                 file.seek(SeekFrom::Start(offset)).await?;
                 file.write_all(&bytes).await?;
                 file.flush().await?;
-                offset = offset.saturating_add(bytes.len() as u64);
+                let got = bytes.len() as u64;
+                offset = offset.saturating_add(got);
                 buf.record_written(offset);
                 chunk_idx += 1;
+                if total == 0 && got < target_chunk {
+                    break;
+                }
             }
-            Err(CoreError::Http { status: 403, message }) => {
+            Err(CoreError::Http { status: 416, .. }) if total == 0 && offset > 0 => {
+                break;
+            }
+            Err(CoreError::Http {
+                status: 403,
+                message,
+            }) => {
                 drop(file);
                 if byte_budget.is_some() || start_offset > 0 {
-                    return Err(CoreError::Http { status: 403, message });
+                    return Err(CoreError::Http {
+                        status: 403,
+                        message,
+                    });
                 }
                 tracing::warn!(
                     "Range {offset}-{end} returned 403 ({message}); escalating for client recovery"
@@ -314,7 +408,7 @@ pub async fn download_progressive_with_headers(
         }
     }
 
-    let _ = file.sync_all().await;
+    file.sync_all().await?;
     drop(file);
     buf.mark_complete();
     Ok(offset)
@@ -334,13 +428,18 @@ async fn download_streaming_get_progressive(
     if let Some(m) = metrics {
         m.network_requests.fetch_add(1, Ordering::Relaxed);
     }
-    let send_fut = http
-        .get(url)
-        .headers(build_media_headers(user_agent, origin))
-        .timeout(Duration::from_secs(12))
-        .send();
+    // Use header timeout (NOT whole-body timeout) so streaming tracks longer than 12s succeed.
+    let send_fut = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.get(url)
+            .headers(build_media_headers(user_agent, origin))
+            .send(),
+    );
     let mut resp = tokio::select! {
-        r = send_fut => r?,
+        r = send_fut => match r {
+            Ok(inner) => inner?,
+            Err(_) => return Err(CoreError::InvalidState("streaming GET header timeout".into())),
+        },
         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
     };
 
@@ -369,7 +468,13 @@ async fn download_streaming_get_progressive(
 
     loop {
         let next = tokio::select! {
-            c = resp.chunk() => c?,
+            c = tokio::time::timeout(Duration::from_secs(10), resp.chunk()) => match c {
+                Ok(inner) => inner?,
+                Err(_) => {
+                    drop(file);
+                    return Err(CoreError::InvalidState("streaming GET chunk read timeout".into()));
+                }
+            },
             _ = cancel.cancelled() => {
                 drop(file);
                 return Err(CoreError::InvalidState("download cancelled".into()));
@@ -403,10 +508,12 @@ async fn download_streaming_get_progressive(
     }
 
     if written == 0 {
-        return Err(CoreError::InvalidState("streaming GET returned 0 bytes".into()));
+        return Err(CoreError::InvalidState(
+            "streaming GET returned 0 bytes".into(),
+        ));
     }
     file.flush().await?;
-    let _ = file.sync_all().await;
+    file.sync_all().await?;
     buf.record_written(written);
     drop(file);
     buf.mark_complete();
@@ -426,7 +533,10 @@ async fn fetch_chunk_with_fallback_cancel(
 ) -> Result<(Vec<u8>, Option<u64>)> {
     match fetch_range_once_cancel(http, url, user_agent, origin, from, to, false, cancel).await {
         Ok(v) => Ok(v),
-        Err(CoreError::Http { status: 403, message }) => {
+        Err(CoreError::Http {
+            status: 403,
+            message,
+        }) => {
             if cancel.is_cancelled() {
                 return Err(CoreError::InvalidState("download cancelled".into()));
             }
@@ -476,6 +586,13 @@ async fn fetch_range_once_cancel(
         match resp_res {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 200 && from > 0 {
+                    let diag = format_response_diag(resp.headers());
+                    return Err(CoreError::Http {
+                        status: 200,
+                        message: format!("unexpected full-body 200 for range {from}-{to} ({diag})"),
+                    });
+                }
                 if status == 206 || status == 200 {
                     let total = resp
                         .headers()
@@ -506,13 +623,13 @@ async fn fetch_range_once_cancel(
                     status,
                     message: format!("range {from}-{to} failed ({diag})"),
                 };
-                if status == 403 || status == 404 || status == 410 {
+                if matches!(status, 403 | 404 | 410 | 416) {
                     return Err(err);
                 }
                 last_err = Some(err);
             }
             Err(e) => {
-                last_err = Some(CoreError::Network(e));
+                last_err = Some(CoreError::from(e));
             }
         }
         if attempt == 0 {
@@ -529,6 +646,26 @@ async fn fetch_range_once_cancel(
 /// Progressively downloads a YouTube HLS audio stream (`itag 234`/`233` ADTS AAC segments),
 /// publishing bytes to `buf` after segment 0 and every subsequent segment so playback starts early.
 pub async fn download_hls_progressive(
+    http: &reqwest::Client,
+    master_url: &str,
+    user_agent: &str,
+    origin: Option<&str>,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    metrics: Option<&PlaybackMetrics>,
+) -> Result<u64> {
+    let mut guard = ProgressiveAbortGuard::new(buf.clone());
+    let res =
+        download_hls_progressive_inner(http, master_url, user_agent, origin, buf, cancel, metrics)
+            .await;
+    match &res {
+        Ok(_) => guard.disarm(),
+        Err(e) => guard.fail_and_disarm(&e.to_string()),
+    }
+    res
+}
+
+async fn download_hls_progressive_inner(
     http: &reqwest::Client,
     master_url: &str,
     user_agent: &str,
@@ -561,10 +698,16 @@ pub async fn download_hls_progressive(
     if m_status != 200 {
         return Err(CoreError::Http {
             status: m_status,
-            message: format!("HLS master manifest failed ({})", format_response_diag(master_resp.headers())),
+            message: format!(
+                "HLS master manifest failed ({})",
+                format_response_diag(master_resp.headers())
+            ),
         });
     }
-    let master_bytes = read_response_capped(master_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let master_bytes = tokio::select! {
+        b = read_response_capped(master_resp, MAX_HLS_MANIFEST_BYTES) => b?,
+        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+    };
     let master_text = String::from_utf8_lossy(&master_bytes);
     let audio_pl_url = parse_hls_audio_playlist_url(&master_text).ok_or_else(|| {
         CoreError::NotFound("No audio-only playlist found in HLS master manifest".into())
@@ -581,14 +724,22 @@ pub async fn download_hls_progressive(
     if p_status != 200 {
         return Err(CoreError::Http {
             status: p_status,
-            message: format!("HLS audio playlist failed ({})", format_response_diag(pl_resp.headers())),
+            message: format!(
+                "HLS audio playlist failed ({})",
+                format_response_diag(pl_resp.headers())
+            ),
         });
     }
-    let pl_bytes = read_response_capped(pl_resp, MAX_HLS_MANIFEST_BYTES).await?;
+    let pl_bytes = tokio::select! {
+        b = read_response_capped(pl_resp, MAX_HLS_MANIFEST_BYTES) => b?,
+        _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+    };
     let pl_text = String::from_utf8_lossy(&pl_bytes);
     let segments = parse_hls_segment_urls(&pl_text);
     if segments.is_empty() {
-        return Err(CoreError::NotFound("HLS audio playlist contained 0 segments".into()));
+        return Err(CoreError::NotFound(
+            "HLS audio playlist contained 0 segments".into(),
+        ));
     }
 
     let mut file = tokio::fs::File::create(buf.part_path()).await?;
@@ -620,15 +771,30 @@ pub async fn download_hls_progressive(
                 Ok(resp) => {
                     let s = resp.status().as_u16();
                     if s == 200 || s == 206 {
-                        seg_bytes = Some(read_response_capped(resp, MAX_HLS_SEGMENT_BYTES).await?);
+                        let raw_bytes = tokio::select! {
+                            b = read_response_capped(resp, MAX_HLS_SEGMENT_BYTES) => b?,
+                            _ = cancel.cancelled() => {
+                                drop(file);
+                                return Err(CoreError::InvalidState("download cancelled".into()));
+                            }
+                        };
+                        seg_bytes = Some(raw_bytes);
                         break;
                     }
-                    last_err = Some(CoreError::Http {
+                    let err = CoreError::Http {
                         status: s,
-                        message: format!("HLS segment {idx} failed ({})", format_response_diag(resp.headers())),
-                    });
+                        message: format!(
+                            "HLS segment {idx} failed ({})",
+                            format_response_diag(resp.headers())
+                        ),
+                    };
+                    if matches!(s, 403 | 404 | 410) {
+                        drop(file);
+                        return Err(err);
+                    }
+                    last_err = Some(err);
                 }
-                Err(e) => last_err = Some(CoreError::Network(e)),
+                Err(e) => last_err = Some(CoreError::from(e)),
             }
             if attempt == 0 {
                 let d = jittered_backoff_ms(180, attempt, 500, idx as u64);
@@ -643,7 +809,9 @@ pub async fn download_hls_progressive(
         }
         let Some(raw) = seg_bytes else {
             drop(file);
-            return Err(last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into())));
+            return Err(
+                last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into()))
+            );
         };
         let stripped = strip_leading_id3v2(&raw);
         if written.saturating_add(stripped.len() as u64) > MAX_AUDIO_FILE_BYTES {
@@ -659,9 +827,11 @@ pub async fn download_hls_progressive(
     }
 
     if written == 0 {
-        return Err(CoreError::InvalidState("HLS audio stream produced 0 bytes".into()));
+        return Err(CoreError::InvalidState(
+            "HLS audio stream produced 0 bytes".into(),
+        ));
     }
-    let _ = file.sync_all().await;
+    file.sync_all().await?;
     drop(file);
     buf.mark_complete();
     Ok(written)
@@ -693,26 +863,34 @@ pub async fn download_with_headers(
     let part_path = dest.with_extension("part");
     let _ = tokio::fs::remove_file(&part_path).await;
 
-    let first_res = fetch_chunk_with_fallback(
-        http,
-        url,
-        user_agent,
-        origin,
-        0,
-        FIRST_CHUNK_BYTES - 1,
-    )
-    .await;
+    let first_res =
+        fetch_chunk_with_fallback(http, url, user_agent, origin, 0, FIRST_CHUNK_BYTES - 1).await;
 
     let (first_bytes, total_opt) = match first_res {
         Ok(res) => res,
-        Err(CoreError::Http { status: 403, message }) => {
-            tracing::warn!("Range 0 failed with 403 ({message}); trying streaming single-GET fallback");
-            return download_streaming_get(http, url, user_agent, origin, &part_path, dest, on_progress).await;
+        Err(CoreError::Http {
+            status: 403,
+            message,
+        }) => {
+            tracing::warn!(
+                "Range 0 failed with 403 ({message}); trying streaming single-GET fallback"
+            );
+            return download_streaming_get(
+                http,
+                url,
+                user_agent,
+                origin,
+                &part_path,
+                dest,
+                on_progress,
+            )
+            .await;
         }
         Err(e) => return Err(e),
     };
 
-    // If server ignored Range (200 whole body) or total fits inside chunk 0, write directly.
+    // Only treat chunk 0 as complete when total is known and fits, or the server returned
+    // a short response. Never truncate a full 256 KiB slice when Content-Range total is "*".
     let total = match total_opt {
         Some(t) if t > MAX_AUDIO_FILE_BYTES => {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -721,17 +899,29 @@ pub async fn download_with_headers(
             )));
         }
         Some(t) if t > first_bytes.len() as u64 => t,
-        _ => {
+        Some(_) => {
             let mut file = tokio::fs::File::create(&part_path).await?;
             file.write_all(&first_bytes).await?;
             file.flush().await?;
-            let _ = file.sync_all().await;
+            file.sync_all().await?;
             tokio::fs::rename(&part_path, dest).await?;
             if let Some(cb) = on_progress {
                 cb(1.0);
             }
             return Ok(());
         }
+        None if (first_bytes.len() as u64) < FIRST_CHUNK_BYTES => {
+            let mut file = tokio::fs::File::create(&part_path).await?;
+            file.write_all(&first_bytes).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            tokio::fs::rename(&part_path, dest).await?;
+            if let Some(cb) = on_progress {
+                cb(1.0);
+            }
+            return Ok(());
+        }
+        None => 0,
     };
 
     let mut file = tokio::fs::OpenOptions::new()
@@ -740,40 +930,83 @@ pub async fn download_with_headers(
         .truncate(true)
         .open(&part_path)
         .await?;
-    file.set_len(total).await?;
+    if total > 0 {
+        file.set_len(total).await?;
+    }
     file.seek(SeekFrom::Start(0)).await?;
     file.write_all(&first_bytes).await?;
 
     let mut offset = first_bytes.len() as u64;
-    let total_chunks = ((total.saturating_sub(1)) / CHUNK_BYTES + 1).max(1) as f64;
+    let total_chunks = if total > 0 {
+        ((total.saturating_sub(1)) / CHUNK_BYTES + 1).max(1) as f64
+    } else {
+        1.0
+    };
     let mut completed = 1usize;
-    if let Some(ref cb) = on_progress {
-        cb((completed as f64 / total_chunks).min(1.0));
+    if total > 0 {
+        if let Some(ref cb) = on_progress {
+            cb((completed as f64 / total_chunks).min(1.0));
+        }
     }
 
     // Sequential gently paced chunk loop (`MAX_CONCURRENT_CHUNKS == 1`)
     debug_assert_eq!(MAX_CONCURRENT_CHUNKS, 1);
-    while offset < total {
-        let end = (offset + CHUNK_BYTES).min(total) - 1;
+    while total == 0 || offset < total {
+        let end = if total > 0 {
+            (offset + CHUNK_BYTES).min(total) - 1
+        } else {
+            offset + CHUNK_BYTES - 1
+        };
         tokio::time::sleep(std::time::Duration::from_millis(CHUNK_PACE_MS)).await;
 
         match fetch_chunk_with_fallback(http, url, user_agent, origin, offset, end).await {
             Ok((bytes, _)) => {
+                if bytes.is_empty() {
+                    break;
+                }
+                if offset.saturating_add(bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeded max size cap ({MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
                 file.seek(SeekFrom::Start(offset)).await?;
                 file.write_all(&bytes).await?;
-                offset = offset.saturating_add(bytes.len() as u64);
+                let got = bytes.len() as u64;
+                offset = offset.saturating_add(got);
                 completed += 1;
-                if let Some(ref cb) = on_progress {
-                    cb((completed as f64 / total_chunks).min(1.0));
+                if total > 0 {
+                    if let Some(ref cb) = on_progress {
+                        cb((completed as f64 / total_chunks).min(1.0));
+                    }
+                }
+                if total == 0 && got < CHUNK_BYTES {
+                    break;
                 }
             }
-            Err(CoreError::Http { status: 403, message }) => {
+            Err(CoreError::Http { status: 416, .. }) if total == 0 && offset > 0 => {
+                break;
+            }
+            Err(CoreError::Http {
+                status: 403,
+                message,
+            }) => {
                 tracing::warn!(
                     "Range {offset}-{end} returned 403 ({message}); switching to streaming single-GET fallback"
                 );
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
-                return download_streaming_get(http, url, user_agent, origin, &part_path, dest, on_progress).await;
+                return download_streaming_get(
+                    http,
+                    url,
+                    user_agent,
+                    origin,
+                    &part_path,
+                    dest,
+                    on_progress,
+                )
+                .await;
             }
             Err(e) => {
                 drop(file);
@@ -784,7 +1017,7 @@ pub async fn download_with_headers(
     }
 
     file.flush().await?;
-    let _ = file.sync_all().await;
+    file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&part_path, dest).await?;
     Ok(())
@@ -800,7 +1033,10 @@ async fn fetch_chunk_with_fallback(
 ) -> Result<(Vec<u8>, Option<u64>)> {
     match fetch_range_once(http, url, user_agent, origin, from, to, false).await {
         Ok(v) => Ok(v),
-        Err(CoreError::Http { status: 403, message }) => {
+        Err(CoreError::Http {
+            status: 403,
+            message,
+        }) => {
             tracing::warn!(
                 "HTTP Range header rejected (403) for bytes {from}-{to}: {message}; retrying with &range= query param"
             );
@@ -833,6 +1069,13 @@ async fn fetch_range_once(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 200 && from > 0 {
+                    let diag = format_response_diag(resp.headers());
+                    return Err(CoreError::Http {
+                        status: 200,
+                        message: format!("unexpected full-body 200 for range {from}-{to} ({diag})"),
+                    });
+                }
                 if status == 206 || status == 200 {
                     let total = resp
                         .headers()
@@ -863,14 +1106,14 @@ async fn fetch_range_once(
                     status,
                     message: format!("range {from}-{to} failed ({diag})"),
                 };
-                // Do not waste retries on 403 inside the same mode; escalate immediately to fallback/next client
-                if status == 403 {
+                // Do not waste retries on 403/404/410/416 inside the same mode; escalate immediately
+                if matches!(status, 403 | 404 | 410 | 416) {
                     return Err(err);
                 }
                 last_err = Some(err);
             }
             Err(e) => {
-                last_err = Some(CoreError::Network(e));
+                last_err = Some(CoreError::from(e));
             }
         }
         if attempt == 0 {
@@ -934,11 +1177,13 @@ async fn download_streaming_get(
 
     if written == 0 {
         let _ = tokio::fs::remove_file(part_path).await;
-        return Err(CoreError::InvalidState("streaming GET returned 0 bytes".into()));
+        return Err(CoreError::InvalidState(
+            "streaming GET returned 0 bytes".into(),
+        ));
     }
 
     file.flush().await?;
-    let _ = file.sync_all().await;
+    file.sync_all().await?;
     drop(file);
     tokio::fs::rename(part_path, dest).await?;
     if let Some(cb) = on_progress {
@@ -950,8 +1195,9 @@ async fn download_streaming_get(
 /// Builds consistent media headers matching the InnerTube client that resolved the stream URL.
 pub fn build_media_headers(user_agent: &str, origin: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    let ua = HeaderValue::from_str(user_agent)
-        .unwrap_or_else(|_| HeaderValue::from_static(crate::innertube::client::ANDROID_VR.user_agent));
+    let ua = HeaderValue::from_str(user_agent).unwrap_or_else(|_| {
+        HeaderValue::from_static(crate::innertube::client::ANDROID_VR.user_agent)
+    });
     headers.insert(USER_AGENT, ua);
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
     headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
@@ -991,7 +1237,14 @@ pub fn with_range_query_param(raw_url: &str, from: u64, to: u64) -> String {
 }
 
 fn format_response_diag(headers: &HeaderMap) -> String {
-    let keys = ["server", "content-type", "content-length", "x-content-type-options", "x-restrict", "date"];
+    let keys = [
+        "server",
+        "content-type",
+        "content-length",
+        "x-content-type-options",
+        "x-restrict",
+        "date",
+    ];
     let mut parts = Vec::new();
     for key in keys {
         if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
@@ -1132,7 +1385,9 @@ pub async fn download_hls_audio(
     let pl_text = String::from_utf8_lossy(&pl_bytes);
     let segments = parse_hls_segment_urls(&pl_text);
     if segments.is_empty() {
-        return Err(CoreError::NotFound("HLS audio playlist contained 0 segments".into()));
+        return Err(CoreError::NotFound(
+            "HLS audio playlist contained 0 segments".into(),
+        ));
     }
 
     let mut file = tokio::fs::File::create(&part_path).await?;
@@ -1162,7 +1417,7 @@ pub async fn download_hls_audio(
                     });
                 }
                 Err(e) => {
-                    last_err = Some(CoreError::Network(e));
+                    last_err = Some(CoreError::from(e));
                 }
             }
             if attempt == 0 {
@@ -1172,7 +1427,9 @@ pub async fn download_hls_audio(
         let Some(raw) = seg_bytes else {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into())));
+            return Err(
+                last_err.unwrap_or_else(|| CoreError::InvalidState("HLS segment failed".into()))
+            );
         };
         let stripped = strip_leading_id3v2(&raw);
         if written.saturating_add(stripped.len() as u64) > MAX_AUDIO_FILE_BYTES {
@@ -1192,14 +1449,19 @@ pub async fn download_hls_audio(
     if written == 0 {
         drop(file);
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(CoreError::InvalidState("HLS audio stream produced 0 bytes".into()));
+        return Err(CoreError::InvalidState(
+            "HLS audio stream produced 0 bytes".into(),
+        ));
     }
 
     file.flush().await?;
     let _ = file.sync_all().await;
     drop(file);
     tokio::fs::rename(&part_path, dest).await?;
-    tracing::info!("Downloaded HLS ADTS AAC ({} segments, {written} bytes)", segments.len());
+    tracing::info!(
+        "Downloaded HLS ADTS AAC ({} segments, {written} bytes)",
+        segments.len()
+    );
     Ok(())
 }
 
@@ -1222,7 +1484,10 @@ mod tests {
         let headers = build_media_headers(ua, Some("https://www.youtube.com"));
         assert_eq!(headers.get(USER_AGENT).unwrap().to_str().unwrap(), ua);
         assert_eq!(headers.get(ACCEPT).unwrap().to_str().unwrap(), "*/*");
-        assert_eq!(headers.get(CONNECTION).unwrap().to_str().unwrap(), "keep-alive");
+        assert_eq!(
+            headers.get(CONNECTION).unwrap().to_str().unwrap(),
+            "keep-alive"
+        );
         assert_eq!(
             headers.get(ORIGIN).unwrap().to_str().unwrap(),
             "https://www.youtube.com"
@@ -1260,7 +1525,10 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("user-agent:")) {
+                if let Some(line) = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+                {
                     seen_ua_srv.lock().await.push(line.to_string());
                 }
                 if req_idx < 2 {
@@ -1370,18 +1638,245 @@ mod tests {
         assert_eq!(parse_hls_segment_urls(pl).len(), 2);
 
         // Synthetic ID3v2 header of 4 bytes payload (size=4) followed by ADTS syncword 0xFF 0xF1
-        let seg = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1, 0x50];
+        let seg = [
+            b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1, 0x50,
+        ];
         assert_eq!(strip_leading_id3v2(&seg), &[0xff, 0xf1, 0x50]);
     }
 
     #[test]
     fn media_url_allowlist_blocks_untrusted_and_non_https_hosts() {
-        assert!(is_allowed_media_url("https://rr1---sn.googlevideo.com/videoplayback?itag=140"));
-        assert!(is_allowed_media_url("https://manifest.googlevideo.com/api/manifest/hls_playlist/x"));
-        assert!(!is_allowed_media_url("https://evil.example/googlevideo.com/audio.m4a"));
-        assert!(!is_allowed_media_url("https://user:pass@rr1.googlevideo.com/a"));
+        assert!(is_allowed_media_url(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=140"
+        ));
+        assert!(is_allowed_media_url(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/x"
+        ));
+        assert!(!is_allowed_media_url(
+            "https://evil.example/googlevideo.com/audio.m4a"
+        ));
+        assert!(!is_allowed_media_url(
+            "https://user:pass@rr1.googlevideo.com/a"
+        ));
         assert!(!is_allowed_media_url("https://rr1.googlevideo.com:8443/a"));
         assert!(!is_allowed_media_url("http://rr1.googlevideo.com/a"));
         assert!(!is_allowed_media_url("file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn progressive_streaming_starts_before_full_body_finishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total_size = 768 * 1024usize;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+        let payload_srv = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("Range: bytes=0-262143");
+                let spec = range_line.split('=').nth(1).unwrap_or("0-262143").trim();
+                let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "262143"));
+                let start = s_str.parse::<usize>().unwrap_or(0);
+                let end = e_str
+                    .parse::<usize>()
+                    .unwrap_or(total_size - 1)
+                    .min(total_size - 1);
+                if start > 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let slice = &payload_srv[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+                if end + 1 >= total_size {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("prog.part");
+        let dest = tmp.path().join("prog.m4a");
+        let cancel = CancelToken::new();
+        let pb = ProgressiveBuffer::new(part, dest.clone(), cancel.clone());
+        let client = reqwest::Client::new();
+        let pb_dl = pb.clone();
+        let dl_task = tokio::spawn(async move {
+            download_progressive_with_headers(
+                &client,
+                &format!("http://{addr}/videoplayback?itag=140"),
+                "SanjeVibeTest/2.0",
+                None,
+                pb_dl,
+                cancel,
+                None,
+                0,
+                None,
+            )
+            .await
+        });
+
+        let t0 = Instant::now();
+        pb.wait_for_bytes(192 * 1024)
+            .await
+            .expect("initial playable chunk ready");
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        assert!(!pb.is_complete());
+
+        dl_task
+            .await
+            .unwrap()
+            .expect("progressive download completes");
+        srv.await.unwrap();
+        assert!(pb.is_complete());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn unknown_total_206_does_not_truncate_at_first_chunk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total_size = FIRST_CHUNK_BYTES as usize + 50_000;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 239) as u8).collect();
+        let payload_srv = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("Range: bytes=0-0");
+                let spec = range_line.split('=').nth(1).unwrap_or("0-0").trim();
+                let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "0"));
+                let start = s_str.parse::<usize>().unwrap();
+                let end = e_str.parse::<usize>().unwrap().min(total_size - 1);
+                let slice = &payload_srv[start..=end];
+                // Intentionally emit wildcard total `*` so total_opt is None!
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(slice).await.unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("wildcard.part");
+        let dest = tmp.path().join("wildcard.m4a");
+        let pb = ProgressiveBuffer::new(part, dest.clone(), CancelToken::new());
+        let client = reqwest::Client::new();
+        let got = download_progressive_with_headers(
+            &client,
+            &format!("http://{addr}/videoplayback?itag=140"),
+            "SanjeVibeTest/2.0",
+            None,
+            pb.clone(),
+            CancelToken::new(),
+            None,
+            0,
+            None,
+        )
+        .await
+        .expect("wildcard total download should fetch full body");
+        srv.await.unwrap();
+        assert_eq!(got, total_size as u64);
+        assert!(pb.is_complete());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn range_200_on_nonzero_offset_is_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = b"FULL_BODY_SHOULD_NOT_APPEND";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+
+        let client = reqwest::Client::new();
+        let err = fetch_range_once_cancel(
+            &client,
+            &format!("http://{addr}/videoplayback?itag=140"),
+            "SanjeVibeTest/2.0",
+            None,
+            1024,
+            2047,
+            false,
+            &CancelToken::new(),
+        )
+        .await
+        .expect_err("200 on offset > 0 must be rejected");
+        srv.await.unwrap();
+        assert!(matches!(err, CoreError::Http { status: 200, .. }));
+    }
+
+    #[tokio::test]
+    async fn progressive_error_marks_buffer_failed_so_wait_for_bytes_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pb = ProgressiveBuffer::new(
+            tmp.path().join("bad.part"),
+            tmp.path().join("bad.m4a"),
+            CancelToken::new(),
+        );
+        let client = reqwest::Client::new();
+        let pb_dl = pb.clone();
+        let _dl_task = tokio::spawn(async move {
+            download_progressive_with_headers(
+                &client,
+                "https://evil.example/audio.m4a",
+                "SanjeVibeTest/2.0",
+                None,
+                pb_dl,
+                CancelToken::new(),
+                None,
+                0,
+                None,
+            )
+            .await
+        });
+        let res = tokio::time::timeout(Duration::from_secs(1), pb.wait_for_bytes(1024))
+            .await
+            .expect("wait_for_bytes must not hang when download fails");
+        assert!(res.is_err());
+        assert!(pb.is_failed());
     }
 }

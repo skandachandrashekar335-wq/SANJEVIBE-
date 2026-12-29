@@ -51,6 +51,7 @@ SIGNING_BLOCK = """
             keyPassword = keyPassVal
             enableV1Signing = true
             enableV2Signing = true
+            enableV3Signing = true
         }
     }
 """
@@ -183,7 +184,10 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
         for imp in (
             "import android.app.Dialog",
             "import android.content.Context",
+            "import android.graphics.Bitmap",
             "import android.graphics.Color",
+            "import android.net.http.SslError",
+            "import android.os.Build",
             "import android.os.Bundle",
             "import android.security.keystore.KeyGenParameterSpec",
             "import android.security.keystore.KeyProperties",
@@ -192,13 +196,17 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
             "import android.view.ViewGroup",
             "import android.webkit.CookieManager",
             "import android.webkit.JavascriptInterface",
+            "import android.webkit.SslErrorHandler",
+            "import android.webkit.WebResourceError",
             "import android.webkit.WebResourceRequest",
+            "import android.webkit.WebResourceResponse",
             "import android.webkit.WebSettings",
             "import android.webkit.WebView",
             "import android.webkit.WebViewClient",
             "import android.widget.Button",
             "import android.widget.LinearLayout",
             "import android.widget.TextView",
+            "import androidx.activity.OnBackPressedCallback",
             "import androidx.core.view.WindowCompat",
             "import androidx.credentials.CredentialManager",
             "import androidx.credentials.CustomCredential",
@@ -230,12 +238,42 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
             text = "".join(out)
 
         status_snippet = (
-            '    WindowCompat.setDecorFitsSystemWindows(window, true)\n'
-            '    window.statusBarColor = Color.parseColor("#0B0F14")\n'
-            '    window.navigationBarColor = Color.parseColor("#0B0F14")\n'
+            '    val bg = Color.parseColor("#0B0F14")\n'
+            '    window.decorView.setBackgroundColor(bg)\n'
+            '    if (Build.VERSION.SDK_INT >= 35) {\n'
+            '      WindowCompat.setDecorFitsSystemWindows(window, false)\n'
+            '    } else {\n'
+            '      WindowCompat.setDecorFitsSystemWindows(window, true)\n'
+            '      @Suppress("DEPRECATION")\n'
+            '      window.statusBarColor = Color.parseColor("#0B0F14")\n'
+            '      @Suppress("DEPRECATION")\n'
+            '      window.navigationBarColor = bg\n'
+            '    }\n'
             '    val controller = WindowCompat.getInsetsController(window, window.decorView)\n'
             '    controller.isAppearanceLightStatusBars = false\n'
             '    controller.isAppearanceLightNavigationBars = false\n'
+            '    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {\n'
+            '      override fun handleOnBackPressed() {\n'
+            '        val wv = svWebView\n'
+            '        if (wv == null) {\n'
+            '          isEnabled = false\n'
+            '          onBackPressedDispatcher.onBackPressed()\n'
+            '          isEnabled = true\n'
+            '          return\n'
+            '        }\n'
+            '        wv.evaluateJavascript(\n'
+            '          "(function(){return window.__SANJEVIBE_ON_BACK__?Boolean(window.__SANJEVIBE_ON_BACK__()):false;})()"\n'
+            '        ) { result ->\n'
+            '          if (result != "true") {\n'
+            '            runOnUiThread {\n'
+            '              isEnabled = false\n'
+            '              onBackPressedDispatcher.onBackPressed()\n'
+            '              isEnabled = true\n'
+            '            }\n'
+            '          }\n'
+            '        }\n'
+            '      }\n'
+            '    })\n'
         )
         # If Tauri v2 already generated override fun onCreate(...), inject right after super.onCreate(...)
         if "statusBarColor" not in text:
@@ -347,16 +385,52 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "      CookieManager.getInstance().flush()\n"
                 "    } catch (_: Exception) {}\n"
                 "  }\n\n"
+                "  private fun isTrustedOriginUrl(rawUrl: String?): Boolean {\n"
+                '    val cur = rawUrl ?: return false\n'
+                '    return cur.startsWith("http://tauri.localhost") || cur.startsWith("https://tauri.localhost") || cur.startsWith("tauri://localhost")\n'
+                "  }\n\n"
+                "  private fun injectNativeAuth(wv: WebView?) {\n"
+                "    wv ?: return\n"
+                "    wv.post {\n"
+                "      wv.evaluateJavascript(\n"
+                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});},signInYouTubeMusic:function(){return new Promise(function(res,rej){window.__svYtResolve=res;window.__svYtReject=rej;window.SanjeVibeAndroidAuth.signInYouTubeMusic();});},loadSecureSession:function(){return new Promise(function(res){window.__svLoadResolve=res;window.SanjeVibeAndroidAuth.loadSecureSession();});},clearSecureSession:function(){window.SanjeVibeAndroidAuth.clearSecureSession();}};void 0;",\n'
+                "        null\n"
+                "      )\n"
+                "    }\n"
+                "  }\n\n"
                 "  override fun onWebViewCreate(webView: WebView) {\n"
                 "    super.onWebViewCreate(webView)\n"
                 "    migrateLegacyPlaintextSession()\n"
                 "    svWebView = webView\n"
                 '    webView.addJavascriptInterface(NativeAuthBridge(), "SanjeVibeAndroidAuth")\n'
-                "    webView.post {\n"
-                "      webView.evaluateJavascript(\n"
-                '        "window.__SANJEVIBE_NATIVE_AUTH__={signInWithGoogle:function(){return new Promise(function(res,rej){window.__svAuthResolve=res;window.__svAuthReject=rej;window.SanjeVibeAndroidAuth.signIn();});},signInYouTubeMusic:function(){return new Promise(function(res,rej){window.__svYtResolve=res;window.__svYtReject=rej;window.SanjeVibeAndroidAuth.signInYouTubeMusic();});},loadSecureSession:function(){return new Promise(function(res){window.__svLoadResolve=res;window.SanjeVibeAndroidAuth.loadSecureSession();});},clearSecureSession:function(){window.SanjeVibeAndroidAuth.clearSecureSession();}};void 0;",\n'
-                "        null\n"
-                "      )\n"
+                "    injectNativeAuth(webView)\n"
+                "    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+                "      val existingClient = webView.webViewClient\n"
+                "      webView.webViewClient = object : WebViewClient() {\n"
+                "        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {\n"
+                "          return existingClient.shouldOverrideUrlLoading(view, request)\n"
+                "        }\n"
+                "        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {\n"
+                "          return existingClient.shouldInterceptRequest(view, request)\n"
+                "        }\n"
+                "        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {\n"
+                "          existingClient.onPageStarted(view, url, favicon)\n"
+                "          if (isTrustedOriginUrl(url)) injectNativeAuth(view)\n"
+                "        }\n"
+                "        override fun onPageFinished(view: WebView, url: String?) {\n"
+                "          existingClient.onPageFinished(view, url)\n"
+                "          if (isTrustedOriginUrl(url)) injectNativeAuth(view)\n"
+                "        }\n"
+                "        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {\n"
+                "          existingClient.onReceivedError(view, request, error)\n"
+                "        }\n"
+                "        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {\n"
+                "          existingClient.onReceivedHttpError(view, request, errorResponse)\n"
+                "        }\n"
+                "        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {\n"
+                "          existingClient.onReceivedSslError(view, handler, error)\n"
+                "        }\n"
+                "      }\n"
                 "    }\n"
                 "  }\n\n"
                 "  override fun onResume() {\n"
@@ -650,6 +724,7 @@ android {
         assert 'versionName = "1.1.0"' in out
         assert "enableV1Signing = true" in out
         assert "enableV2Signing = true" in out
+        assert "enableV3Signing = true" in out
         assert 'signingConfig = signingConfigs.getByName("release")' in out
         assert "isMinifyEnabled = false" in out
         assert out.count('id("com.google.gms.google-services")') == 1
@@ -674,6 +749,12 @@ android {
         assert kt_out.count("NativeAuthBridge") == 2  # class decl + instantiation
         assert "JSONObject.quote" in kt_out
         assert 'window.statusBarColor = Color.parseColor("#0B0F14")' in kt_out
+        assert "Build.VERSION.SDK_INT >= 35" in kt_out
+        assert "OnBackPressedCallback" in kt_out
+        assert "__SANJEVIBE_ON_BACK__" in kt_out
+        assert "override fun onPageStarted(" in kt_out
+        assert "override fun onPageFinished(" in kt_out
+        assert "injectNativeAuth(view)" in kt_out
         # Sign-in must harvest cookies from every Google auth domain, not just YouTube Music,
         # and merge them without clobbering SAPISID/SID first.
         assert 'getCookie("https://accounts.google.com")' in kt_out

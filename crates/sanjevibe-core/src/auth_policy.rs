@@ -127,7 +127,9 @@ impl RetryBackoffPolicy {
     pub fn delay_for_attempt(&self, attempt: u32) -> u64 {
         let shift = attempt.min(20);
         let mult = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
-        self.base_delay_ms.saturating_mul(mult).min(self.max_delay_ms)
+        self.base_delay_ms
+            .saturating_mul(mult)
+            .min(self.max_delay_ms)
     }
 
     /// Whether another silent retry is permitted after `failures` consecutive failures.
@@ -143,7 +145,11 @@ mod tests {
     #[test]
     fn permission_denied_is_never_unauthorized_or_revoked() {
         assert_eq!(
-            classify_auth_error(Some(403), Some("permission-denied"), Some("Missing or insufficient permissions")),
+            classify_auth_error(
+                Some(403),
+                Some("permission-denied"),
+                Some("Missing or insufficient permissions")
+            ),
             AuthErrorClass::PermissionDenied
         );
         assert_eq!(
@@ -155,7 +161,12 @@ mod tests {
     #[test]
     fn unauthorized_retries_once_and_only_revocation_clears_session() {
         assert_eq!(
-            decide_refresh_action(Some(401), Some("unauthenticated"), Some("Request failed with status 401"), false),
+            decide_refresh_action(
+                Some(401),
+                Some("unauthenticated"),
+                Some("Request failed with status 401"),
+                false
+            ),
             RefreshDecision::RetryWithForcedRefresh
         );
         assert_eq!(
@@ -163,11 +174,21 @@ mod tests {
             RefreshDecision::RethrowWithoutClearing
         );
         assert_eq!(
-            decide_refresh_action(None, None, Some("invalid_grant: refresh token revoked"), false),
+            decide_refresh_action(
+                None,
+                None,
+                Some("invalid_grant: refresh token revoked"),
+                false
+            ),
             RefreshDecision::RevokeSession
         );
         assert_eq!(
-            decide_refresh_action(Some(429), Some("resource-exhausted"), Some("rate limit"), false),
+            decide_refresh_action(
+                Some(429),
+                Some("resource-exhausted"),
+                Some("rate limit"),
+                false
+            ),
             RefreshDecision::RethrowWithoutClearing
         );
     }
