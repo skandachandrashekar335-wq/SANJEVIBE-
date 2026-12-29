@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement to the listening experience
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Mention the platform and what gets in your way. Keep personal information out of public reports.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How should it work?
+      description: Describe your preferred experience and any alternatives you have tried.
+    validations:
+      required: true

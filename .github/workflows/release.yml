@@ -367,9 +367,10 @@ jobs:
           body: |
             > **Unofficial, independent, open-source client (GPL-3.0).** Not affiliated with YouTube, Google, Spotify, or Apple. See [DISCLAIMER.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/DISCLAIMER.md) and [PRIVACY.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/PRIVACY.md).
 
-            ### Install & Play Protect Notes
-            - **macOS (`arm64` `.dmg`):** Unsigned/ad-hoc build — see [docs/INSTALL-MAC.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/INSTALL-MAC.md) (`System Settings → Privacy & Security → Open Anyway`).
-            - **Windows (`x64` `.msi` / `.exe`):** Unsigned installer (click *More info → Run anyway* if SmartScreen prompts).
-            - **Android (`.apk`, signed `v1`/`v2` release):** Signed with permanent release key (SHA-256 cert fingerprint: `38:C0:01:67:98:E0:14:D5:B4:E7:B0:99:EF:00:71:6A:A9:2D:07:F4:8C:CE:E3:13:AF:23:23:5F:E8:62:D8:C4`). If Google Play Protect prompts on sideload, tap **More details → Install anyway**.
+            ### Installation and verification
+            Read the [platform guide](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/README.md#install) and verify your chosen package against this release’s `SHA256SUMS.txt`. Keep device protections enabled. Stop on a mismatch or if you cannot establish trust.
+
+            - **macOS** — Apple Silicon DMG. See the [Mac guide](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/docs/INSTALL-MAC.md).
+            - **Windows** — Choose one unsigned x64 installer, EXE or MSI.
+            - **Android** — Signed ARM APK. The release certificate SHA-256 fingerprint is `38:C0:01:67:98:E0:14:D5:B4:E7:B0:99:EF:00:71:6A:A9:2D:07:F4:8C:CE:E3:13:AF:23:23:5F:E8:62:D8:C4`.
             - **iOS (experimental)** — ${{ steps.assets.outputs.ios }}
-            - **Checksums:** Verify downloads against `SHA256SUMS.txt`.

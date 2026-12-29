@@ -1,165 +1,121 @@
 # SanjeVibe
 
-[![Release](https://img.shields.io/github/v/release/skandachandrashekar335-wq/SANJEVIBE-?style=flat-square&label=release)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-269FD6?style=flat-square)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest)
+![SanjeVibe • Open source music player](docs/sanjevibe.svg)
 
-Cross-platform, ad-free YouTube Music client built on a single shared Rust core (`crates/sanjevibe-core`) with a Tauri v2 + React/TypeScript shell. Targets macOS (Apple Silicon), Windows (`x64`), Android (`arm64-v8a` + `armeabi-v7a`), and experimental unsigned iOS builds.
+[![Latest release](https://img.shields.io/github/v/release/skandachandrashekar335-wq/SANJEVIBE-?color=087e97)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest)
+[![v1.8.2 pipeline](https://img.shields.io/badge/v1.8.2%20CI-9%2F9%20passed-238636)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/actions/runs/52063950239)
+[![License](https://img.shields.io/badge/license-GPL--3.0-315b94)](LICENSE)
 
-> Unofficial, independent open-source project. Not affiliated with YouTube, Google, Spotify, or Apple. See [DISCLAIMER.md](DISCLAIMER.md) and [PRIVACY.md](PRIVACY.md).
+SanjeVibe is an independent YouTube Music client for Android, Apple Silicon Macs, Windows and experimental iOS. Start in guest mode, build a queue and tune the sound with a 10-band equalizer. A shared Rust engine handles playback and mixing across devices.
 
----
+**[Download](#download)** · [Install](#install) · [First listen](#first-listen) · [Features](#features) · [Build from source](#build-from-source) · [Troubleshooting](#troubleshooting)
+
+## Download
+
+Choose **one** installer for your device. These links are pinned to [v1.8.2](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v1.8.2). Check [Latest release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) for newer versions.
+
+| Device | Download | Compatibility and signing |
+| --- | --- | --- |
+| Android | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe-v1.8.2-android.apk) | ARM64 and ARMv7 · signed · version code 20 |
+| macOS | [Disk image](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_aarch64.dmg) | Apple Silicon · ad-hoc signature · no notarization |
+| Windows | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_x64-setup.exe) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_x64_en-US.msi) | x64 · unsigned |
+| iOS | [IPA](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe-v1.8.2-ios-unsigned.ipa) · [AltStore source](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/altstore.json) | Experimental · requires signing · Google Sign-In disabled |
+
+GitHub’s **Source code** archives contain the project files. For normal installation, use the table above.
+
+### Verify your download
+
+Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SHA256SUMS.txt) from the same release. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
+
+```sh
+# macOS
+shasum -a 256 SanjeVibe_1.8.2_aarch64.dmg
+
+# Linux, for an APK before transferring it to your phone
+sha256sum SanjeVibe-v1.8.2-android.apk
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\SanjeVibe_1.8.2_x64-setup.exe -Algorithm SHA256
+```
+
+> [!IMPORTANT]
+> Stop if the hashes differ. A match confirms consistency with the published manifest. It cannot independently verify the publisher. Keep device protections enabled. If you cannot establish trust, skip installation or review and build the source.
+
+## Install
+
+- **Android** — Open the APK from Downloads. If needed, grant installation permission only to the file manager you use, then revoke it afterward. Keep Play Protect on. For updates, install over the existing app and stop if Android reports a signing mismatch.
+- **macOS** — Open the DMG, drag SanjeVibe into Applications, eject the image and launch from Applications. See the [Mac guide](docs/INSTALL-MAC.md) for verification and launch warnings.
+- **Windows** — Run the EXE for a guided installation or use the MSI with Windows Installer. Choose one package. Launch SanjeVibe from Start.
+- **iOS** — Import the IPA into your configured AltStore or SideStore installation and complete signing there. The IPA cannot be installed directly from Safari. Check your signing tool for refresh requirements.
+
+## First listen
+
+1. Start as a guest. Search for a song and select it to start playback. Streaming needs an internet connection.
+2. Open another track’s menu and choose **Play Next**. Open the queue to see your selection ahead of automatically suggested tracks.
+3. Open Now Playing for lyrics where available. Try a Studio Preset or adjust the equalizer.
+4. To keep a permitted track offline, choose **Download** and wait for it to finish before disconnecting.
+
+### Choose what to connect
+
+| Mode | What changes |
+| --- | --- |
+| Guest | Search, play music and keep playlists and sound settings on this device. |
+| Connect YouTube Music | Access your YouTube Music library, history and personalized recommendations. Use the in-app sign-in flow. Never paste cookies into issues or chat. |
+| Optional cloud sync | Back up supported library and taste data, including likes, playlists, play counts and presets, through Firebase. This is a separate sign-in. Audio and YouTube session cookies are excluded. |
+
+Use **Disconnect** to clear the YouTube Music connection. Use **Delete Cloud Copy** separately to remove the optional cloud snapshot. Read the [privacy guide](PRIVACY.md) before enabling sync.
 
 ## Features
 
-- **Shared Rust engine (`sanjevibe-core`):** InnerTube API client with startup DNS/TLS + `VISIONOS` `visitorData` pre-warming, 25-entry search LRU cache, 20-entry bounded `stream_cache`, `6 s` per-client stream timeouts, sequential range downloader (`256 KiB` first burst, `512 KiB` chunks), LRU disk cache, offline downloads, SQLite library, DPR-tiered artwork pipeline (`artwork.rs`), SSRF-guarded `25 MB` LRU disk thumbnail cache (`thumb_cache.rs` via `svthumb://` / `http://svthumb.localhost`), analytic EQ curve + SVG generator (`eq_curve.rs`), auth error policy (`auth_policy.rs`), feed cache epoch guards (`feed_cache.rs`), queue/search/settings sanitizers (`queue_vm.rs`, `search_vm.rs`, `settings_schema.rs`), CSV/release/view-model helpers (`view_models.rs`), lyrics client, beat/silence analysis, and lock-free dual-deck audio (`symphonia`, `cpal`, `ringbuf`).
-- **One-tap YouTube Music sign-in:** Embedded native WebView login hands session cookies directly to OS Keychain (desktop) or `0600` app-private storage (Android), harvests across `music.youtube.com`, `www.youtube.com`, `youtube.com`, `www.google.com`, and `accounts.google.com`, passes `authuser`, clears stale guest `visitorData`, partitions caches by `account_scope_key`, guards updates with monotonic `home_epoch`, and emits live `sanjevibe://home-updated` refresh events.
-- **Adaptive taste engine & dual-graph YouTube Mix AutoPlay:** Tracks listening signals (`complete`, `early/instant skip`, `double-skip cooldown`, `replay 1h/24h`, `queue add`, `playlist add`, `download`, `more like this`, `like`, `dislike`) in bounded SQLite storage (`taste_events` ≤ 2,000, `taste_weights` ≤ 500, `taste_transitions` ≤ 1,000). Fuses main YouTube `WEB` (`RD<seed>` + `RDMM` My Mix) with `WEB_REMIX` (`RDAMVM<seed>` + `"Related"` tab) and local transitions—including 2026 `lockupViewModel` / `playlistPanelVideoRenderer` parsing, official `Visualizer` / `Lyric Video` allowlisting, artist-aware deduplication, movie/album + artist interleaving, and controlled ~1-in-6 multi-language `RDMM` crossover for multilingual listeners. Playing any single song opens an instant named `Mix - <Seed>` queue (refilling at `<= 5` remaining) while preserving Tier 1 `manual_queue`. Personalized `MobileExplore`, `onResume()` catch-up sync, **Sync & Mix Diagnostics**, **More like this** / **Not interested**, **Recommendation Mode** (`Adaptive Feed`, `Balanced Mix`, `Exact YouTube Order`), and **Reset Taste Profile** work across Desktop and Mobile.
-- **Real-time f64 DSP pipeline:** 10-band parametric EQ, AutoMix dual-deck crossfade with LR4 bass swap, Audio Modes (`Standard`, `VocalFocus`, `BassMode`, `NightMode`, `Spatial`, `Engineer`), 6 built-in Studio Presets, and a tucked-away Sound Engineer / DJ Tuner (`Cmd/Ctrl+Shift+E`).
-- **Two-tier queue:** Manual priority queue (`Play Next` / `Add to Queue`) plays strictly ahead of AutoPlay radio.
-- **Word-synced lyrics & Vinyl Mode:** LyricsPlus primary + LRCLIB fallback with non-Latin transliteration (Tamil, Hindi, Telugu, Korean, etc.) and external display fullscreen vinyl view.
-- **Lean memory footprint & crisp artwork:** Bounded 6-minute mono analysis buffer (`MAX_ANALYSIS_MONO_SECS = 360`), capped SQLite pragmas (`cache_size = -2048`, `mmap_size = 0`), `25 MB` LRU disk thumbnail cache (`svthumb://`), deferred offscreen shelves/rows (`content-visibility: auto`), `contain: layout paint` on `ArtworkImage`, DPR-tiered Rust artwork (`64 px` ambient backdrop, `180 px` thumbs, `544 px` grids/vinyl label, `720 px` drawer, `1000 px` mobile Now Playing hero with `120×90` placeholder rejection), and release LTO + symbol stripping (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
-- **Optional Firebase preference backup:** Separate from YouTube Music session cookies—backs up only EQ presets, language/era preferences, and SanjeVibe metadata across devices.
+| Goal | Try this |
+| --- | --- |
+| Shape recommendations | Use **More like this** or **Not interested**. Choose Adaptive Feed, Balanced Mix or Exact YouTube Order in recommendation settings. |
+| Control transitions | Enable AutoMix for crossfades between tracks. Manually queued songs retain priority over AutoPlay. |
+| Tune playback | Explore Vocal Focus, Bass and Night modes. On desktop, press **Ctrl+Shift+E** or **⌘+Shift+E** for advanced sound controls. |
+| Follow a song | View synced lyrics and transliteration where supported. Try Vinyl Mode on a second display. |
+| Manage your library | Organize playlists, import supported CSV exports and manage offline downloads. |
 
----
+## Build from source
 
-## Downloads & First-Launch Guide
+Install Git, Node.js 24 with npm, stable Rust via rustup and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. macOS needs Xcode Command Line Tools. Windows needs MSVC build tools and WebView2. Linux development also needs WebKitGTK and ALSA development packages.
 
-Download the latest binaries from [GitHub Releases (`Latest`)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest).
-
-### Android (`.apk`, `arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 35`, `versionCode 19`)
-
-1. Download `SanjeVibe-v1.8.1-android.apk` from Releases.
-2. Open the downloaded file and allow **Install unknown apps** (`Allow from this source`) for your browser or file manager.
-3. If Google Play Protect prompts on sideload, tap **More details → Install anyway** (or **Install without scanning**).
-4. Releases are signed with the same persistent 2048-bit RSA release keystore so future updates install in place without uninstalling.
-   - Cert SHA-256 fingerprint: `38:C0:01:67:98:E0:14:D5:B4:E7:B0:99:EF:00:71:6A:A9:2D:07:F4:8C:CE:E3:13:AF:23:23:5F:E8:62:D8:C4`
-   - *Note:* Google's Android developer verification requirements for sideloaded apps are expanding globally in 2027; future releases will track console verification requirements before enforcement.
-
-### macOS (Apple Silicon `arm64` `.dmg`)
-
-1. Download `SanjeVibe_1.8.1_aarch64.dmg` and verify its SHA-256 hash below.
-2. Open the `.dmg` and drag **SanjeVibe.app** into `/Applications`.
-3. Current free-tier releases are ad-hoc signed rather than Apple Developer ID notarized. On first launch, either:
-   - Open **System Settings › Privacy & Security** and click **Open Anyway**, or
-   - Run in Terminal:
-     ```bash
-     xattr -dr com.apple.quarantine /Applications/SanjeVibe.app
-     ```
-4. See [docs/INSTALL-MAC.md](docs/INSTALL-MAC.md) for troubleshooting. The release workflow (`.github/workflows/release.yml`) automatically switches to Developer ID signing and `notarytool` notarization once Apple signing secrets are configured.
-
-### Windows (`x64` `.msi` / `.exe`)
-
-1. Download `SanjeVibe_1.8.1_x64-setup.exe` (NSIS) or `SanjeVibe_1.8.1_x64_en-US.msi`.
-2. If Windows SmartScreen appears on an unsigned installer, click **More info → Run anyway**.
-3. Windows installers are built and verified natively on `windows-latest` CI via `cargo test --workspace` and headless `sanjevibe-desktop.exe --self-check`.
-
-### iOS (unsigned `.ipa`, experimental)
-
-1. Sideload `SanjeVibe-v1.8.1-ios-unsigned.ipa` using **AltStore** or **SideStore**, or add `altstore.json` from the release page as a custom source.
-2. See [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) for platform caveats.
-
-### Verify Downloads (SHA-256)
-
-Download `SHA256SUMS.txt` alongside your installer into the same folder, then verify:
-
-```bash
-# macOS / Linux
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-
-# Windows (PowerShell)
-Get-FileHash .\SanjeVibe_1.8.1_x64-setup.exe -Algorithm SHA256
-```
-
----
-
-## Account Modes: Connect YouTube Music vs Cloud Preferences Sync
-
-SanjeVibe keeps both account layers strictly separate so the UI never implies YouTube Music is connected when it is not:
-
-| Option | Purpose | Where stored | Avatar indicator |
-| --- | --- | --- | --- |
-| **Connect YouTube Music** (primary) | Syncs your real YouTube Music Likes (`VLLM` / `LM` / `FEmusic_liked_videos`), History (`FEmusic_history`), Playlists, and personalized Home/recommendations via Google's own sign-in page. | On-device only (OS Keychain or `0600` app-private `.ytmusic_session.json`). Never uploaded to Firebase. | Initials + green dot |
-| **Cloud Preferences Sync (Optional)** | Backs up EQ presets, language/era preferences, and SanjeVibe metadata across devices via Firebase Auth + Firestore (`users/{uid}/taste/*`). | Google Firebase (scoped strictly to your UID; does not read Gmail, Drive, or Contacts). | Initials, muted ring (no green dot unless YT Music is also connected) |
-
-No manual cookie copying is required in normal usage. The app also runs completely signed out in Guest mode for search, playback, playlists, DSP, and offline downloads.
-
----
-
-## Why Rust Drives SanjeVibe
-
-All core streaming, caching, DSP, artwork, `svthumb://` disk caching, taste scoring, AutoPlay fusion, auth classification, EQ curve evaluation, queue/search helpers, IPC parameter sanitization, and CSV/release parsing live in `crates/sanjevibe-core`, leaving React/TypeScript strictly as a thin view layer over Tauri v2 IPC. Across tracked `.rs` / `.ts(x)` / `.py` / `.css` / `.sh` / `.html` source files (excluding docs, images, lockfiles, and manifests), the codebase split is **Rust 58.7% (908,208 B) / TypeScript 38.9% (601,377 B) / Python + CSS + Shell + HTML 2.5% (38,130 B)**.
-
----
-
-## Architecture
-
-```text
-React + TypeScript + Tailwind (src/)
-        │  Tauri v2 IPC commands & events
-        │  (playback-state, auth-updated, home-updated, download-progress)
-        ▼
-Tauri Host (src-tauri/)
-  • desktop_oauth.rs (system browser loopback PKCE for Firebase on desktop)
-  • media_controls.rs (OS media keys / metadata)
-  • Android NativeAuthBridge (injected via scripts/configure-android-release.py)
-        │
-        ▼
-sanjevibe-core (crates/sanjevibe-core/)  — zero UI dependencies
-  • innertube/   InnerTube API, VISIONOS-first streams, SAPISIDHASH, Set-Cookie rotation
-  • cache/       Sequential range downloader, LRU disk cache, SQLite library & taste_events
-  • taste/       Language/era filters, Home/Explore ranking, adaptive.rs recency engine
-  • lyrics/      LyricsPlus + LRCLIB with non-Latin transliteration
-  • analysis/    Bounded 6-minute BPM/beat & silence detector
-  • audio/       Lock-free dual-deck playback (symphonia + cpal + ringbuf)
-  • dsp/         f64 biquad EQ, AutoMix LR4 bass swap, Audio Modes, Studio Presets
-```
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module details and threading boundaries.
-
----
-
-## Build & Verify From Source
-
-Prerequisites: Node.js 22+, Rust stable (`rustup`), and platform Tauri v2 dependencies (Xcode CLT on macOS, WebView2/MSVC on Windows, WebKit2GTK + ALSA on Linux).
-
-```bash
+```sh
+git clone https://github.com/skandachandrashekar335-wq/SANJEVIBE-.git
+cd SANJEVIBE-
 npm ci
-python3 scripts/configure-android-release.py --self-test
-npx tsc --noEmit
-npm run build
-node --test src/lib/*.test.ts
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-Run desktop dev or build a macOS `.app`:
-
-```bash
 npm run tauri dev
-npx tauri build --target aarch64-apple-darwin --bundles app
 ```
 
-Android APKs and iOS `.ipa` archives build cleanly via GitHub Actions (`.github/workflows/android-apk.yml`, `.github/workflows/release.yml`, `.github/workflows/ios-ipa.yml`).
+The desktop command starts Vite and the Rust host together. **npm run dev** alone previews the frontend without native playback, storage or account commands. Guest development requires no release signing credentials. See [.env.example](.env.example) for optional build settings.
 
----
+| Task | Command or reference |
+| --- | --- |
+| Type-check and build the UI | `npm run build` |
+| Package for the host desktop | `npm run tauri build` |
+| Run tests and lint | [Contributor guide](CONTRIBUTING.md) |
+| Inspect mobile packaging | [Android](.github/workflows/android-apk.yml) · [iOS](.github/workflows/ios-ipa.yml) |
 
-## Documentation
+### Project layout
 
-- [CHANGELOG.md](CHANGELOG.md) — release history
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Rust core and Tauri bridge design
-- [docs/youtube-algorithm-study.md](docs/youtube-algorithm-study.md) — sanitized YouTube Mix & Watch-Next study
-- [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) — automated and device verification matrix
-- [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — measured bundle and RAM benchmarks
-- [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) — current platform limitations and pending hardware checks
-- [docs/RELEASE_AUDIT_v1.8.1.md](docs/RELEASE_AUDIT_v1.8.1.md) — v1.8.1 release readiness audit
-- [docs/INSTALL-MAC.md](docs/INSTALL-MAC.md) — macOS Gatekeeper guide
-- [docs/LEGAL_AND_STORE_NOTES.md](docs/LEGAL_AND_STORE_NOTES.md) — sideload & distribution notes
-- [PRIVACY.md](PRIVACY.md) — local storage and optional Firebase scope
-- [SECURITY.md](SECURITY.md) — vulnerability reporting and signing notes
-- [DISCLAIMER.md](DISCLAIMER.md) — unofficial client disclaimer
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — dependency licenses
+- [src](src) contains React and TypeScript views, player controls and cloud preferences.
+- [src-tauri](src-tauri) connects the interface to native windows, commands and platform sign-in.
+- [sanjevibe-core](crates/sanjevibe-core) handles streaming, decoding, audio processing, recommendations and the SQLite library.
 
-## License
+## Troubleshooting
 
-Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE).
+| Symptom | First check |
+| --- | --- |
+| Player opens in a browser but playback fails | Launch the installed app or use `npm run tauri dev`. |
+| A song or lyrics are unavailable | Try a different track and check connectivity. Availability varies by provider and region. |
+| Personalized content is missing | Check the YouTube Music connection separately from cloud sync. Look at session diagnostics in Settings. |
+| Installer is blocked | Confirm architecture, source and checksum. Review [known limitations](docs/KNOWN_ISSUES.md) before proceeding. |
+
+For reproducible bugs, [open an issue](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/issues/new/choose) with your app version and OS. For security concerns, follow the [private reporting instructions](SECURITY.md). Remove account details, tokens and device identifiers from any screenshots or logs.
+
+## Project resources
+
+[Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) · [Performance](docs/PERFORMANCE.md) · [Security design](docs/SECURITY_ARCHITECTURE.md) · [Security tests](docs/SECURITY_TESTS.md) · [Contributing](CONTRIBUTING.md)
+
+SanjeVibe is an unofficial project independent of Google, YouTube, Spotify and Apple. Use content only where authorized. See the [disclaimer](DISCLAIMER.md), [distribution notes](docs/LEGAL_AND_STORE_NOTES.md), [GPL-3.0 license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).

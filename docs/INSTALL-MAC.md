@@ -1,38 +1,12 @@
-# Installing SanjeVibe on macOS
+# Install SanjeVibe on Apple Silicon
 
-SanjeVibe desktop builds produced locally or from CI are currently **unsigned / ad-hoc signed** (not notarized with an Apple Developer ID certificate). Because of this, macOS Gatekeeper will warn you on the first launch.
+1. Open **About This Mac** and check that the Chip field shows Apple silicon. The arm64 disk image does not support Intel Macs.
+2. Get the DMG and SHA256SUMS.txt from the [same release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest).
+3. [Compare the SHA-256 value](../README.md#verify-your-download) before opening the image. If it differs, discard the file.
+4. Drag SanjeVibe to Applications, eject the disk image and launch the copy in Applications. Quit the running app before replacing it during updates.
 
-## Installation Steps
+## If macOS blocks launch
 
-1. Open the downloaded **`SanjeVibe_1.0.0_aarch64.dmg`** (Apple Silicon) disk image.
-2. Drag **`SanjeVibe.app`** into your **`Applications`** folder.
-3. Eject the disk image.
+The v1.8.2 app has an ad-hoc signature and lacks Developer ID notarization. A matching checksum alone cannot establish publisher identity. Keep Gatekeeper enabled. If macOS reports malware, damage or a revoked signature, stop and report the release version and warning without personal information.
 
-## First Launch (Bypassing the Gatekeeper Warning)
-
-When you first double-click **SanjeVibe**, macOS may display:
-> *"SanjeVibe cannot be opened because Apple cannot check it for malicious software."* (or *"is damaged / not verified"*)
-
-To allow it:
-
-1. Click **Done** / **Cancel** on the prompt.
-2. Open **System Settings → Privacy & Security**.
-3. Scroll down to the **Security** section.
-4. Click **Open Anyway** next to the message mentioning **SanjeVibe**.
-5. Confirm with your macOS password or Touch ID and click **Open**.
-
-*(Alternative Terminal command if macOS flags the quarantine attribute on a local build:)*
-```bash
-xattr -dr com.apple.quarantine /Applications/SanjeVibe.app
-```
-
-## Notes for macOS Users
-
-- **Media Keys (`F7`, `F8`, `F9`):** SanjeVibe registers with macOS `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` so keyboard media keys, Control Center, Lock Screen, and Bluetooth headsets route to SanjeVibe automatically once a track is loaded.
-- **Keychain Prompts:** Because unsigned/ad-hoc rebuilds change the binary code signature, macOS may occasionally prompt once for Keychain access after replacing the app with a newer build. Open **Settings → YouTube Music Session Diagnostics** to verify Keychain status at any time.
-- **Local Data & Offline Downloads:** Library metadata, playlists, and offline downloads are stored inside your macOS Application Support directory (`~/Library/Application Support/com.sanjevibe.app`).
-
-## Disclaimer & License
-
-- SanjeVibe is an **unofficial, independent music client** and is not affiliated with Google or YouTube Music.
-- **License:** Distributed under the **GNU General Public License v3.0 (GPL-3.0)**. See [../LICENSE](../LICENSE) for full terms.
+See [Apple’s guidance on opening apps safely](https://support.apple.com/en-us/102445) or [review and build the project locally](../README.md#build-from-source).
