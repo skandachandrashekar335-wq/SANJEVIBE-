@@ -1,6 +1,27 @@
-# Performance Measurements — SanjeVibe v1.8.1
+# Performance Measurements — SanjeVibe v2.0.0
 
-All figures are measured directly on macOS Apple Silicon (M5, 16 GB RAM) or Vite production builds.
+All figures are measured directly on macOS Apple Silicon (debug/dev Rust tests unless noted) or Vite production builds. No benchmark numbers are estimated or extrapolated.
+
+## v2.0.0 Controlled Automated Measurements (`playback_stress`, `recommendation_eval`, `perf_bench`)
+
+| Metric | Measured (debug profile) | Notes |
+| --- | ---: | --- |
+| Rapid burst `10` skips | `0.29 ms` total (`18` stale tasks cancelled) | `SanjeVibeCore::new_headless` |
+| Rapid burst `30` skips | `0.61 ms` total (`78` stale tasks cancelled) | `SanjeVibeCore::new_headless` |
+| Rapid burst `100` skips | `2.09 ms` total (`278` stale tasks cancelled) | `SanjeVibeCore::new_headless` |
+| Cached track switch | `p50 = 0.12 ms`, `p95 = 0.40 ms`, `p99 = 0.40 ms` | 10 local WAV cache hits |
+| Progressive buffer `time_to_playable` | `0.01 ms` | `ProgressiveBuffer::wait_for_bytes(192 KiB)` before delayed body |
+| SQLite `10k`-row indexed query | `0.82 ms` | Uses `idx_tracks_disliked` index scan |
+| Streaming analyzer (19 s WAV) | `100.91 ms` (`bpm = 120.09`, `lead = 1.50 s`, `end = 17.54 s`) | Hop-batched rolling FFT + RMS envelope |
+| `perf_bench` (`10k` filter + `3.5k` rank) | `filter_10k = 195.10 ms`, `rank_3.5k = 113.46 ms`, `art_1k = 11.40 ms`, `eq_140 = 0.06 ms`, `csv_500 = 1.43 ms` | Unoptimized debug profile |
+| Recommendation eval (9 profiles + pivot) | `0.87–1.65 ms` per profile | `P@5 = 1.00`, `NDCG@5 = 1.00`, `diversity = 1.00`, `lang = 1.00` |
+| Frontend `npm run build` | `0.99 s` | Code-split Vite production bundle |
+
+> Network-bound targets (real cold start to audible output over cellular/Wi-Fi, real Android process RSS on Samsung Galaxy A73) require physical-device testing (`DEVICE TEST PENDING`).
+
+## Historical Baseline — v1.8.1
+
+All figures below were measured directly on macOS Apple Silicon (M5, 16 GB RAM) or Vite production builds.
 
 ## Frontend Bundle Splitting (`npm run build`)
 

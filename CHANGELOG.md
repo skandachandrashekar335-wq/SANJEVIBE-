@@ -2,6 +2,38 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
+## [2.0.0] - 2026-12-29
+
+### Playback Reliability, Progressive Streaming & Concurrency
+- **Generation-Stamped `PlaybackCoordinator` (`crates/sanjevibe-core/src/playback_coordinator.rs`, `perf.rs`, `models.rs`, `lib.rs`):** Combined `(generation, phase)` under a single leaf mutex (atomic `set_phase_if_current`), added monotonic `seq` + `core_epoch` fields, tracked `desired_playing` across async loads, and gated all `replace_*_abort` task slots by generation so stale tasks can never abort or overwrite the active track.
+- **Lost-Wakeup & Cancellation Fixes (`perf.rs`, `cache/progressive.rs`):** Pinned and eagerly enabled `tokio::sync::Notify::notified()` before atomic flag checks in `CancelToken::cancelled()` and `ProgressiveBuffer::wait_for_bytes()`. Added `ProgressiveBuffer::set_cancel()` so prefetch promotion swaps the outgoing track's cancelled token cleanly.
+- **Stale Timestamp & Pause-at-0:00 Fixes (`audio/engine.rs`, `audio/callback.rs`, `audio/decoder.rs`, `src/lib/playback-store.ts`, `src/lib/playback-change.ts`, `src/App.tsx`):**
+  - Preserved `base_frames_snapshot` in `stop_deck_locked` and returned `0.0` in `deck_position_locked` when no track is loaded, preventing cumulative deck frame counters from bleeding prior track timestamps onto newly selected tracks.
+  - Reset `playback-store.ts` optimistically on track switches, removed the `generation === 0` bypass, enforced same-generation `seq` ordering, and replaced `telemetry.isPlaying || playback.isPlaying` with a shared `deriveTransportUiState()` helper across desktop `PlayerBar`, mobile mini-player, `MobileNowPlaying`, and `MobileVinylSheet`.
+  - Tracked `deck_open_failed` and `deck_has_first_frame` atomics so `open_stream` failures surface `DecodeFailed` even without a running audio host or duration metadata, and counted underruns on rising edges only after the first decoded frame.
+- **Progressive Streaming & Codec Compatibility (`cache/downloader.rs`, `cache/mod.rs`, `cache/lru.rs`, `innertube/mod.rs`, `innertube/parser.rs`):**
+  - Filtered `parse_stream_candidates()` to Symphonia-supported codecs (skipping Opus/WebM/AC-3/EC-3 streams that previously downloaded as unplayable `.m4a` files).
+  - Fixed premature 256 KiB finalization when `Content-Length` / `Content-Range` total is omitted, rejected HTTP `200` on non-zero Range offsets, enforced `MAX_AUDIO_FILE_BYTES` inside the chunk loop, propagated `sync_all()` errors, and added `ProgressiveAbortGuard` + `.truncate(start_offset == 0)`.
+  - Replaced hardcoded mid-stream HLS 403 file deletion/overwrite with clean failure escalation, unique `{stem}.{gen}.{req_id}.{seq}.part` filenames, stale `.part` sweeping in `CacheLru::enforce_limit`, `existing_audio_path` non-empty check, and `InflightGuard` drop guards (`cache/mod.rs`, `thumb_cache.rs`).
+  - Removed the global 12 s whole-body timeout from the shared `InnerTubeClient::http` pool (keeping connect + per-request JSON / per-chunk read timeouts), bounded `mint_visitor_id()` to 3 s, capped candidate probing to top 2 per client, and cleared `stream_cache` on `set_auth()`.
+- **AutoMix, Audio Host & Battery Improvements (`audio/engine.rs`, `audio/callback.rs`, `audio/decoder.rs`, `analysis/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/media_controls.rs`):**
+  - Fixed premature Deck A EOF mid-AutoMix (atomically finishes transition to incoming deck), aborted stalled/failed incoming Deck B transitions without silencing Deck A, reset manual DJ crossfade on `start_track()`, and finalized active transitions on `cut_to_scheduled()`.
+  - Added `cpal` init error logging, sample-rate fallback, `F32`/`I16`/`U16` stream support, and retryable `pending_host`.
+  - Added idle silence bypass in `callback.rs`, 50 ms paused wait in `decoder.rs`, hop-batched `rolling.copy_within(hop.., 0)` in the streaming analyzer, and cancelled analysis bail-out (no fake 120 BPM stub cache writes).
+  - Replaced fixed telemetry tick cadence in `src-tauri/src/lib.rs` with wall-clock 80 ms gating and pure `tick_notify` waiting when `Idle`. Hardened `media_controls.rs` with track-change-while-paused detection, metadata clearing on `Stopped`, stale dispatch rejection, and idempotent `set_playing(bool)`.
+- **Android Bridge & Script Improvements (`src/App.tsx`, `scripts/configure-android-release.py`, `scripts/emulator-smoke-test.sh`):**
+  - Added direct `window.SanjeVibeAndroidAuth` fallback in `loadSecureSession` and `clearSecureSession`, re-injected `window.__SANJEVIBE_NATIVE_AUTH__` on `onPageStarted`/`onPageFinished`, added `OnBackPressedCallback` forwarding to `MobileShell`, enabled `enableV3Signing = true`, updated API 35 edge-to-edge handling, and tightened `emulator-smoke-test.sh` (`versionCode` check + `FORTIFY` failure gate).
+  - Bumped version to `2.0.0` and Android `versionCode` to `21`.
+
+### Recommendation Intelligence & Taste Accuracy
+- **Outcome Isolation (`taste/adaptive.rs`, `lib.rs`):** Guarded `from_playback_progress()` against `NaN`/negative durations; floored `PlaybackOutcome::Completed` at `CompleteLow`; deferred `Replay1h`/`Replay24h`, transitions, and `recent_played_ids` until real advancing playback (`>= 3 s`); tracked real elapsed playback deltas; credited `q.current_track()` instead of `items[index]`; flushed `Completed` on gapless `Swapped`; restricted `rerank_tier2_on_skip()` to AutoPlay/Mix queues (preserving playlist/album order).
+- **MMR Exploration & Word-Boundary Filtering (`taste/ranker.rs`, `taste/filter.rs`, `taste/mod.rs`):** Removed the dead `if max_sim < 0.5` gate so `exploration_ratio` genuinely controls MMR diversity (verified sweep `0.0 -> 2` vs `0.1..0.5 -> 4` unique artists), added monolingual guard to relaxed fallback, fixed Indic combining-mark word splitting, switched language/junk/remix/exclusion checks to word-boundary / exact-artist matching, required `>= 2` tracks per language in `is_multilanguage_profile()`, and added `" - topic"` canonical deduplication.
+
+### Security & Verification
+- Added `CoreError::Network` `without_url()` sanitization, HTTPS/userinfo/port redirect checks in `is_allowed_innertube_redirect`, redirect policy in `CacheManager::new()`, `sanitize_video_id` containment in `CacheLru`, and `#[cfg(any(test, debug_assertions))]` gating on `explain_query_plan`.
+- Preserved all `v1.8.2` security controls and `origin/main` docs/templates/verification guidance.
+- Verified with `186` Rust tests (`149` core unit + `2` E2E + `1` perf_bench + `3` perf_latency + `11` playback_stress + `6` recommendation_eval + `6` regression_shield + `8` desktop unit), `33` JS/TS tests, `cargo fmt --check`, `cargo clippy -- -D warnings`, `npm run build`, `npm audit` (`0` vulns), `--self-check`, `configure-android-release.py --self-test`, and `test_altstore.py`.
+
 ## [1.8.2] - 2026-12-27
 
 ### Security Hardening
