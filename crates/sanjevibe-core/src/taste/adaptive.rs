@@ -450,6 +450,8 @@ pub struct AdaptiveTasteSnapshot {
     pub session_norm: f64,
     /// True when the user's positive events show genuine interest in remixes/covers/live tracks.
     pub prefers_remixes_or_live: bool,
+    /// True when the user's positive events include interludes, classical, or extended compositions.
+    pub prefers_extended_or_interludes: bool,
     /// Configurable exploration ratio (`0.0..=0.5`, default `0.20`).
     pub exploration_ratio: f64,
 }
@@ -475,6 +477,7 @@ impl Default for AdaptiveTasteSnapshot {
             long_term_norm: 0.0,
             session_norm: 0.0,
             prefers_remixes_or_live: false,
+            prefers_extended_or_interludes: false,
             exploration_ratio: 0.20,
         }
     }
@@ -620,6 +623,22 @@ pub fn compute_adaptive_snapshot(events: &[TasteEvent], now_epoch: i64) -> Adapt
                     .any(|tok| crate::taste::has_word_phrase(&lower_title, tok))
             {
                 snap.prefers_remixes_or_live = true;
+            }
+            if ev.signal != TasteSignalKind::CompleteLow
+                && [
+                    "interlude",
+                    "classical",
+                    "raga",
+                    "symphony",
+                    "concerto",
+                    "instrumental",
+                    "suite",
+                    "full concert",
+                ]
+                .iter()
+                .any(|tok| crate::taste::has_word_phrase(&lower_title, tok))
+            {
+                snap.prefers_extended_or_interludes = true;
             }
         }
     }

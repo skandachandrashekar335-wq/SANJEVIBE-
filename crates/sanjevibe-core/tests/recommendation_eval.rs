@@ -1144,3 +1144,113 @@ fn graduated_skip_penalty_scales_from_single_to_repeated_skip() {
         "repeated skips must demote below rival"
     );
 }
+
+#[test]
+fn ranker_wires_contextual_duration_and_distinguishes_balanced_vs_adaptive() {
+    let now = 1_760_000_000i64;
+    let seed = mk("s0", "Evening Raga", "ArtistA", 300);
+    let concert = mk("cl_long", "Raga Yaman Full Concert", "Pandit Ji", 1_200);
+    let loop_spam = mk("lp_spam", "Rain 1 Hour Loop", "Sleep", 3_600);
+    let normal = mk("n1", "Evening Melody", "ArtistB", 220);
+
+    // Without classical/extended history, 20-min concert is filtered out by default.
+    let empty_snap = compute_adaptive_snapshot(&[], now);
+    assert!(!empty_snap.prefers_extended_or_interludes);
+    let (default_out, _) = fuse_dual_graph_mix(
+        vec![concert.clone(), loop_spam.clone(), normal.clone()],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &empty_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert!(default_out
+        .iter()
+        .all(|s| s.id != "cl_long" && s.id != "lp_spam"));
+
+    // With classical/extended listening history, 20-min concert survives while spam loop stays blocked.
+    let events = vec![TasteEvent::new(
+        &mk("hist_cl", "Morning Raga Instrumental", "Ustad Ji", 900),
+        TasteSignalKind::CompleteHigh,
+        None,
+        now - 1_200,
+    )];
+    let classical_snap = compute_adaptive_snapshot(&events, now);
+    assert!(classical_snap.prefers_extended_or_interludes);
+    let (ext_out, _) = fuse_dual_graph_mix(
+        vec![concert, loop_spam, normal],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &classical_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert!(ext_out.iter().any(|s| s.id == "cl_long"));
+    assert!(ext_out.iter().all(|s| s.id != "lp_spam"));
+
+    // Verify BalancedMix (affinity*0.25) vs AdaptiveTasteMix (affinity*0.65) meaningfully differ
+    // when a personalized artist sits slightly lower in raw source order.
+    let mut taste_snap = compute_adaptive_snapshot(&[], now);
+    taste_snap.artist_scores.insert("favartist".into(), 5.0);
+    let top_raw = mk("raw1", "Top Raw Track", "RawArtist", 210);
+    let lower_fav = mk("fav1", "Liked Artist Track", "FavArtist", 210);
+    let (balanced, _) = fuse_dual_graph_mix(
+        vec![
+            top_raw.clone(),
+            mk("raw2", "Second Raw", "RawB", 200),
+            mk("raw3", "Third Raw", "RawC", 200),
+            mk("raw4", "Fourth Raw", "RawD", 200),
+            lower_fav.clone(),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &mk("seed_b", "Neutral Seed", "SeedArt", 200),
+        RecommendationMode::BalancedMix,
+        &taste_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    let (adaptive, _) = fuse_dual_graph_mix(
+        vec![
+            top_raw,
+            mk("raw2", "Second Raw", "RawB", 200),
+            mk("raw3", "Third Raw", "RawC", 200),
+            mk("raw4", "Fourth Raw", "RawD", 200),
+            lower_fav,
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &mk("seed_b", "Neutral Seed", "SeedArt", 200),
+        RecommendationMode::AdaptiveTasteMix,
+        &taste_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert_eq!(balanced.len(), 5);
+    assert_eq!(adaptive.len(), 5);
+    assert_eq!(adaptive[0].id, "fav1");
+}

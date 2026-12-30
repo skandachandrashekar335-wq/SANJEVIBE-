@@ -7,7 +7,7 @@
 use crate::models::Song;
 use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
 use crate::taste::filter::{
-    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk, is_unwanted_remix,
+    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk_with_prefs, is_unwanted_remix,
 };
 use crate::taste::{detect_track_language, is_song_excluded, split_artists, TrackLanguage};
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,11 @@ pub fn fuse_dual_graph_mix(
             }
         }
     }
+    let affinity_weight = match mode {
+        RecommendationMode::BalancedMix => 0.25,
+        RecommendationMode::AdaptiveTasteMix => 0.65,
+        RecommendationMode::ExactYoutubeOrder => 0.0,
+    };
     let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if snapshot.hard_blocked_ids.contains(&s.id)
@@ -215,7 +220,7 @@ pub fn fuse_dual_graph_mix(
                 diag.excluded_count += 1;
                 continue;
             }
-            if is_autoplay_junk(&s) {
+            if is_autoplay_junk_with_prefs(&s, snapshot.prefers_extended_or_interludes) {
                 diag.junk_filtered += 1;
                 continue;
             }
@@ -266,7 +271,7 @@ pub fn fuse_dual_graph_mix(
                     + agreement
                     + rrf_bonus
                     + lang_bonus
-                    + affinity * 0.45
+                    + affinity * affinity_weight
                     + remix_penalty;
                 main_pool.push((score, s));
             }

@@ -176,12 +176,15 @@ pub(super) async fn plan(
         })
         .await
         .map_err(worker_error)?;
-        if urgent && out.3 .0.len() < 4 && sources.personal.is_empty() {
+        // Only block on urgent My Mix enrichment when ZERO eligible candidates survived;
+        // if 1+ playable tracks are already available, return immediately and let background
+        // replenishment enrich the rest of the queue without stalling playback.
+        if urgent && out.3 .0.is_empty() && sources.personal.is_empty() {
             urgent_needs_personal = true;
         }
         out
     };
-    // If urgent primary sources yielded fewer than 4 eligible tracks after filtering,
+    // If urgent primary sources yielded zero eligible tracks after filtering,
     // pull personalized My Mix candidates within the remaining deadline before falling back to search.
     if urgent_needs_personal
         && profile.prefs.radio_recommendation_mode != RecommendationMode::ExactYoutubeOrder
