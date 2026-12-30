@@ -64,7 +64,7 @@ export const SettingsView = memo(function SettingsView({
     lockAutoplayLanguage: true,
     autoFollowSessionLanguage: true,
     homeRecommendationMode: "adaptiveTasteMix",
-    radioRecommendationMode: "exactYoutubeOrder",
+    radioRecommendationMode: "adaptiveTasteMix",
   });
   const [autoplayDiag, setAutoplayDiag] = useState<AutoPlayDiagnostics | null>(
     null

@@ -68,7 +68,14 @@ pub fn is_allowed_media_url(raw: &str) -> bool {
         .any(|s| host == *s || host.ends_with(&format!(".{s}")))
 }
 
-async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+async fn read_response_capped(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    read_timed(resp, max_bytes, None).await
+}
+async fn read_timed(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length() {
         if cl as usize > max_bytes {
             return Err(CoreError::InvalidState(format!(
@@ -82,6 +89,11 @@ async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> 
             return Err(CoreError::InvalidState(format!(
                 "response body exceeded size limit ({max_bytes})"
             )));
+        }
+        if out.is_empty() && !chunk.is_empty() {
+            if let Some((buf, start)) = timing {
+                buf.record_first_byte_ms(start.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         out.extend_from_slice(&chunk);
     }
@@ -199,6 +211,9 @@ async fn download_progressive_inner(
     let mut offset = start_offset;
     let first_end = if offset == 0 {
         let cap = byte_budget
+            .or_else(|| {
+                metrics.map(|m| adaptive_initial_buffer_bytes(m.last_throughput_bps(), false))
+            })
             .unwrap_or(FIRST_CHUNK_BYTES)
             .min(FIRST_CHUNK_BYTES);
         cap.saturating_sub(1)
@@ -216,12 +231,23 @@ async fn download_progressive_inner(
     }
     let chunk_t0 = Instant::now();
     let first_res = fetch_chunk_with_fallback_cancel(
-        http, url, user_agent, origin, offset, first_end, &cancel, metrics,
+        http,
+        url,
+        user_agent,
+        origin,
+        offset,
+        first_end,
+        &cancel,
+        metrics,
+        Some((&buf, chunk_t0)),
     )
     .await;
 
     let (first_bytes, total_opt) = match first_res {
-        Ok(res) => res,
+        Ok(RangeReply::Partial(bytes, total)) => (bytes, total),
+        Ok(RangeReply::Full(resp)) => {
+            return stream_body(resp, chunk_t0, buf, cancel, byte_budget).await
+        }
         Err(CoreError::Http {
             status: 403,
             message,
@@ -275,7 +301,7 @@ async fn download_progressive_inner(
 
     let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
     let measured_bps = first_bytes.len() as f64 / elapsed_s;
-    buf.record_first_byte_ms(chunk_t0.elapsed().as_secs_f64() * 1000.0);
+
     if let Some(m) = metrics {
         m.record_throughput_bps(measured_bps);
     }
@@ -349,11 +375,16 @@ async fn download_progressive_inner(
             m.network_requests.fetch_add(1, Ordering::Relaxed);
         }
         match fetch_chunk_with_fallback_cancel(
-            http, url, user_agent, origin, offset, end, &cancel, metrics,
+            http, url, user_agent, origin, offset, end, &cancel, metrics, None,
         )
         .await
         {
-            Ok((bytes, maybe_total)) => {
+            Ok(RangeReply::Full(_)) => {
+                return Err(CoreError::InvalidState(
+                    "unexpected full response on resume".into(),
+                ))
+            }
+            Ok(RangeReply::Partial(bytes, maybe_total)) => {
                 if let Some(t) = maybe_total {
                     if t > MAX_AUDIO_FILE_BYTES {
                         drop(file);
@@ -433,13 +464,14 @@ async fn download_streaming_get_progressive(
         m.network_requests.fetch_add(1, Ordering::Relaxed);
     }
     // Use header timeout (NOT whole-body timeout) so streaming tracks longer than 12s succeed.
+    let sent = Instant::now();
     let send_fut = tokio::time::timeout(
         Duration::from_secs(10),
         http.get(url)
             .headers(build_media_headers(user_agent, origin))
             .send(),
     );
-    let mut resp = tokio::select! {
+    let resp = tokio::select! {
         r = send_fut => match r {
             Ok(inner) => inner?,
             Err(_) => return Err(CoreError::InvalidState("streaming GET header timeout".into())),
@@ -447,6 +479,16 @@ async fn download_streaming_get_progressive(
         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
     };
 
+    stream_body(resp, sent, buf, cancel, byte_budget).await
+}
+
+async fn stream_body(
+    mut resp: reqwest::Response,
+    sent: Instant,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    byte_budget: Option<u64>,
+) -> Result<u64> {
     let status = resp.status().as_u16();
     if status != 200 && status != 206 {
         let diag = format_response_diag(resp.headers());
@@ -487,15 +529,21 @@ async fn download_streaming_get_progressive(
         let Some(chunk) = next else {
             break;
         };
+        if written == 0 && !chunk.is_empty() {
+            buf.record_first_byte_ms(sent.elapsed().as_secs_f64() * 1000.0);
+        }
         if written.saturating_add(chunk.len() as u64) > MAX_AUDIO_FILE_BYTES {
             drop(file);
             return Err(CoreError::InvalidState(
                 "streaming audio exceeded max size cap".into(),
             ));
         }
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-        since_flush += chunk.len() as u64;
+        let take = byte_budget.map_or(chunk.len(), |b| {
+            b.saturating_sub(written).min(chunk.len() as u64) as usize
+        });
+        file.write_all(&chunk[..take]).await?;
+        written += take as u64;
+        since_flush += take as u64;
         if since_flush >= SINGLE_GET_FLUSH_INTERVAL {
             file.flush().await?;
             buf.record_written(written);
@@ -524,6 +572,12 @@ async fn download_streaming_get_progressive(
     Ok(written)
 }
 
+#[derive(Debug)]
+enum RangeReply {
+    Partial(Vec<u8>, Option<u64>),
+    Full(reqwest::Response),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_chunk_with_fallback_cancel(
     http: &reqwest::Client,
@@ -534,8 +588,13 @@ async fn fetch_chunk_with_fallback_cancel(
     to: u64,
     cancel: &CancelToken,
     metrics: Option<&PlaybackMetrics>,
-) -> Result<(Vec<u8>, Option<u64>)> {
-    match fetch_range_once_cancel(http, url, user_agent, origin, from, to, false, cancel).await {
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<RangeReply> {
+    match fetch_range_once_cancel(
+        http, url, user_agent, origin, from, to, false, cancel, timing,
+    )
+    .await
+    {
         Ok(v) => Ok(v),
         Err(CoreError::Http {
             status: 403,
@@ -552,8 +611,10 @@ async fn fetch_chunk_with_fallback_cancel(
                 "HTTP Range header rejected (403) for bytes {from}-{to}: {message}; retrying with &range= query param"
             );
             let range_url = with_range_query_param(url, from, to);
-            fetch_range_once_cancel(http, &range_url, user_agent, origin, from, to, true, cancel)
-                .await
+            fetch_range_once_cancel(
+                http, &range_url, user_agent, origin, from, to, true, cancel, timing,
+            )
+            .await
         }
         Err(e) => Err(e),
     }
@@ -569,7 +630,8 @@ async fn fetch_range_once_cancel(
     to: u64,
     use_query_param_only: bool,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, Option<u64>)> {
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<RangeReply> {
     let mut last_err: Option<CoreError> = None;
     for attempt in 0..2u32 {
         if cancel.is_cancelled() {
@@ -597,6 +659,10 @@ async fn fetch_range_once_cancel(
                         message: format!("unexpected full-body 200 for range {from}-{to} ({diag})"),
                     });
                 }
+                // A server ignoring Range can send an entire track. Stream it directly.
+                if status == 200 && !use_query_param_only {
+                    return Ok(RangeReply::Full(resp));
+                }
                 if status == 206 || status == 200 {
                     let total = resp
                         .headers()
@@ -611,15 +677,15 @@ async fn fetch_range_once_cancel(
                             }
                         });
                     let bytes = tokio::select! {
-                        b = read_response_capped(resp, MAX_RANGE_MEM_BYTES) => b?,
+                        b = read_timed(resp, MAX_RANGE_MEM_BYTES,timing) => b?,
                         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
                     };
-                    if bytes.is_empty() && from > 0 {
+                    if bytes.is_empty() {
                         return Err(CoreError::InvalidState(format!(
                             "empty range response for {from}-{to}"
                         )));
                     }
-                    return Ok((bytes, total));
+                    return Ok(RangeReply::Partial(bytes, total));
                 }
 
                 let diag = format_response_diag(resp.headers());
@@ -1668,6 +1734,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignored_range_streams_large_body_once_with_exact_prefetch_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for budget in [None, Some(12345_u64)] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let n = MAX_RANGE_MEM_BYTES + 333;
+            let srv = tokio::spawn(async move {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                assert!(socket.read(&mut req).await.unwrap() > 0);
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = socket.write_all(&vec![42u8; n]).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let cancel = CancelToken::new();
+            let pb = ProgressiveBuffer::new(
+                tmp.path().join("track.part"),
+                tmp.path().join("track.bin"),
+                cancel.clone(),
+            );
+            let written = download_progressive_with_headers(
+                &reqwest::Client::new(),
+                &format!("http://{addr}/videoplayback"),
+                "test",
+                None,
+                pb.clone(),
+                cancel,
+                None,
+                0,
+                budget,
+            )
+            .await
+            .unwrap();
+            assert_eq!(written, budget.unwrap_or(n as u64));
+            assert_eq!(pb.is_complete(), budget.is_none());
+            assert_eq!(std::fs::metadata(pb.active_path()).unwrap().len(), written);
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn progressive_streaming_starts_before_full_body_finishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1702,6 +1817,9 @@ mod tests {
                     .parse::<usize>()
                     .unwrap_or(total_size - 1)
                     .min(total_size - 1);
+                if start == 0 {
+                    assert_eq!(end + 1, 192 * 1024);
+                }
                 if start > 0 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -1733,7 +1851,7 @@ mod tests {
                 None,
                 pb_dl,
                 cancel,
-                None,
+                Some(&PlaybackMetrics::default()),
                 0,
                 None,
             )
@@ -1746,6 +1864,7 @@ mod tests {
             .expect("initial playable chunk ready");
         assert!(t0.elapsed() < Duration::from_millis(400));
         assert!(!pb.is_complete());
+        assert!(pb.first_byte_ms() > 0.0);
 
         dl_task
             .await
@@ -1846,6 +1965,7 @@ mod tests {
             2047,
             false,
             &CancelToken::new(),
+            None,
         )
         .await
         .expect_err("200 on offset > 0 must be rejected");

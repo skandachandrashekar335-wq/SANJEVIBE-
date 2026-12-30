@@ -151,25 +151,26 @@ pub fn fuse_dual_graph_mix(
         .collect();
 
     if mode == RecommendationMode::ExactYoutubeOrder {
-        let primary = if !web_rd_songs.is_empty() {
-            web_rd_songs
-        } else {
-            radio_songs
-        };
         let mut seen = HashSet::new();
-        let kept: Vec<Song> = primary
-            .into_iter()
-            .filter(|s| {
-                let canon = canonical_track_key(s);
-                s.id != seed_song.id
-                    && !snapshot.hard_blocked_ids.contains(&s.id)
-                    && !is_song_excluded(s, blocked_ids, &excl_lower)
-                    && !recent_played_ids.contains(&s.id)
-                    && !recent_played_ids.contains(&canon)
-                    && seen.insert(s.id.clone())
-            })
-            .take(limit)
-            .collect();
+        let mut kept = Vec::new();
+        for primary in [web_rd_songs, radio_songs] {
+            kept = primary
+                .into_iter()
+                .filter(|s| {
+                    let canon = canonical_track_key(s);
+                    s.id != seed_song.id
+                        && !snapshot.hard_blocked_ids.contains(&s.id)
+                        && !is_song_excluded(s, blocked_ids, &excl_lower)
+                        && !recent_played_ids.contains(&s.id)
+                        && !recent_played_ids.contains(&canon)
+                        && seen.insert(s.id.clone())
+                })
+                .take(limit)
+                .collect();
+            if !kept.is_empty() {
+                break;
+            }
+        }
         diag.final_count = kept.len();
         diag.language_coherence_pct = 100;
         return (kept, diag);
@@ -185,6 +186,17 @@ pub fn fuse_dual_graph_mix(
     let mut main_pool: Vec<(f64, Song)> = Vec::new();
     let mut crossover_pool: Vec<(f64, Song)> = Vec::new();
 
+    // Reward agreement across distinct sources once, irrespective of duplicate uploads.
+    let mut previous = HashSet::new();
+    let mut consensus = HashSet::new();
+    for source in [&web_rd_songs, &radio_songs, &transition_songs] {
+        let distinct: HashSet<_> = source.iter().take(40).map(canonical_track_key).collect();
+        for key in distinct {
+            if !previous.insert(key.clone()) {
+                consensus.insert(key);
+            }
+        }
+    }
     let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if snapshot.hard_blocked_ids.contains(&s.id)
@@ -201,6 +213,11 @@ pub fn fuse_dual_graph_mix(
             if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&canon) {
                 continue;
             }
+            let agreement = if consensus.contains(&canon) {
+                0.35
+            } else {
+                0.0
+            };
             if !seen_ids.insert(s.id.clone()) || !seen_keys.insert(canon) {
                 diag.deduped += 1;
                 continue;
@@ -229,7 +246,7 @@ pub fn fuse_dual_graph_mix(
                 }
                 crossover_pool.push((rank_prior + affinity * 0.6 + remix_penalty, s));
             } else {
-                let score = rank_prior + lang_bonus + affinity * 0.45 + remix_penalty;
+                let score = rank_prior + agreement + lang_bonus + affinity * 0.45 + remix_penalty;
                 main_pool.push((score, s));
             }
         }
@@ -581,6 +598,35 @@ mod tests {
                 song("second", "Second", "D", 200),
             ],
             vec![],
+            vec![],
+            vec![],
+            vec![],
+            &song("seed", "Seed", "E", 200),
+            RecommendationMode::ExactYoutubeOrder,
+            &AdaptiveTasteSnapshot::default(),
+            &HashSet::new(),
+            &HashSet::from(["queued".into()]),
+            &HashSet::from(["b".into()]),
+            false,
+            20,
+        );
+        assert_eq!(
+            tracks.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn exact_order_uses_radio_when_web_is_filtered() {
+        let (tracks, _) = fuse_dual_graph_mix(
+            vec![
+                song("queued", "Queued", "A", 200),
+                song("blocked", "Blocked", "B", 200),
+            ],
+            vec![
+                song("first", "First", "C", 200),
+                song("second", "Second", "D", 200),
+            ],
             vec![],
             vec![],
             vec![],

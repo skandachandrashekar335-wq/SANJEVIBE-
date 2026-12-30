@@ -97,7 +97,7 @@ fn default_home_recommendation_mode() -> RecommendationMode {
 }
 
 fn default_radio_recommendation_mode() -> RecommendationMode {
-    RecommendationMode::ExactYoutubeOrder
+    RecommendationMode::AdaptiveTasteMix
 }
 
 fn default_exploration_ratio() -> f64 {
@@ -112,7 +112,7 @@ impl Default for TastePreferences {
             lock_autoplay_language: true,
             auto_follow_session_language: true,
             home_recommendation_mode: RecommendationMode::AdaptiveTasteMix,
-            radio_recommendation_mode: RecommendationMode::ExactYoutubeOrder,
+            radio_recommendation_mode: default_radio_recommendation_mode(),
             exploration_ratio: 0.20,
         }
     }
