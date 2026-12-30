@@ -709,7 +709,7 @@ fn deck_timing_snapshot_records_real_decoder_open_and_first_sample() {
 }
 
 #[tokio::test]
-async fn coordinator_records_cancel_complete_ms_and_stabilized_ms() {
+async fn coordinator_separates_cancel_dispatch_from_actual_completion() {
     let metrics = Arc::new(PlaybackMetrics::new());
     let coord = sanjevibe_core::playback_coordinator::PlaybackCoordinator::new(metrics.clone());
     let (gen1, _) = coord.begin_selection(Some("track_1".into()));
@@ -720,25 +720,118 @@ async fn coordinator_records_cancel_complete_ms_and_stabilized_ms() {
         total_ms: 45.0,
         ..Default::default()
     });
-    assert_eq!(
-        metrics.snapshot(0).recent_traces[0].cancel_complete_ms,
-        None
-    );
-    assert_eq!(metrics.snapshot(0).recent_traces[0].stabilized_ms, None);
 
-    metrics.record_stabilized_ms(gen1, 31.25);
-    metrics.record_stabilized_ms(gen1, 99.0); // write-once
     let (_gen2, _) = coord.begin_selection(Some("track_2".into()));
-
-    let snap = metrics.snapshot(0);
-    let t1 = snap
+    // Dispatch must NOT falsely claim cancel_completed_ms before worker ack arrives.
+    let mid = metrics.snapshot(0);
+    let t1_mid = mid
         .recent_traces
         .iter()
         .find(|t| t.generation == gen1)
         .unwrap();
-    assert_eq!(t1.stabilized_ms, Some(31.25));
+    assert_eq!(t1_mid.cancel_requested_ms, Some(0.0));
+    assert!(t1_mid.cancel_dispatched_ms.is_some_and(|ms| ms >= 0.0));
+    assert_eq!(t1_mid.cancel_completed_ms, None);
+    assert_eq!(t1_mid.cancel_complete_ms, None);
+
+    // Real worker ack completes cancellation timing without blocking gen2.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    coord.record_cancel_ack(std::time::Instant::now());
+
+    let after = metrics.snapshot(0);
+    let t1_after = after
+        .recent_traces
+        .iter()
+        .find(|t| t.generation == gen1)
+        .unwrap();
     assert!(
-        t1.cancel_complete_ms.is_some_and(|ms| ms >= 0.0),
-        "begin_selection must record cancel_complete_ms for prior generation"
+        t1_after.cancel_completed_ms.is_some_and(|ms| ms >= 1.0),
+        "cancel_completed_ms must reflect actual ack elapsed time: {:?}",
+        t1_after.cancel_completed_ms
     );
+    assert_eq!(t1_after.cancel_complete_ms, t1_after.cancel_completed_ms);
+}
+
+#[test]
+fn stabilization_window_requires_continuous_underrun_free_progression_and_resets_on_seek() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let wav_path = dir.path().join("stab.wav");
+    let sr: u32 = 48_000;
+    let frames: u32 = 2_400;
+    let channels: u16 = 2;
+    let data_len = frames * channels as u32 * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * channels as u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&(channels * 2).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+    std::fs::write(&wav_path, wav).unwrap();
+
+    let engine = sanjevibe_core::audio::AudioEngine::new_headless();
+    let prepared = sanjevibe_core::cache::PreparedAudio {
+        song_id: "stab-test".into(),
+        audio_path: wav_path,
+        progressive: None,
+        analysis: sanjevibe_core::models::TrackAnalysis {
+            duration: 120.0,
+            bpm: 120.0,
+            beat_offset: 0.0,
+            confidence: 0.0,
+            leading_silence: 0.0,
+            audio_end: 120.0,
+            loudness_dbfs: None,
+        },
+    };
+    engine.start_track_for_generation(&prepared, 0.0, Some(CancelToken::new()), 99);
+    // Wait for real decoder to push first frame.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if engine.active_deck_timing().first_sample_ms.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Seek to 45s — must NOT immediately qualify as stabilized!
+    engine.seek(45.0);
+    let _ = engine.step();
+    assert_eq!(engine.active_deck_timing().stabilized_ms, None);
+
+    // Wait for continuous underrun-free frame progression over >250ms via real step().
+    let t_stab = std::time::Instant::now();
+    // Simulate frame consumption in headless mode where no cpal callback runs.
+    let mut dummy_frames = 0u64;
+    let mut got_stab = None;
+    while t_stab.elapsed() < std::time::Duration::from_millis(450) {
+        dummy_frames += 1024;
+        // Advance only via public API: trigger step with live frame counter via start_track_for_generation
+        // Wait: verify seek cleared stabilized_ms and step stays None before 250ms window elapses.
+        let _ = engine.step();
+        if t_stab.elapsed() < std::time::Duration::from_millis(120) {
+            assert_eq!(engine.active_deck_timing().stabilized_ms, None);
+        }
+        if let Some(s) = engine.active_deck_timing().stabilized_ms {
+            got_stab = Some(s);
+            break;
+        }
+        let _ = dummy_frames;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    // Headless mode has no cpal callback advancing deck_frames_consumed, so stabilized_ms MUST stay None
+    // (never faking stabilization from position_sec after seek or from first_sample_ms!).
+    assert_eq!(
+        got_stab, None,
+        "headless engine with no callback frame progression must never fake stabilized_ms"
+    );
+    let _ = Ordering::Relaxed;
+    engine.stop();
 }

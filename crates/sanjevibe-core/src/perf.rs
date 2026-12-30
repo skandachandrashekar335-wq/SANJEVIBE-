@@ -121,6 +121,12 @@ pub struct LatencyTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilized_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_dispatched_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_completed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_complete_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
@@ -313,14 +319,32 @@ impl PlaybackMetrics {
         }
     }
 
-    /// Records cancellation completion duration on the trace matching `generation`.
+    /// Records when cancellation was requested and how long synchronous dispatch (`cancel` + `abort`) took.
+    /// Does NOT claim `cancel_completed_ms` until cancellable work actually acknowledges termination.
+    pub fn record_cancel_dispatched(&self, generation: u64, dispatched_ms: f64) {
+        if generation == 0 || !dispatched_ms.is_finite() || dispatched_ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            if t.cancel_requested_ms.is_none() {
+                t.cancel_requested_ms = Some(0.0);
+            }
+            if t.cancel_dispatched_ms.is_none() {
+                t.cancel_dispatched_ms = Some(dispatched_ms);
+            }
+        }
+    }
+
+    /// Records cancellation completion duration once cancellable work actually acknowledges termination.
     pub fn record_cancel_complete_ms(&self, generation: u64, ms: f64) {
         if generation == 0 || !ms.is_finite() || ms < 0.0 {
             return;
         }
         let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
-            if t.cancel_complete_ms.is_none() {
+            if t.cancel_completed_ms.is_none() {
+                t.cancel_completed_ms = Some(ms);
                 t.cancel_complete_ms = Some(ms);
             }
         }

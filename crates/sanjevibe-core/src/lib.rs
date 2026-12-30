@@ -2181,11 +2181,11 @@ impl SanjeVibeCore {
                 self.coordinator
                     .set_phase_if_current(cur_gen, PlaybackPhase::Playing);
             }
-            // Record stabilization latency once playback advances past initial startup buffering.
-            if status.is_playing && status.position_sec >= 0.25 {
-                if let Some(ref_ms) = timing.first_output_callback_ms.or(timing.first_sample_ms) {
-                    self.metrics.record_stabilized_ms(timing.generation, ref_ms);
-                }
+            // Record true stabilization latency measured after a continuous 250 ms
+            // underrun-free frame-progression window (never copied from first_sample_ms).
+            if let Some(stab_ms) = timing.stabilized_ms {
+                self.metrics
+                    .record_stabilized_ms(timing.generation, stab_ms);
             }
         }
 

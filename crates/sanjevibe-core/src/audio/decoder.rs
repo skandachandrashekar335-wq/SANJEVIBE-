@@ -359,6 +359,8 @@ fn decoder_loop(
         }
 
         if active_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            atomics.deck_cancel_ack_ns[deck_idx]
+                .store(crate::perf::monotonic_now_ns(), Ordering::Release);
             active = None;
             active_cancel = None;
             continue;

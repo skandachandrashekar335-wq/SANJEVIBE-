@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 const RING_SECONDS: usize = 3;
 const RATE_EASE_SECONDS: f64 = 8.0;
+/// Continuous underrun-free audio progression required before reporting `stabilized_ms`.
+pub const STABILIZATION_WINDOW_NS: u64 = 250_000_000;
 
 #[derive(Debug, Clone)]
 struct DeckMeta {
@@ -73,6 +75,10 @@ struct EngineInner {
     previous_normal_profile: Option<SavedNormalProfile>,
     epochs: [u64; 2],
     deck_cancels: [Option<crate::perf::CancelToken>; 2],
+    stabilize_window_start_ns: [Option<u64>; 2],
+    stabilize_window_frames: [u64; 2],
+    stabilize_window_underruns: [u64; 2],
+    stabilized_ms_recorded: [Option<f64>; 2],
 }
 
 /// Consistent point-in-time snapshot of playback status captured under a single lock.
@@ -100,6 +106,8 @@ pub struct DeckTimingSnapshot {
     pub decoder_open_ms: Option<f64>,
     pub first_sample_ms: Option<f64>,
     pub first_output_callback_ms: Option<f64>,
+    pub stabilized_ms: Option<f64>,
+    pub cancel_ack_ns: Option<u64>,
     pub failure_reason: Option<&'static str>,
 }
 
@@ -193,6 +201,10 @@ impl AudioEngine {
                 previous_normal_profile: None,
                 epochs: [0, 0],
                 deck_cancels: [None, None],
+                stabilize_window_start_ns: [None, None],
+                stabilize_window_frames: [0, 0],
+                stabilize_window_underruns: [0, 0],
+                stabilized_ms_recorded: [None, None],
             }),
             pending_host,
             host_starting,
@@ -477,6 +489,10 @@ impl AudioEngine {
         self.atomics.deck_first_sample_ns[0].store(0, Ordering::Release);
         self.atomics.deck_first_callback_ns[0].store(0, Ordering::Release);
         self.atomics.deck_failure_code[0].store(0, Ordering::Release);
+        inner.stabilize_window_start_ns[0] = None;
+        inner.stabilize_window_frames[0] = 0;
+        inner.stabilize_window_underruns[0] = self.atomics.underrun_count.load(Ordering::Relaxed);
+        inner.stabilized_ms_recorded[0] = None;
         self.load_and_play_locked_with_cancel(
             &mut inner, 0, prepared, start_sec, true, 1.0, cancel,
         );
@@ -500,6 +516,12 @@ impl AudioEngine {
             3 => Some("stream_packet_error"),
             _ => None,
         };
+        let stabilized_ms = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stabilized_ms_recorded[idx];
+        let ack = self.atomics.deck_cancel_ack_ns[idx].load(Ordering::Acquire);
         DeckTimingSnapshot {
             generation,
             decoder_open_ms: delta_ms(
@@ -511,6 +533,8 @@ impl AudioEngine {
             first_output_callback_ms: delta_ms(
                 self.atomics.deck_first_callback_ns[idx].load(Ordering::Acquire),
             ),
+            stabilized_ms,
+            cancel_ack_ns: (ack != 0).then_some(ack),
             failure_reason,
         }
     }
@@ -630,6 +654,13 @@ impl AudioEngine {
         self.atomics.deck_finished[active].store(false, Ordering::Release);
         self.atomics.deck_open_failed[active].store(false, Ordering::Release);
         self.atomics.deck_has_first_frame[active].store(false, Ordering::Release);
+        // Reset stabilization observation window so continuing from a seeked position
+        // never immediately qualifies as stabilized playback.
+        inner.stabilize_window_start_ns[active] = None;
+        inner.stabilize_window_frames[active] = 0;
+        inner.stabilize_window_underruns[active] =
+            self.atomics.underrun_count.load(Ordering::Relaxed);
+        inner.stabilized_ms_recorded[active] = None;
         self.wait_briefly_for_flush_ack(active, epoch);
         inner.decks[active].segment_start_sec = clamped;
         inner.decks[active].base_frames_snapshot =
@@ -1003,6 +1034,36 @@ impl AudioEngine {
         let active = inner.active;
         let incoming = 1 - active;
 
+        // Track continuous underrun-free playback stabilization window (250 ms).
+        if inner.stabilized_ms_recorded[active].is_none()
+            && self.atomics.deck_playing[active].load(Ordering::Relaxed)
+            && self.atomics.deck_has_first_frame[active].load(Ordering::Acquire)
+        {
+            let now_ns = crate::perf::monotonic_now_ns();
+            let cur_underruns = self.atomics.underrun_count.load(Ordering::Relaxed);
+            let cur_frames = self.atomics.deck_frames_consumed[active]
+                .load(Ordering::Relaxed)
+                .saturating_sub(inner.decks[active].base_frames_snapshot);
+            if cur_underruns > inner.stabilize_window_underruns[active] {
+                // Any underrun resets the stabilization observation window.
+                inner.stabilize_window_start_ns[active] = None;
+                inner.stabilize_window_underruns[active] = cur_underruns;
+                inner.stabilize_window_frames[active] = cur_frames;
+            } else if cur_frames > inner.stabilize_window_frames[active] {
+                inner.stabilize_window_frames[active] = cur_frames;
+                let start_ns = *inner.stabilize_window_start_ns[active].get_or_insert(now_ns);
+                if now_ns.saturating_sub(start_ns) >= STABILIZATION_WINDOW_NS {
+                    let origin = self.atomics.deck_load_origin_ns[active].load(Ordering::Acquire);
+                    if origin != 0 {
+                        inner.stabilized_ms_recorded[active] =
+                            Some(now_ns.saturating_sub(origin) as f64 / 1_000_000.0);
+                    }
+                }
+            }
+        } else if !self.atomics.deck_playing[active].load(Ordering::Relaxed) {
+            inner.stabilize_window_start_ns[active] = None;
+        }
+
         // 0. Check fatal decoder open/unrecoverable failure even when !host_running or duration <= 5s
         if self.atomics.deck_playing[active].load(Ordering::Relaxed)
             && self.atomics.deck_open_failed[active].load(Ordering::Acquire)
@@ -1343,6 +1404,10 @@ impl AudioEngine {
         self.atomics.deck_failure_code[idx].store(0, Ordering::Release);
         self.atomics.deck_generation[idx].store(0, Ordering::Release);
         self.atomics.deck_load_origin_ns[idx].store(0, Ordering::Release);
+        inner.stabilize_window_start_ns[idx] = None;
+        inner.stabilize_window_frames[idx] = 0;
+        inner.stabilize_window_underruns[idx] = 0;
+        inner.stabilized_ms_recorded[idx] = None;
         self.atomics.deck_tempo_rate_bits[idx].store(1.0_f32.to_bits(), Ordering::Release);
         let _ = self.decoder_txs[idx].send(DecoderCmd::Stop { epoch });
         inner.decks[idx] = DeckMeta {
@@ -1648,5 +1713,48 @@ mod tests {
         assert!(!engine.is_mixing());
         assert_eq!(engine.atomics.active_deck.load(Ordering::Acquire), 0);
         assert!(engine.is_playing());
+    }
+
+    #[test]
+    fn stabilization_window_requires_250ms_continuous_frames_and_resets_on_underrun() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-stab", 200.0, true);
+        engine.atomics.deck_generation[0].store(77, Ordering::Release);
+        engine.atomics.deck_load_origin_ns[0]
+            .store(crate::perf::monotonic_now_ns(), Ordering::Release);
+        engine.atomics.deck_has_first_frame[0].store(true, Ordering::Release);
+
+        // Start progression window.
+        engine.atomics.deck_frames_consumed[0].fetch_add(1024, Ordering::Relaxed);
+        let _ = engine.step();
+        assert_eq!(engine.active_deck_timing().stabilized_ms, None);
+
+        // Wait 120ms, advance frames, then trigger an underrun — window must reset!
+        std::thread::sleep(Duration::from_millis(120));
+        engine.atomics.deck_frames_consumed[0].fetch_add(1024, Ordering::Relaxed);
+        engine
+            .atomics
+            .underrun_count
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = engine.step();
+        assert_eq!(engine.active_deck_timing().stabilized_ms, None);
+
+        // Advance past underrun and sustain continuous underrun-free progression for >250ms.
+        engine.atomics.deck_frames_consumed[0].fetch_add(1024, Ordering::Relaxed);
+        let _ = engine.step();
+        assert_eq!(engine.active_deck_timing().stabilized_ms, None);
+        std::thread::sleep(Duration::from_millis(270));
+        engine.atomics.deck_frames_consumed[0].fetch_add(2048, Ordering::Relaxed);
+        let _ = engine.step();
+
+        let snap = engine.active_deck_timing();
+        assert_eq!(snap.generation, 77);
+        let stab = snap
+            .stabilized_ms
+            .expect("stabilized_ms must be recorded after 250ms underrun-free progression");
+        assert!(
+            stab >= 380.0,
+            "stabilized_ms ({stab:.2}ms) must reflect real elapsed time after underrun reset"
+        );
     }
 }
