@@ -21,6 +21,7 @@ pub struct ProgressiveBuffer {
     final_path: PathBuf,
     written: AtomicU64,
     total: AtomicU64,
+    first_byte_ms_bits: AtomicU64,
     complete: AtomicBool,
     failed: AtomicBool,
     finalized: AtomicBool,
@@ -39,6 +40,7 @@ impl ProgressiveBuffer {
             final_path,
             written: AtomicU64::new(0),
             total: AtomicU64::new(0),
+            first_byte_ms_bits: AtomicU64::new(0.0f64.to_bits()),
             complete: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             finalized: AtomicBool::new(false),
@@ -115,6 +117,20 @@ impl ProgressiveBuffer {
 
     pub fn set_total(&self, total: u64) {
         self.total.store(total, Ordering::Release);
+    }
+
+    pub fn record_first_byte_ms(&self, ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            let cur = f64::from_bits(self.first_byte_ms_bits.load(Ordering::Acquire));
+            if cur == 0.0 {
+                self.first_byte_ms_bits
+                    .store(ms.to_bits(), Ordering::Release);
+            }
+        }
+    }
+
+    pub fn first_byte_ms(&self) -> f64 {
+        f64::from_bits(self.first_byte_ms_bits.load(Ordering::Acquire))
     }
 
     pub fn record_written(&self, bytes_written: u64) {

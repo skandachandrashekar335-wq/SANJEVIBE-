@@ -275,6 +275,7 @@ async fn download_progressive_inner(
 
     let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
     let measured_bps = first_bytes.len() as f64 / elapsed_s;
+    buf.record_first_byte_ms(chunk_t0.elapsed().as_secs_f64() * 1000.0);
     if let Some(m) = metrics {
         m.record_throughput_bps(measured_bps);
     }

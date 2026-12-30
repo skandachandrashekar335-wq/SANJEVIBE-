@@ -578,6 +578,7 @@ impl CacheManager {
                             progressive: true,
                             coord_ack_ms,
                             resolve_ms,
+                            first_byte_ms: buf.first_byte_ms(),
                             initial_buffer_ms: init_buf_ms,
                             total_ms: timer.total_ms(),
                             ..Default::default()

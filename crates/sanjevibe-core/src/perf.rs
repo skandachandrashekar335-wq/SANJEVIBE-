@@ -214,7 +214,7 @@ impl PlaybackMetrics {
             *self.first_play_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(trace.total_ms);
         }
         tracing::info!(
-            "playback_trace gen={} req={} cold={} cache_hit={} prefetch_hit={} progressive={} ack_ms={:.2} resolve_ms={:.2} ttfb_ms={:.2} init_buf_ms={:.2} total_ms={:.2}",
+            "playback_trace gen={} req={} cold={} cache_hit={} prefetch_hit={} progressive={} ack_ms={:.2} resolve_ms={:.2} ttfb_ms={:.2} init_buf_ms={:.2} dec_open_ms={:.2} first_pcm_ms={:.2} total_ms={:.2}",
             trace.generation,
             trace.request_id,
             trace.is_cold,
@@ -225,6 +225,8 @@ impl PlaybackMetrics {
             trace.resolve_ms,
             trace.first_byte_ms,
             trace.initial_buffer_ms,
+            trace.decoder_open_ms,
+            trace.first_sample_ms,
             trace.total_ms
         );
         let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,6 +234,28 @@ impl PlaybackMetrics {
             q.pop_front();
         }
         q.push_back(trace);
+    }
+
+    /// Updates the most recent trace matching `generation` with decoder-open timing.
+    pub fn record_decoder_open_ms(&self, generation: u64, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            t.decoder_open_ms = ms;
+        }
+    }
+
+    /// Updates the most recent trace matching `generation` with first-PCM-sample timing.
+    pub fn record_first_sample_ms(&self, generation: u64, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            t.first_sample_ms = ms;
+        }
     }
 
     pub fn snapshot(&self, external_underruns: u64) -> PerfSnapshot {
