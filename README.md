@@ -25,11 +25,13 @@ GitHub’s **Source code** archives contain the project files. For normal instal
 
 ### Beta download (Pre-release)
 
-Testing the latest Android fixes before the next stable release? Try the signed [v2.0.0-rc1 pre-release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v2.0.0-rc1) (**v1.8.2 above remains the latest stable release**).
+Testing the latest fixes before the next stable release? Try the [v2.0.0-rc3 pre-release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v2.0.0-rc3) (**v1.8.2 above remains the latest stable release**). Verify downloads with [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SHA256SUMS.txt).
 
 | Device | Download | Compatibility and signing |
 | --- | --- | --- |
-| Android (Beta) | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc1/SanjeVibe-v2.0.0-rc1-android.apk) · [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc1/SHA256SUMS.txt) | ARM64 and ARMv7 · signed (same key as v1.8.2) · version code 21 · pre-release |
+| Android (Beta) | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe-v2.0.0-rc3-android.apk) | ARM64 and ARMv7 · signed (same key as v1.8.2) · version code 23 · MediaSession + Opus |
+| macOS (Beta) | [DMG](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_aarch64.dmg) | Apple Silicon · ad-hoc signature · no notarization |
+| Windows (Beta) | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_x64-setup.exe) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_x64_en-US.msi) | x64 · unsigned |
 
 ### Verify your download
 
