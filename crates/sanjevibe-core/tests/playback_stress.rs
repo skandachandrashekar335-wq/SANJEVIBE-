@@ -707,3 +707,38 @@ fn deck_timing_snapshot_records_real_decoder_open_and_first_sample() {
     );
     engine.stop();
 }
+
+#[tokio::test]
+async fn coordinator_records_cancel_complete_ms_and_stabilized_ms() {
+    let metrics = Arc::new(PlaybackMetrics::new());
+    let coord = sanjevibe_core::playback_coordinator::PlaybackCoordinator::new(metrics.clone());
+    let (gen1, _) = coord.begin_selection(Some("track_1".into()));
+    metrics.record_trace(sanjevibe_core::perf::LatencyTrace {
+        generation: gen1,
+        request_id: 1,
+        is_cold: true,
+        total_ms: 45.0,
+        ..Default::default()
+    });
+    assert_eq!(
+        metrics.snapshot(0).recent_traces[0].cancel_complete_ms,
+        None
+    );
+    assert_eq!(metrics.snapshot(0).recent_traces[0].stabilized_ms, None);
+
+    metrics.record_stabilized_ms(gen1, 31.25);
+    metrics.record_stabilized_ms(gen1, 99.0); // write-once
+    let (_gen2, _) = coord.begin_selection(Some("track_2".into()));
+
+    let snap = metrics.snapshot(0);
+    let t1 = snap
+        .recent_traces
+        .iter()
+        .find(|t| t.generation == gen1)
+        .unwrap();
+    assert_eq!(t1.stabilized_ms, Some(31.25));
+    assert!(
+        t1.cancel_complete_ms.is_some_and(|ms| ms >= 0.0),
+        "begin_selection must record cancel_complete_ms for prior generation"
+    );
+}

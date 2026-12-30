@@ -2168,6 +2168,25 @@ impl SanjeVibeCore {
                 self.metrics
                     .record_failure_reason(timing.generation, reason);
             }
+            // Promote to Playing strictly after decoder/PCM/callback readiness is confirmed
+            // (never merely because a start command was dispatched).
+            if status.is_playing
+                && self.coordinator.desired_playing()
+                && matches!(
+                    self.coordinator.phase(),
+                    PlaybackPhase::Resolving | PlaybackPhase::Connecting | PlaybackPhase::Buffering
+                )
+                && (timing.first_sample_ms.is_some() || timing.first_output_callback_ms.is_some())
+            {
+                self.coordinator
+                    .set_phase_if_current(cur_gen, PlaybackPhase::Playing);
+            }
+            // Record stabilization latency once playback advances past initial startup buffering.
+            if status.is_playing && status.position_sec >= 0.25 {
+                if let Some(ref_ms) = timing.first_output_callback_ms.or(timing.first_sample_ms) {
+                    self.metrics.record_stabilized_ms(timing.generation, ref_ms);
+                }
+            }
         }
 
         // Accumulate listened time strictly from actual monotonic elapsed playback delta
@@ -2930,10 +2949,12 @@ impl SanjeVibeCore {
                         q.reset_progress_tracking(0.0);
                         desired_play
                     };
+                    // Remain in Buffering until the decoder actually emits PCM frames
+                    // (tick_60hz promotes Buffering -> Playing once first_sample_ms/callback arrives).
                     coord.set_phase_if_current(
                         gen,
                         if want_play {
-                            PlaybackPhase::Playing
+                            PlaybackPhase::Buffering
                         } else {
                             PlaybackPhase::Paused
                         },
@@ -3288,10 +3309,12 @@ impl SanjeVibeCore {
                             q.reset_progress_tracking(0.0);
                             desired_play
                         };
+                        // Remain in Buffering until the decoder actually emits PCM frames
+                        // (tick_60hz promotes Buffering -> Playing once first_sample_ms/callback arrives).
                         coord.set_phase_if_current(
                             gen,
                             if want_play {
-                                PlaybackPhase::Playing
+                                PlaybackPhase::Buffering
                             } else {
                                 PlaybackPhase::Paused
                             },

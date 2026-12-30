@@ -326,6 +326,20 @@ impl PlaybackMetrics {
         }
     }
 
+    /// Records playback stabilization latency once the active deck has produced decoded PCM and
+    /// advanced past initial start buffering.
+    pub fn record_stabilized_ms(&self, generation: u64, ms: f64) {
+        if generation == 0 || !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            if t.stabilized_ms.is_none() {
+                t.stabilized_ms = Some(ms);
+            }
+        }
+    }
+
     pub fn snapshot(&self, external_underruns: u64) -> PerfSnapshot {
         let q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
         let traces: Vec<LatencyTrace> = q.iter().cloned().collect();
