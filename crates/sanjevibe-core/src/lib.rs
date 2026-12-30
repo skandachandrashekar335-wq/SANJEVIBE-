@@ -1351,6 +1351,7 @@ impl SanjeVibeCore {
             (dur, br)
         };
         let status = self.audio.status_snapshot();
+        let phase = self.coordinator.phase();
         PlaybackTelemetryEvent {
             seq: self.coordinator.next_seq(),
             core_epoch: self.coordinator.core_epoch().to_string(),
@@ -1363,10 +1364,12 @@ impl SanjeVibeCore {
             },
             rms_amplitude: status.rms_amplitude,
             beat_pulse: status.beat_pulse,
-            is_playing: status.is_playing,
+            is_playing: status.is_playing
+                && status.output_ready
+                && matches!(phase, PlaybackPhase::Playing | PlaybackPhase::Transitioning),
             is_mixing: status.is_mixing,
             buffer_ratio,
-            phase: self.coordinator.phase(),
+            phase,
         }
     }
 
@@ -1748,25 +1751,37 @@ impl SanjeVibeCore {
         self.snapshot().await
     }
 
+    fn output_phase(&self) -> PlaybackPhase {
+        if !self.coordinator.desired_playing() {
+            PlaybackPhase::Paused
+        } else if self.audio.status_snapshot().output_ready {
+            PlaybackPhase::Playing
+        } else {
+            PlaybackPhase::Buffering
+        }
+    }
+
     /// Idempotent play/pause control suitable for OS media controls and UI toggles.
     pub async fn set_playing(&self, playing: bool) -> Result<PlaybackStateEvent> {
+        let mut q = self.queue.lock().await;
         let gen = self.coordinator.current_gen();
         self.coordinator.set_desired_playing(playing);
         if playing {
             self.audio.resume();
             if self.audio.is_playing() {
                 self.coordinator
-                    .set_phase_if_current(gen, PlaybackPhase::Playing);
+                    .set_phase_if_current(gen, self.output_phase());
             }
         } else {
             self.audio.pause();
-            self.queue.lock().await.last_progress_instant = None;
+            q.last_progress_instant = None;
             let phase = self.coordinator.phase();
             if phase != PlaybackPhase::Idle && phase != PlaybackPhase::Failed {
                 self.coordinator
                     .set_phase_if_current(gen, PlaybackPhase::Paused);
             }
         }
+        drop(q);
         Ok(self.snapshot().await)
     }
 
@@ -1805,8 +1820,8 @@ impl SanjeVibeCore {
         self.coordinator.set_desired_playing(want_playing);
         self.coordinator.set_phase_if_current(
             gen,
-            if was_playing {
-                PlaybackPhase::Playing
+            if want_playing {
+                self.output_phase()
             } else {
                 PlaybackPhase::Paused
             },
@@ -1886,7 +1901,7 @@ impl SanjeVibeCore {
                 (prev, seed)
             };
             self.coordinator
-                .set_phase_if_current(gen, PlaybackPhase::Playing);
+                .set_phase_if_current(gen, self.output_phase());
             self.flush_previous_track_signal_async(prev_info);
             self.spawn_prefetch_next(gen, token.clone()).await;
             if let Some(seed_id) = seed_for_autoplay {
@@ -2168,25 +2183,24 @@ impl SanjeVibeCore {
                 self.metrics
                     .record_failure_reason(timing.generation, reason);
             }
-            // Promote to Playing strictly after decoder/PCM/callback readiness is confirmed
-            // (never merely because a start command was dispatched).
-            if status.is_playing
-                && self.coordinator.desired_playing()
-                && matches!(
-                    self.coordinator.phase(),
-                    PlaybackPhase::Resolving | PlaybackPhase::Connecting | PlaybackPhase::Buffering
-                )
-                && (timing.first_sample_ms.is_some() || timing.first_output_callback_ms.is_some())
-            {
-                self.coordinator
-                    .set_phase_if_current(cur_gen, PlaybackPhase::Playing);
-            }
             // Record true stabilization latency measured after a continuous 250 ms
             // underrun-free frame-progression window (never copied from first_sample_ms).
             if let Some(stab_ms) = timing.stabilized_ms {
                 self.metrics
                     .record_stabilized_ms(timing.generation, stab_ms);
             }
+        }
+
+        // Scheduled decks may be prepared without a metrics trace. The segment's
+        // consumed frame count still proves readiness after a seek or swap.
+        if status.is_playing
+            && status.output_ready
+            && self.coordinator.desired_playing()
+            && self.coordinator.phase() == PlaybackPhase::Buffering
+            && (timing.generation == cur_gen || timing.generation == 0)
+        {
+            self.coordinator
+                .set_phase_if_current(cur_gen, PlaybackPhase::Playing);
         }
 
         // Accumulate listened time strictly from actual monotonic elapsed playback delta
@@ -2343,7 +2357,7 @@ impl SanjeVibeCore {
                     };
                     if let Some(prev) = prev_completed {
                         self.coordinator
-                            .set_phase_if_current(gen, PlaybackPhase::Playing);
+                            .set_phase_if_current(gen, self.output_phase());
                         self.flush_previous_track_signal_async(Some(prev));
                         self.spawn_prefetch_next(gen, token.clone()).await;
                         if let Some(seed_id) = seed_for_autoplay {
@@ -2356,10 +2370,31 @@ impl SanjeVibeCore {
                         let _ = self.next_track_natural().await;
                     }
                 }
+                EngineTickEvent::OutputStalled { song_id } => {
+                    let mut q = self.queue.lock().await;
+                    if self.coordinator.is_current(cur_gen)
+                        && q.current_track().is_some_and(|t| t.id == song_id)
+                    {
+                        q.is_loading = false;
+                        q.autoplay_finding = false;
+                        q.last_error=Some("Audio output stalled. Check your audio device or connection and retry.".into());
+                        q.current_prepared = None;
+                        q.next_prepared = None;
+                        q.bump_rev();
+                        self.metrics
+                            .record_failure_reason(cur_gen, "output_stalled");
+                        self.metrics.failed_loads.fetch_add(1, Ordering::Relaxed);
+                        self.coordinator.set_desired_playing(false);
+                        self.coordinator
+                            .set_phase_if_current(cur_gen, PlaybackPhase::Failed);
+                    }
+                }
                 EngineTickEvent::DecodeFailed { song_id } => {
                     let matched = {
                         let mut q = self.queue.lock().await;
-                        if q.current_track().map(|s| s.id.as_str()) == Some(song_id.as_str()) {
+                        if self.coordinator.is_current(cur_gen)
+                            && q.current_track().map(|s| s.id.as_str()) == Some(song_id.as_str())
+                        {
                             q.is_loading = false;
                             q.last_error = Some(format!("Playback failed to decode '{song_id}'"));
                             true
@@ -2379,7 +2414,7 @@ impl SanjeVibeCore {
                             .set_phase_if_current(cur_gen, PlaybackPhase::Transitioning);
                     } else if status.is_playing {
                         self.coordinator
-                            .set_phase_if_current(cur_gen, PlaybackPhase::Playing);
+                            .set_phase_if_current(cur_gen, self.output_phase());
                     }
                 }
             }
@@ -2402,7 +2437,14 @@ impl SanjeVibeCore {
             } else {
                 q.current_track().map(|t| t.duration as f64).unwrap_or(0.0)
             };
-            let is_loading = q.is_loading || q.autoplay_finding;
+            let is_loading =
+                q.is_loading || q.autoplay_finding || post_phase == PlaybackPhase::Buffering;
+            let output_playing = post_status.is_playing
+                && post_status.output_ready
+                && matches!(
+                    post_phase,
+                    PlaybackPhase::Playing | PlaybackPhase::Transitioning
+                );
             let dur_ms = (dur.max(0.0) * 1000.0) as u64;
             let bpm_tenths = post_status
                 .analysis
@@ -2414,7 +2456,7 @@ impl SanjeVibeCore {
                     track_id,
                     post_gen,
                     post_phase,
-                    post_status.is_playing,
+                    output_playing,
                     is_loading,
                     post_status.is_mixing,
                     dur_ms,
@@ -2434,7 +2476,7 @@ impl SanjeVibeCore {
                     track_id: track_id.map(str::to_string),
                     generation: post_gen,
                     phase: post_phase,
-                    is_playing: post_status.is_playing,
+                    is_playing: output_playing,
                     is_loading,
                     is_mixing: post_status.is_mixing,
                     duration_ms: dur_ms,
@@ -2500,11 +2542,14 @@ impl SanjeVibeCore {
             });
         let rev = q.queue_rev;
 
+        let phase = self.coordinator.phase();
         let event = PlaybackStateEvent {
             track,
             artwork_url,
-            is_playing: status.is_playing,
-            is_loading: q.is_loading,
+            is_playing: status.is_playing
+                && status.output_ready
+                && matches!(phase, PlaybackPhase::Playing | PlaybackPhase::Transitioning),
+            is_loading: q.is_loading || phase == PlaybackPhase::Buffering,
             is_mixing: status.is_mixing,
             position_sec: status.position_sec,
             duration_sec,
@@ -2531,7 +2576,7 @@ impl SanjeVibeCore {
             mix_title: q.mix_title.clone(),
             mix_subtitle: q.mix_subtitle.clone(),
             mix_source_label: q.mix_source_label.clone(),
-            phase: self.coordinator.phase(),
+            phase,
             seq: self.coordinator.next_seq(),
             core_epoch: self.coordinator.core_epoch().to_string(),
             generation: self.coordinator.current_gen(),
@@ -2778,7 +2823,9 @@ impl SanjeVibeCore {
         let autoplay_diag_slot = self.last_autoplay_diag.clone();
         let metrics = self.metrics.clone();
 
+        let worker = cancel.register_worker();
         let task = tokio::spawn(async move {
+            let Some(_worker) = worker else { return };
             if !autoplay_flag.load(Ordering::SeqCst) || cancel.is_cancelled() {
                 return;
             }
@@ -2869,7 +2916,9 @@ impl SanjeVibeCore {
         let coord = self.coordinator.clone();
         let metrics = self.metrics.clone();
 
+        let worker = cancel.register_worker();
         let task = tokio::spawn(async move {
+            let Some(_worker) = worker else { return };
             let (song_opt, pinned) = {
                 let q = queue.lock().await;
                 let song = q.current_track().cloned();
@@ -2968,7 +3017,9 @@ impl SanjeVibeCore {
                     let coord_a = coord.clone();
                     let cancel_a = cancel.clone();
                     let song_id_a = song.id.clone();
+                    let worker = cancel_a.register_worker();
                     let analysis_task = tokio::spawn(async move {
+                        let Some(_worker) = worker else { return };
                         let ap = if let Some(pb) = prog_opt {
                             // Wait cleanly until progressive download completes before analysis scan.
                             if pb.wait_for_bytes(u64::MAX).await.is_err() {
@@ -2987,7 +3038,9 @@ impl SanjeVibeCore {
                         }
                         let ap_json = cache_a.lru.analysis_path(&song_id_a);
                         let cancel_b = cancel_a.clone();
+                        let worker = cancel_b.register_worker();
                         let analysis_res = tokio::task::spawn_blocking(move || {
+                            let _worker = worker?;
                             if cancel_b.is_cancelled() {
                                 return None;
                             }
@@ -3114,7 +3167,9 @@ impl SanjeVibeCore {
             return;
         }
         let coord_slot = coord.clone();
+        let worker = cancel.register_worker();
         let task = tokio::spawn(async move {
+            let Some(_worker) = worker else { return };
             let (cur_opt, next_song_opt) = {
                 let q = queue.lock().await;
                 (q.current_prepared.clone(), q.peek_next_track().cloned())
@@ -3198,7 +3253,12 @@ impl SanjeVibeCore {
         let metrics = self.metrics.clone();
 
         let diagnostics = self.last_autoplay_diag.clone();
+        let worker = cancel.register_worker();
         let task = tokio::spawn(async move {
+            let Some(_worker) = worker else { return };
+            // One shared budget for discovery and all three attempts. Never wait
+            // for three independent 18-second network deadlines in sequence.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(18);
             let plan = tokio::select! {
                 _=cancel.cancelled()=>return,
                 p=radio::plan(&innertube,cache.clone(),&queue,seed_song,true)=>p,
@@ -3256,20 +3316,27 @@ impl SanjeVibeCore {
                 }
                 let pinned: HashSet<String> = [song.id.clone()].into_iter().collect();
                 let req_id = metrics.next_request_id();
-                match cache
-                    .prepare_audio_progressive(
-                        &song,
-                        &innertube,
-                        &pinned,
-                        &scope,
-                        gen,
-                        req_id,
-                        0.0,
-                        cancel.clone(),
-                        Some(metrics.clone()),
-                    )
-                    .await
-                {
+                let preparation = cache.prepare_audio_progressive(
+                    &song,
+                    &innertube,
+                    &pinned,
+                    &scope,
+                    gen,
+                    req_id,
+                    0.0,
+                    cancel.clone(),
+                    Some(metrics.clone()),
+                );
+                let result = match tokio::time::timeout_at(deadline, preparation).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        cancel.cancel();
+                        last_err =
+                            Some("Autoplay timed out. Check your connection and retry.".into());
+                        break;
+                    }
+                };
+                match result {
                     Ok(prepared) => {
                         if !coord.is_current(gen) || cancel.is_cancelled() {
                             return;

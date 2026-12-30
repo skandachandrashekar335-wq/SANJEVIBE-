@@ -28,7 +28,6 @@ pub struct SharedAtomics {
     pub deck_decoder_open_ns: [AtomicU64; 2],
     pub deck_first_sample_ns: [AtomicU64; 2],
     pub deck_first_callback_ns: [AtomicU64; 2],
-    pub deck_cancel_ack_ns: [AtomicU64; 2],
     pub deck_failure_code: [AtomicU8; 2],
 
     pub master_volume_bits: AtomicU32,
@@ -104,7 +103,6 @@ impl SharedAtomics {
             deck_decoder_open_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             deck_first_sample_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             deck_first_callback_ns: [AtomicU64::new(0), AtomicU64::new(0)],
-            deck_cancel_ack_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             deck_failure_code: [AtomicU8::new(0), AtomicU8::new(0)],
             master_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             automix_active: AtomicBool::new(false),

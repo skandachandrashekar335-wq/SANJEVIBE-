@@ -42,7 +42,6 @@ pub struct PlaybackCoordinator {
     active_token: StdMutex<CancelToken>,
     desired_track_id: StdMutex<Option<String>>,
     slots: StdMutex<TaskSlots>,
-    pending_cancel: StdMutex<Option<(u64, std::time::Instant)>>,
     tick_notify: Arc<Notify>,
     pub metrics: Arc<PlaybackMetrics>,
 }
@@ -67,7 +66,6 @@ impl PlaybackCoordinator {
             active_token: StdMutex::new(CancelToken::new()),
             desired_track_id: StdMutex::new(None),
             slots: StdMutex::new(TaskSlots::default()),
-            pending_cancel: StdMutex::new(None),
             tick_notify: Arc::new(Notify::new()),
             metrics,
         }
@@ -153,28 +151,11 @@ impl PlaybackCoordinator {
             let prev_gen = gen.saturating_sub(1);
             self.metrics
                 .record_cancel_dispatched(prev_gen, dispatched_ms);
-            *self
-                .pending_cancel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((prev_gen, cancel_t0));
+            prev_token.finish_dispatch(prev_gen, cancel_t0, &self.metrics);
         }
 
         self.tick_notify.notify_one();
         (gen, next_token)
-    }
-
-    /// Completes the cancellation timing measurement once a cancelled worker acknowledges exit.
-    /// Non-blocking; safe to call from tick loops or task exit guards.
-    pub fn record_cancel_ack(&self, ack_time: std::time::Instant) {
-        let pending = self
-            .pending_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some((prev_gen, t0)) = pending {
-            let elapsed_ms = ack_time.saturating_duration_since(t0).as_secs_f64() * 1000.0;
-            self.metrics.record_cancel_complete_ms(prev_gen, elapsed_ms);
-        }
     }
 
     /// Cancels all active playback, prefetch, analysis, and mix work and transitions to `Idle`.

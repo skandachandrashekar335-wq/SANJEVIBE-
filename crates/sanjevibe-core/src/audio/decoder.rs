@@ -23,6 +23,7 @@ pub enum DecoderCmd {
         path: PathBuf,
         progressive: Option<Arc<ProgressiveBuffer>>,
         cancel: Option<CancelToken>,
+        worker: Option<crate::perf::PlaybackWorker>,
         start_sec: f64,
         epoch: u64,
     },
@@ -59,6 +60,7 @@ struct ActiveStream {
     track_id: u32,
     src_rate: f64,
     sample_buf: Option<SampleBuffer<f32>>,
+    _worker: Option<crate::perf::PlaybackWorker>,
 }
 
 /// Pre-allocated WSOLA / linear resampler state (reused across tracks, zero hot-loop allocs).
@@ -275,6 +277,7 @@ fn decoder_loop(
                     path,
                     progressive,
                     cancel,
+                    worker,
                     start_sec,
                     epoch,
                 } => {
@@ -297,7 +300,8 @@ fn decoder_loop(
                         continue;
                     }
                     match open_stream(&path, progressive, start_sec) {
-                        Ok(stream) => {
+                        Ok(mut stream) => {
+                            stream._worker = worker;
                             if cancel.as_ref().is_some_and(|c| c.is_cancelled())
                                 || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
                                     != epoch
@@ -359,8 +363,6 @@ fn decoder_loop(
         }
 
         if active_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            atomics.deck_cancel_ack_ns[deck_idx]
-                .store(crate::perf::monotonic_now_ns(), Ordering::Release);
             active = None;
             active_cancel = None;
             continue;
@@ -561,5 +563,6 @@ fn open_stream(
         track_id,
         src_rate,
         sample_buf: None,
+        _worker: None,
     })
 }

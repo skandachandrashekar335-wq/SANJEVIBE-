@@ -27,9 +27,44 @@ pub fn monotonic_now_ns() -> u64 {
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
+    workers: Mutex<Workers>,
     async_notify: Notify,
     cv_lock: Mutex<()>,
     cv: Condvar,
+}
+
+/// A ticket belongs to the token of exactly one selection. No shared "last"
+/// slot, and no completion until all registered workers have exited.
+#[derive(Default)]
+struct Workers {
+    active: usize,
+    dispatched: Option<(u64, Instant, std::sync::Weak<PlaybackMetrics>)>,
+}
+
+pub struct PlaybackWorker(CancelToken);
+
+impl Drop for PlaybackWorker {
+    fn drop(&mut self) {
+        let finished = {
+            let mut state = self
+                .0
+                .inner
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.active -= 1;
+            if state.active == 0 {
+                state.dispatched.take()
+            } else {
+                None
+            }
+        };
+        if let Some((generation, start, metrics)) = finished {
+            if let Some(m) = metrics.upgrade() {
+                m.record_cancel_complete_ms(generation, start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
 }
 
 /// Cooperative cancellation token shared across async tasks and blocking decoder/IO threads.
@@ -43,6 +78,32 @@ impl CancelToken {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(CancelInner::default()),
+        }
+    }
+
+    /// Acquire before spawning, so even a future aborted before first poll is counted.
+    #[must_use]
+    pub fn register_worker(&self) -> Option<PlaybackWorker> {
+        let mut state = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return None;
+        }
+        state.active += 1;
+        Some(PlaybackWorker(self.clone()))
+    }
+
+    pub(crate) fn finish_dispatch(
+        &self,
+        generation: u64,
+        start: Instant,
+        metrics: &Arc<PlaybackMetrics>,
+    ) {
+        let mut state = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active == 0 {
+            drop(state);
+            metrics.record_cancel_complete_ms(generation, start.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            state.dispatched = Some((generation, start, Arc::downgrade(metrics)));
         }
     }
 

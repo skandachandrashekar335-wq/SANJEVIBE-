@@ -6,7 +6,7 @@ use crate::taste::{canonical_track_key, fuse_dual_graph_mix, is_multilanguage_pr
 use std::time::{Duration, Instant};
 use tokio::time::{timeout_at, Instant as Deadline};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Sources {
     web: Vec<Song>,
     radio: Vec<Song>,
@@ -19,6 +19,8 @@ async fn gather(
     radio: impl std::future::Future<Output = Vec<Song>>,
     personal: impl std::future::Future<Output = Vec<Song>>,
     budget: Duration,
+    urgent: bool,
+    eligible: impl Fn(&Sources) -> bool,
 ) -> Sources {
     tokio::pin!(web, radio, personal);
     let mut out = Sources::default();
@@ -31,7 +33,11 @@ async fn gather(
             v = &mut radio, if !done[1] => { out.radio = v; done[1] = true; }
             v = &mut personal, if !done[2] => { out.personal = v; done[2] = true; }
         }
-        if out.web.len() >= 8 || out.radio.len() >= 8 {
+        if urgent {
+            if (!out.web.is_empty() || !out.radio.is_empty()) && eligible(&out) {
+                break;
+            }
+        } else if out.web.len() >= 8 || out.radio.len() >= 8 {
             deadline = deadline.min(Deadline::now() + Duration::from_millis(220));
         }
     }
@@ -130,6 +136,12 @@ pub(super) async fn plan(
     let original_scope = account_scope_key(&client.auth_state().await);
     let seed_id = seed.id.clone();
     let read = tokio::task::spawn_blocking(move || Profile::load(&cache, &seed_id));
+    let worker_error = |_| crate::error::CoreError::InvalidState("Radio worker interrupted".into());
+    let profile = read.await.map_err(worker_error)??;
+    let seen = {
+        let q = queue.lock().await;
+        excluded(&q)
+    };
     let id = &seed.id;
     let playlist = format!("RD{id}");
     let sources = gather(
@@ -149,47 +161,47 @@ pub(super) async fn plan(
             }
         },
         Duration::from_millis(if urgent { 2300 } else { 4800 }),
+        urgent,
+        |partial| {
+            // Check a bounded prefix with the same exclusions as final admission.
+            // Exact order gives the web source priority until it resolves or times out.
+            if profile.prefs.radio_recommendation_mode == RecommendationMode::ExactYoutubeOrder
+                && partial.web.is_empty()
+            {
+                return false;
+            }
+            let sample = Sources {
+                web: partial.web.iter().take(12).cloned().collect(),
+                radio: partial.radio.iter().take(12).cloned().collect(),
+                personal: Vec::new(),
+            };
+            !profile.rank(&seed, sample, &seen).0.is_empty()
+        },
     )
     .await;
-    let worker_error = |_| crate::error::CoreError::InvalidState("Radio worker interrupted".into());
-    let profile = read.await.map_err(worker_error)??;
-    let seen = {
-        let q = queue.lock().await;
-        excluded(&q)
-    };
-    let mut urgent_needs_personal = false;
-    let (mut profile, mut seed, mut seen, mut result) = {
-        let web = sources.web.clone();
-        let radio = sources.radio.clone();
-        let personal = sources.personal.clone();
-        let out = tokio::task::spawn_blocking(move || {
-            let result = profile.rank(
-                &seed,
-                Sources {
-                    web,
-                    radio,
-                    personal,
-                },
-                &seen,
-            );
-            (profile, seed, seen, result)
+    let (mut profile, mut seed, mut seen, mut result, sources) =
+        tokio::task::spawn_blocking(move || {
+            let saved = if urgent {
+                sources.clone()
+            } else {
+                Sources::default()
+            };
+            let result = profile.rank(&seed, sources, &seen);
+            (profile, seed, seen, result, saved)
         })
         .await
         .map_err(worker_error)?;
-        // Only block on urgent My Mix enrichment when ZERO eligible candidates survived;
-        // if 1+ playable tracks are already available, return immediately and let background
-        // replenishment enrich the rest of the queue without stalling playback.
-        if urgent && out.3 .0.is_empty() && sources.personal.is_empty() {
-            urgent_needs_personal = true;
-        }
-        out
-    };
     // If urgent primary sources yielded zero eligible tracks after filtering,
     // pull personalized My Mix candidates within the remaining deadline before falling back to search.
-    if urgent_needs_personal
+    if urgent
+        && result.0.is_empty()
         && profile.prefs.radio_recommendation_mode != RecommendationMode::ExactYoutubeOrder
     {
-        if let Ok(Ok(personal)) = timeout_at(deadline, client.youtube_my_mix(Some(&seed.id))).await
+        if let Ok(Ok(personal)) = timeout_at(
+            deadline.min(Deadline::now() + Duration::from_millis(700)),
+            client.youtube_my_mix(Some(&seed.id)),
+        )
+        .await
         {
             if !personal.is_empty() {
                 let web = sources.web;
@@ -318,6 +330,54 @@ mod tests {
     use super::*;
     use std::future::pending;
     #[tokio::test]
+    async fn urgent_candidates_do_not_wait_for_a_stalled_source() {
+        let song = Song {
+            id: "ok".into(),
+            title: "Ready".into(),
+            artist: "Singer".into(),
+            duration: 180,
+            thumbnail: None,
+        };
+        for n in [1, 3, 8] {
+            let got = tokio::time::timeout(
+                Duration::from_millis(500),
+                gather(
+                    async { vec![song.clone(); n] },
+                    pending(),
+                    pending(),
+                    Duration::from_secs(3),
+                    true,
+                    |s| s.web.iter().any(|v| v.id == "ok"),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.web.len(), n);
+        }
+        let got = gather(
+            async {
+                vec![
+                    Song {
+                        id: "blocked".into(),
+                        ..song.clone()
+                    };
+                    8
+                ]
+            },
+            async {
+                tokio::task::yield_now().await;
+                vec![song.clone()]
+            },
+            pending(),
+            Duration::from_secs(1),
+            true,
+            |s| s.radio.iter().chain(&s.web).any(|v| v.id == "ok"),
+        )
+        .await;
+        assert_eq!(got.radio[0].id, "ok");
+    }
+
+    #[tokio::test]
     async fn unavailable_sources_do_not_block_ready_radio() {
         let songs: Vec<_> = (0..10)
             .map(|i| Song {
@@ -335,6 +395,8 @@ mod tests {
                 async { songs },
                 pending(),
                 Duration::from_secs(12),
+                false,
+                |_| false,
             ),
         )
         .await
@@ -348,6 +410,8 @@ mod tests {
             pending(),
             async { vec![] },
             Duration::from_millis(10),
+            false,
+            |_| false,
         )
         .await;
         assert!(got.radio.is_empty());

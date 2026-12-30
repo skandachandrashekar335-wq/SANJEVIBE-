@@ -31,3 +31,17 @@ Review the preview. To move eligible generated directories into a new folder in 
 ```
 
 The tool only considers ignored untracked Cargo intermediates and Android app build intermediates. It skips common signing and database files. Keep personal files out of build trees. No release bundle directory, source tree, Git history or global Cargo cache is targeted. macOS may restrict access to Trash. A failed rename leaves the original directory in place. Inspect the named SanjeVibe-builds folder in Trash before permanently removing only that folder to reclaim disk space. The next build regenerates the moved outputs. Development builds now use reduced debug info and disable incremental compilation to limit disk growth at the cost of slower rebuilds.
+
+## Repeating Android verification on the rebuild branch
+
+The workspace suite runs on PRs and in the release security job. It now checks out-of-order cancellation, a hanging radio provider, eligibility after exclusions, hardware frame consumption, stalls and sustained playback. A 12-second output watchdog reports an error when a playing hardware deck stops consuming frames. Urgent discovery and its three candidate preparations share one 18-second deadline. These budgets limit failure waits, not typical startup time.
+
+For a signed testing artifact from a clean, current checkout on the Mac with GitHub CLI authenticated, use the following command. Review the branch before authorizing a signing build.
+
+```sh
+bash scripts/android-candidate.sh 24
+```
+
+The script waits for PR 21 verification, pins the source SHA, dispatches only the existing Android workflow and checks the build and API 34/35 smoke jobs. It downloads the ARM APK and writes a local checksum under Downloads. GitHub Actions artifacts follow the repository access settings. No release or tag is created. The app uses the usual package ID and signing key. Installing it can update an existing installation. Choose a higher Android version code for the subsequent stable release. The script cannot certify physical playback.
+
+Cancellation dispatch and completion durations are relative to the cancellation request. Registered playback workers hold generation-specific tickets until they exit. Background metadata writes are excluded. A missing trace for a selection cancelled before preparation is unavailable, not a latency of zero.

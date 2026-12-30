@@ -323,7 +323,9 @@ impl CacheManager {
                     let pinned_bg = pinned_ids.clone();
                     let lru_dir = self.lru.dir().to_path_buf();
                     let lru_limit = self.lru.limit_bytes();
+                    let worker = cancel_bg.register_worker();
                     tokio::spawn(async move {
+                        let Some(_worker) = worker else { return };
                         let res = download_progressive_with_headers(
                             &http_bg,
                             &url_bg,
@@ -384,7 +386,9 @@ impl CacheManager {
             let pinned_bg = pinned_ids.clone();
             let lru_dir = self.lru.dir().to_path_buf();
             let lru_limit = self.lru.limit_bytes();
+            let worker = cancel_bg.register_worker();
             tokio::spawn(async move {
+                let Some(_worker) = worker else { return };
                 let res = if !stream_bg.url.is_empty() {
                     download_progressive_with_headers(
                         &http_bg,
@@ -523,7 +527,9 @@ impl CacheManager {
             let lru_dir = self.lru.dir().to_path_buf();
             let lru_limit = self.lru.limit_bytes();
 
+            let worker = cancel_bg.register_worker();
             tokio::spawn(async move {
+                let Some(_worker) = worker else { return };
                 let res = download_progressive_with_headers(
                     &http_bg,
                     &url_bg,
@@ -643,7 +649,9 @@ impl CacheManager {
             let pinned_bg = pinned_ids.clone();
             let lru_dir = self.lru.dir().to_path_buf();
             let lru_limit = self.lru.limit_bytes();
+            let worker = cancel_bg.register_worker();
             tokio::spawn(async move {
+                let Some(_worker) = worker else { return };
                 match download_hls_progressive(
                     &http_bg,
                     &hls_url,

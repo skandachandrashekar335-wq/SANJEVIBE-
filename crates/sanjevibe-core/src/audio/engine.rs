@@ -77,6 +77,9 @@ struct EngineInner {
     deck_cancels: [Option<crate::perf::CancelToken>; 2],
     stabilize_window_start_ns: [Option<u64>; 2],
     stabilize_window_frames: [u64; 2],
+    window_base_frames: [u64; 2],
+    last_progress_ns: [u64; 2],
+    output_watch: [Option<(u64, Instant)>; 2],
     stabilize_window_underruns: [u64; 2],
     stabilized_ms_recorded: [Option<f64>; 2],
 }
@@ -84,6 +87,7 @@ struct EngineInner {
 /// Consistent point-in-time snapshot of playback status captured under a single lock.
 #[derive(Debug, Clone)]
 pub struct EngineStatusSnapshot {
+    pub output_ready: bool,
     pub is_playing: bool,
     pub is_mixing: bool,
     pub position_sec: f64,
@@ -107,7 +111,6 @@ pub struct DeckTimingSnapshot {
     pub first_sample_ms: Option<f64>,
     pub first_output_callback_ms: Option<f64>,
     pub stabilized_ms: Option<f64>,
-    pub cancel_ack_ns: Option<u64>,
     pub failure_reason: Option<&'static str>,
 }
 
@@ -116,12 +119,14 @@ pub enum EngineTickEvent {
     Swapped { new_song_id: String },
     Finished,
     DecodeFailed { song_id: String },
+    OutputStalled { song_id: String },
     MixingChanged(bool),
 }
 
 /// Cross-platform two-deck audio playback engine (`cpal` + `symphonia` + `ringbuf` + `f64` DSP).
 /// `Send + Sync` safe; owns the OS audio stream on a dedicated host thread when hardware is present.
 pub struct AudioEngine {
+    hardware_output: bool,
     sample_rate: u32,
     atomics: Arc<SharedAtomics>,
     decoder_txs: [Sender<DecoderCmd>; 2],
@@ -183,6 +188,7 @@ impl AudioEngine {
         }
 
         Self {
+            hardware_output: open_device,
             sample_rate: chosen_rate,
             atomics,
             decoder_txs: [tx0, tx1],
@@ -203,6 +209,9 @@ impl AudioEngine {
                 deck_cancels: [None, None],
                 stabilize_window_start_ns: [None, None],
                 stabilize_window_frames: [0, 0],
+                window_base_frames: [0, 0],
+                last_progress_ns: [0, 0],
+                output_watch: [None, None],
                 stabilize_window_underruns: [0, 0],
                 stabilized_ms_recorded: [None, None],
             }),
@@ -521,7 +530,6 @@ impl AudioEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stabilized_ms_recorded[idx];
-        let ack = self.atomics.deck_cancel_ack_ns[idx].load(Ordering::Acquire);
         DeckTimingSnapshot {
             generation,
             decoder_open_ms: delta_ms(
@@ -534,7 +542,6 @@ impl AudioEngine {
                 self.atomics.deck_first_callback_ns[idx].load(Ordering::Acquire),
             ),
             stabilized_ms,
-            cancel_ack_ns: (ack != 0).then_some(ack),
             failure_reason,
         }
     }
@@ -604,6 +611,8 @@ impl AudioEngine {
         if !self.is_playing_locked(&inner) {
             return;
         }
+        inner.stabilize_window_start_ns = [None, None];
+        inner.output_watch = [None, None];
         inner.paused_at = Some(Instant::now());
         self.atomics.deck_playing[0].store(false, Ordering::Release);
         self.atomics.deck_playing[1].store(false, Ordering::Release);
@@ -656,6 +665,7 @@ impl AudioEngine {
         self.atomics.deck_has_first_frame[active].store(false, Ordering::Release);
         // Reset stabilization observation window so continuing from a seeked position
         // never immediately qualifies as stabilized playback.
+        inner.output_watch[active] = None;
         inner.stabilize_window_start_ns[active] = None;
         inner.stabilize_window_frames[active] = 0;
         inner.stabilize_window_underruns[active] =
@@ -1009,6 +1019,10 @@ impl AudioEngine {
         let analysis = inner.decks[active].analysis.clone();
         let beat_pulse = compute_beat_pulse(position_sec, analysis.as_ref());
         EngineStatusSnapshot {
+            output_ready: self.atomics.deck_has_first_frame[active].load(Ordering::Acquire)
+                && (!self.hardware_output
+                    || self.atomics.deck_frames_consumed[active].load(Ordering::Acquire)
+                        > inner.decks[active].base_frames_snapshot),
             is_playing: self.is_playing_locked(&inner),
             is_mixing: inner.transition.is_some(),
             position_sec,
@@ -1034,6 +1048,32 @@ impl AudioEngine {
         let active = inner.active;
         let incoming = 1 - active;
 
+        // A device can stop delivering callbacks without reporting a decoder error.
+        // Fail once, without counting an interruption as a skip or advancing the queue.
+        if self.hardware_output
+            && self.is_playing_locked(&inner)
+            && inner.transition.is_none()
+            && !self.atomics.deck_finished[active].load(Ordering::Acquire)
+            && !self.atomics.deck_open_failed[active].load(Ordering::Acquire)
+        {
+            let frames = self.atomics.deck_frames_consumed[active].load(Ordering::Acquire);
+            match inner.output_watch[active] {
+                Some((last, since)) if frames == last => {
+                    if now.saturating_duration_since(since) >= Duration::from_secs(12) {
+                        if let Some(song_id) = inner.decks[active].song_id.clone() {
+                            self.stop_deck_locked(&mut inner, active);
+                            inner.scheduled = None;
+                            events.push(EngineTickEvent::OutputStalled { song_id });
+                            return events;
+                        }
+                    }
+                }
+                _ => inner.output_watch[active] = Some((frames, now)),
+            }
+        } else {
+            inner.output_watch[active] = None;
+        }
+
         // Track continuous underrun-free playback stabilization window (250 ms).
         if inner.stabilized_ms_recorded[active].is_none()
             && self.atomics.deck_playing[active].load(Ordering::Relaxed)
@@ -1051,8 +1091,20 @@ impl AudioEngine {
                 inner.stabilize_window_frames[active] = cur_frames;
             } else if cur_frames > inner.stabilize_window_frames[active] {
                 inner.stabilize_window_frames[active] = cur_frames;
-                let start_ns = *inner.stabilize_window_start_ns[active].get_or_insert(now_ns);
-                if now_ns.saturating_sub(start_ns) >= STABILIZATION_WINDOW_NS {
+                // A gap in callbacks must not count as sustained audio.
+                if inner.stabilize_window_start_ns[active].is_none()
+                    || now_ns.saturating_sub(inner.last_progress_ns[active]) > 100_000_000
+                {
+                    inner.stabilize_window_start_ns[active] = Some(now_ns);
+                    inner.window_base_frames[active] = cur_frames;
+                }
+                inner.last_progress_ns[active] = now_ns;
+                let elapsed = now_ns
+                    .saturating_sub(inner.stabilize_window_start_ns[active].unwrap_or(now_ns));
+                let rate = self.atomics.sample_rate_hz.load(Ordering::Acquire) as u64;
+                let expected = elapsed.saturating_mul(rate) / 1_000_000_000;
+                let advanced = cur_frames.saturating_sub(inner.window_base_frames[active]);
+                if elapsed >= STABILIZATION_WINDOW_NS && rate > 0 && advanced >= expected * 9 / 10 {
                     let origin = self.atomics.deck_load_origin_ns[active].load(Ordering::Acquire);
                     if origin != 0 {
                         inner.stabilized_ms_recorded[active] =
@@ -1391,6 +1443,7 @@ impl AudioEngine {
         if let Some(cancel) = inner.deck_cancels[idx].take() {
             cancel.cancel();
         }
+        inner.output_watch[idx] = None;
         inner.epochs[idx] += 1;
         let epoch = inner.epochs[idx];
         self.atomics.deck_flush_epoch[idx].store(epoch, Ordering::Release);
@@ -1441,6 +1494,7 @@ impl AudioEngine {
         tempo_rate: f64,
         cancel: Option<crate::perf::CancelToken>,
     ) {
+        inner.output_watch[idx] = None;
         inner.epochs[idx] += 1;
         let epoch = inner.epochs[idx];
         inner.deck_cancels[idx] = cancel.clone();
@@ -1472,6 +1526,7 @@ impl AudioEngine {
         let _ = self.decoder_txs[idx].send(DecoderCmd::Load {
             path: prepared.audio_path.clone(),
             progressive: prepared.progressive.clone(),
+            worker: cancel.as_ref().and_then(|c| c.register_worker()),
             cancel,
             start_sec,
             epoch,
@@ -1716,6 +1771,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_device_callbacks_fail_once_and_pause_resets_watch() {
+        let mut engine = AudioEngine::new_headless();
+        engine.hardware_output = true;
+        seed_deck_state(&engine, 0, "stalled", 180.0, true);
+        let overdue = Instant::now() - Duration::from_secs(15);
+        engine.inner.lock().unwrap().output_watch[0] = Some((0, overdue));
+        engine.pause();
+        assert!(engine.inner.lock().unwrap().output_watch[0].is_none());
+        engine.atomics.deck_playing[0].store(true, Ordering::Release);
+        engine.inner.lock().unwrap().output_watch[0] = Some((0, overdue));
+        assert!(matches!(
+            engine.step().as_slice(),
+            [EngineTickEvent::OutputStalled { .. }]
+        ));
+        assert!(!engine.is_playing());
+        assert!(engine.step().is_empty());
+    }
+
+    #[test]
+    fn hardware_readiness_requires_consumption_since_segment_start() {
+        let mut engine = AudioEngine::new_headless();
+        engine.hardware_output = true;
+        seed_deck_state(&engine, 0, "test", 180.0, true);
+        engine.atomics.deck_frames_consumed[0].store(100, Ordering::Release);
+        engine.inner.lock().unwrap().decks[0].base_frames_snapshot = 100;
+        engine.atomics.deck_has_first_frame[0].store(true, Ordering::Release);
+        assert!(!engine.status_snapshot().output_ready);
+        engine.atomics.deck_frames_consumed[0].fetch_add(1, Ordering::Release);
+        assert!(engine.status_snapshot().output_ready);
+    }
+
+    #[test]
     fn stabilization_window_requires_250ms_continuous_frames_and_resets_on_underrun() {
         let engine = AudioEngine::new_headless();
         seed_deck_state(&engine, 0, "song-stab", 200.0, true);
@@ -1747,6 +1834,16 @@ mod tests {
         engine.atomics.deck_frames_consumed[0].fetch_add(2048, Ordering::Relaxed);
         let _ = engine.step();
 
+        assert_eq!(
+            engine.active_deck_timing().stabilized_ms,
+            None,
+            "a stall followed by a single callback is not stable"
+        );
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(20));
+            engine.atomics.deck_frames_consumed[0].fetch_add(1024, Ordering::Relaxed);
+            let _ = engine.step();
+        }
         let snap = engine.active_deck_timing();
         assert_eq!(snap.generation, 77);
         let stab = snap

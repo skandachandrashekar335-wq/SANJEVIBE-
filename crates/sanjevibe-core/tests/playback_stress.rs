@@ -712,7 +712,7 @@ fn deck_timing_snapshot_records_real_decoder_open_and_first_sample() {
 async fn coordinator_separates_cancel_dispatch_from_actual_completion() {
     let metrics = Arc::new(PlaybackMetrics::new());
     let coord = sanjevibe_core::playback_coordinator::PlaybackCoordinator::new(metrics.clone());
-    let (gen1, _) = coord.begin_selection(Some("track_1".into()));
+    let (gen1, token) = coord.begin_selection(Some("track_1".into()));
     metrics.record_trace(sanjevibe_core::perf::LatencyTrace {
         generation: gen1,
         request_id: 1,
@@ -721,7 +721,14 @@ async fn coordinator_separates_cancel_dispatch_from_actual_completion() {
         ..Default::default()
     });
 
-    let (_gen2, _) = coord.begin_selection(Some("track_2".into()));
+    let (send, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = token.register_worker().unwrap();
+    let task = tokio::spawn(async move {
+        let _handle = handle;
+        token.cancelled().await;
+        rx.await.unwrap();
+    });
+    let (gen2, second) = coord.begin_selection(Some("track_2".into()));
     // Dispatch must NOT falsely claim cancel_completed_ms before worker ack arrives.
     let mid = metrics.snapshot(0);
     let t1_mid = mid
@@ -736,7 +743,23 @@ async fn coordinator_separates_cancel_dispatch_from_actual_completion() {
 
     // Real worker ack completes cancellation timing without blocking gen2.
     std::thread::sleep(std::time::Duration::from_millis(2));
-    coord.record_cancel_ack(std::time::Instant::now());
+    metrics.record_trace(sanjevibe_core::perf::LatencyTrace {
+        generation: gen2,
+        ..Default::default()
+    });
+    let guard = second.register_worker().unwrap();
+    let _ = coord.begin_selection(Some("third".into()));
+    send.send(()).unwrap();
+    task.await.unwrap();
+    assert!(metrics
+        .snapshot(0)
+        .recent_traces
+        .iter()
+        .find(|t| t.generation == gen2)
+        .unwrap()
+        .cancel_completed_ms
+        .is_none());
+    drop(guard);
 
     let after = metrics.snapshot(0);
     let t1_after = after
