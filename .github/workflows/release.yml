@@ -82,7 +82,9 @@ jobs:
           TAG_SHA="$(git rev-list -n 1 "refs/tags/${REL_TAG}" 2>/dev/null || echo "$CHECKOUT_SHA")"
           EXISTING_ASSETS="[]"
           if [ "$REL_MODE" != "verify_only" ]; then
-            EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${REL_TAG}" --jq '[.assets[].name]' 2>/dev/null || echo '[]')"
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${REL_TAG}" >/tmp/sv-rel.json 2>/dev/null; then
+              EXISTING_ASSETS="$(python3 -c 'import json; d=json.load(open("/tmp/sv-rel.json")); print(json.dumps([a["name"] for a in d.get("assets", [])]))')"
+            fi
           fi
           python3 release-tools/scripts/classify-release.py \
             --tag "$REL_TAG" \
