@@ -12,7 +12,7 @@ pub use adaptive::{
 };
 pub use filter::{
     canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay, is_autoplay_junk,
-    is_unwanted_remix,
+    is_autoplay_junk_with_prefs, is_unwanted_remix,
 };
 pub use ranker::{
     fuse_and_rank_autoplay, fuse_dual_graph_mix, is_multilanguage_profile, rerank_tier2_on_skip,

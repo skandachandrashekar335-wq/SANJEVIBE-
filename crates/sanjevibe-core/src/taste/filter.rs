@@ -83,8 +83,18 @@ const JUNK_PHRASES: &[&str] = &[
 /// Returns `true` when a track looks like non-music, tutorial, podcast, or spam pollution.
 /// When `allow_remix_and_live` is `false`, fan remix spam is penalized/filtered gently via ranker.
 pub fn is_autoplay_junk(song: &Song) -> bool {
-    if song.duration > 0 && (song.duration < MIN_AUTOPLAY_SECS || song.duration > MAX_AUTOPLAY_SECS)
-    {
+    is_autoplay_junk_with_prefs(song, false)
+}
+
+/// Contextual junk filter allowing legitimate interludes (35..60s) and extended compositions
+/// (12..40m) when `allow_extended` is true while still rejecting spam, teasers, and compilations.
+pub fn is_autoplay_junk_with_prefs(song: &Song, allow_extended: bool) -> bool {
+    let (min_secs, max_secs) = if allow_extended {
+        (35, 40 * 60)
+    } else {
+        (MIN_AUTOPLAY_SECS, MAX_AUTOPLAY_SECS)
+    };
+    if song.duration > 0 && (song.duration < min_secs || song.duration > max_secs) {
         return true;
     }
     let hay = format!("{} {}", song.title, song.artist).to_lowercase();

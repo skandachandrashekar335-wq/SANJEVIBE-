@@ -157,12 +157,61 @@ pub(super) async fn plan(
         let q = queue.lock().await;
         excluded(&q)
     };
-    let (profile, seed, seen, mut result) = tokio::task::spawn_blocking(move || {
-        let result = profile.rank(&seed, sources, &seen);
-        (profile, seed, seen, result)
-    })
-    .await
-    .map_err(worker_error)?;
+    let mut urgent_needs_personal = false;
+    let (mut profile, mut seed, mut seen, mut result) = {
+        let web = sources.web.clone();
+        let radio = sources.radio.clone();
+        let personal = sources.personal.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let result = profile.rank(
+                &seed,
+                Sources {
+                    web,
+                    radio,
+                    personal,
+                },
+                &seen,
+            );
+            (profile, seed, seen, result)
+        })
+        .await
+        .map_err(worker_error)?;
+        if urgent && out.3 .0.len() < 4 && sources.personal.is_empty() {
+            urgent_needs_personal = true;
+        }
+        out
+    };
+    // If urgent primary sources yielded fewer than 4 eligible tracks after filtering,
+    // pull personalized My Mix candidates within the remaining deadline before falling back to search.
+    if urgent_needs_personal
+        && profile.prefs.radio_recommendation_mode != RecommendationMode::ExactYoutubeOrder
+    {
+        if let Ok(Ok(personal)) = timeout_at(deadline, client.youtube_my_mix(Some(&seed.id))).await
+        {
+            if !personal.is_empty() {
+                let web = sources.web;
+                let radio = sources.radio;
+                let rerun = tokio::task::spawn_blocking(move || {
+                    let ranked = profile.rank(
+                        &seed,
+                        Sources {
+                            web,
+                            radio,
+                            personal,
+                        },
+                        &seen,
+                    );
+                    (profile, seed, seen, ranked)
+                })
+                .await
+                .map_err(worker_error)?;
+                profile = rerun.0;
+                seed = rerun.1;
+                seen = rerun.2;
+                result = rerun.3;
+            }
+        }
+    }
     if result.0.is_empty()
         && profile.prefs.radio_recommendation_mode != RecommendationMode::ExactYoutubeOrder
     {

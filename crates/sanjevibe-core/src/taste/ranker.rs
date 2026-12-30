@@ -186,14 +186,24 @@ pub fn fuse_dual_graph_mix(
     let mut main_pool: Vec<(f64, Song)> = Vec::new();
     let mut crossover_pool: Vec<(f64, Song)> = Vec::new();
 
-    // Reward agreement across distinct sources once, irrespective of duplicate uploads.
-    let mut previous = HashSet::new();
-    let mut consensus = HashSet::new();
-    for source in [&web_rd_songs, &radio_songs, &transition_songs] {
-        let distinct: HashSet<_> = source.iter().take(40).map(canonical_track_key).collect();
-        for key in distinct {
-            if !previous.insert(key.clone()) {
-                consensus.insert(key);
+    // Graduated multi-source agreement + bounded Reciprocal Rank Fusion (RRF, k=60)
+    // across distinct candidate sources. Duplicate uploads inside one source never stack.
+    let mut source_hits: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut rrf_scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for source in [
+        &web_rd_songs,
+        &radio_songs,
+        &transition_songs,
+        &rdmm_songs,
+        &related_songs,
+    ] {
+        let mut seen_in_source = HashSet::new();
+        for (rank_idx, song) in source.iter().take(40).enumerate() {
+            let key = canonical_track_key(song);
+            if seen_in_source.insert(key.clone()) {
+                *source_hits.entry(key.clone()).or_insert(0) += 1;
+                *rrf_scores.entry(key).or_insert(0.0) += 1.0 / (60.0 + (rank_idx as f64 + 1.0));
             }
         }
     }
@@ -213,8 +223,14 @@ pub fn fuse_dual_graph_mix(
             if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&canon) {
                 continue;
             }
-            let agreement = if consensus.contains(&canon) {
-                0.35
+            let hits = source_hits.get(&canon).copied().unwrap_or(1);
+            let agreement = match hits {
+                0 | 1 => 0.0,
+                2 => 0.35,
+                _ => 0.65,
+            };
+            let rrf_bonus = if hits >= 2 {
+                (rrf_scores.get(&canon).copied().unwrap_or(0.0) * 12.0).min(0.50)
             } else {
                 0.0
             };
@@ -246,7 +262,12 @@ pub fn fuse_dual_graph_mix(
                 }
                 crossover_pool.push((rank_prior + affinity * 0.6 + remix_penalty, s));
             } else {
-                let score = rank_prior + agreement + lang_bonus + affinity * 0.45 + remix_penalty;
+                let score = rank_prior
+                    + agreement
+                    + rrf_bonus
+                    + lang_bonus
+                    + affinity * 0.45
+                    + remix_penalty;
                 main_pool.push((score, s));
             }
         }
@@ -427,19 +448,27 @@ pub fn rerank_tier2_on_skip(
         return;
     }
     let skipped_artist = primary_artist_key(skipped_song);
+    // Graduated penalty: a single skip gently demotes the artist (-2.0), whereas repeated
+    // session skips (tracked via cooled_down_artists) apply a stronger penalty (-4.0).
+    let artist_penalty =
+        if !skipped_artist.is_empty() && snapshot.cooled_down_artists.contains(&skipped_artist) {
+            4.0
+        } else {
+            2.0
+        };
     let tail = &mut items[start..];
     tail.sort_by(|a, b| {
         let sa = score_song_affinity(a, snapshot)
             - if a.id == skipped_song.id { 20.0 } else { 0.0 }
             - if !skipped_artist.is_empty() && primary_artist_key(a) == skipped_artist {
-                3.5
+                artist_penalty
             } else {
                 0.0
             };
         let sb = score_song_affinity(b, snapshot)
             - if b.id == skipped_song.id { 20.0 } else { 0.0 }
             - if !skipped_artist.is_empty() && primary_artist_key(b) == skipped_artist {
-                3.5
+                artist_penalty
             } else {
                 0.0
             };

@@ -1047,3 +1047,100 @@ fn held_out_noisy_catalog_compares_exact_order_vs_adaptive_mix() {
         "held_out_ab: exact(hits@5={exact_hits}, R@5={exact_recall:.2}, artists={exact_div}) vs adaptive(hits@5={adapt_hits}, R@5={adapt_recall:.2}, artists={adapt_div})"
     );
 }
+
+#[test]
+fn graduated_multisource_rrf_beats_single_source_noise_and_ignores_duplicates() {
+    let seed = mk("seed", "Kannada Melody", "ArtSeed", 220);
+    let snap = compute_adaptive_snapshot(&[], 1_760_000_000);
+    let web_rd = vec![
+        mk("single_dup_1", "Noisy Single Kannada", "ArtN", 200),
+        mk(
+            "single_dup_2",
+            "Noisy Single Kannada (Lyrical)",
+            "ArtN - Topic",
+            200,
+        ),
+        mk("two_src", "Two Source Kannada", "ArtB", 205),
+        mk("three_src", "Three Source Kannada", "ArtC", 210),
+    ];
+    let radio = vec![
+        mk("three_src_r", "Three Source Kannada", "ArtC - Topic", 210),
+        mk("two_src_r", "Two Source Kannada", "ArtB", 205),
+    ];
+    let related = vec![mk("three_src_rel", "Three Source Kannada", "ArtC", 210)];
+    let (ranked, diag) = fuse_dual_graph_mix(
+        web_rd,
+        radio,
+        related,
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    let ids: Vec<&str> = ranked.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids[0], "three_src",
+        "3-source consensus track must lead: {ids:?}"
+    );
+    assert_eq!(
+        ids[1], "two_src",
+        "2-source consensus track must beat single-source dup: {ids:?}"
+    );
+    assert!(diag.deduped >= 1);
+    assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn contextual_duration_allows_interludes_and_classical_when_enabled() {
+    use sanjevibe_core::taste::is_autoplay_junk_with_prefs;
+    let interlude = mk("int1", "Album Interlude", "Composer", 45);
+    let classical = mk("cl1", "Raga Yaman Full Concert", "Pandit Ji", 1_200);
+    let teaser = mk("ts1", "Movie Official Teaser", "Studio", 45);
+    let hour_loop = mk("lp1", "Rain 1 Hour Loop", "Sleep", 3_600);
+
+    // Default strict mode rejects <60s and >720s
+    assert!(is_autoplay_junk_with_prefs(&interlude, false));
+    assert!(is_autoplay_junk_with_prefs(&classical, false));
+    // Extended mode preserves legitimate interludes and classical pieces
+    assert!(!is_autoplay_junk_with_prefs(&interlude, true));
+    assert!(!is_autoplay_junk_with_prefs(&classical, true));
+    // Spam/teasers/loops remain blocked even when extended mode is enabled
+    assert!(is_autoplay_junk_with_prefs(&teaser, true));
+    assert!(is_autoplay_junk_with_prefs(&hour_loop, true));
+}
+
+#[test]
+fn graduated_skip_penalty_scales_from_single_to_repeated_skip() {
+    use sanjevibe_core::taste::rerank_tier2_on_skip;
+    let skipped = mk("sk1", "Song One", "ArtistX", 200);
+    let same_artist = mk("sk2", "Song Two", "ArtistX", 200);
+    // Rival sits 2.5 points below same_artist in baseline affinity:
+    // - After a SINGLE skip (-2.0 penalty), same_artist stays ahead of rival.
+    // - After REPEATED skips (cooled_down_artists => -4.0 penalty), rival jumps ahead.
+    let mut single_snap = compute_adaptive_snapshot(&[], 1_760_000_000);
+    single_snap.artist_scores.insert("artistx".into(), 6.0);
+    single_snap.artist_scores.insert("artistrival".into(), 1.5);
+    let rival = mk("rv1", "Song Rival", "ArtistRival", 200);
+
+    let mut q_single = vec![skipped.clone(), same_artist.clone(), rival.clone()];
+    rerank_tier2_on_skip(&mut q_single, 0, &skipped, &single_snap);
+    assert_eq!(
+        q_single[1].id, "sk2",
+        "single skip should only gently demote"
+    );
+
+    let mut repeated_snap = single_snap;
+    repeated_snap.cooled_down_artists.insert("artistx".into());
+    let mut q_repeat = vec![skipped.clone(), same_artist, rival];
+    rerank_tier2_on_skip(&mut q_repeat, 0, &skipped, &repeated_snap);
+    assert_eq!(
+        q_repeat[1].id, "rv1",
+        "repeated skips must demote below rival"
+    );
+}
