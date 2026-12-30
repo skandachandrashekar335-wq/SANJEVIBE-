@@ -557,6 +557,31 @@ async fn toggle_play_pause(
 }
 
 #[tauri::command]
+async fn set_playing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playing: bool,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.set_playing(playing).await.map_err(map_err)?;
+    state.core.tick_notify().notify_one();
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn stop_playback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaybackStateEvent, String> {
+    let snap = state.core.stop_playback().await;
+    state.core.tick_notify().notify_one();
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+    media_controls::sync_snapshot(&app, &snap, true);
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn seek_to(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1635,6 +1660,8 @@ pub fn run() {
             play_song,
             play_queue,
             toggle_play_pause,
+            set_playing,
+            stop_playback,
             seek_to,
             next_track,
             previous_track,

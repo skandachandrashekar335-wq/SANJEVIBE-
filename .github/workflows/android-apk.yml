@@ -11,7 +11,7 @@ on:
       version_code:
         description: "Android versionCode"
         required: false
-        default: 21
+        default: 22
         type: number
       ref:
         description: "Optional git ref/tag to check out"
@@ -37,7 +37,7 @@ on:
       version_code:
         description: "Android versionCode"
         required: false
-        default: 21
+        default: 22
         type: number
       ref:
         description: "Optional git ref/tag to check out"
@@ -118,7 +118,7 @@ jobs:
           } > src-tauri/gen/android/keystore.properties
           chmod 600 src-tauri/gen/android/keystore.properties
           VERSION=$(node -p "require('./package.json').version")
-          VERSION_CODE="${{ inputs.version_code || 21 }}"
+          VERSION_CODE="${{ inputs.version_code || 22 }}"
           python3 scripts/configure-android-release.py --version-code "$VERSION_CODE" --version-name "$VERSION"
       - name: Build, 16KB-align & verify signed release APK (arm64 + armv7) and x86_64 emulator APK
         shell: bash

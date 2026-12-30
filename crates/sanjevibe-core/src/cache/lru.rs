@@ -102,6 +102,15 @@ impl CacheLru {
         self.dir.join(format!("{safe}.m4a"))
     }
 
+    pub fn audio_path_for_ext(&self, song_id: &str, ext: &str) -> PathBuf {
+        let safe = safe_component(song_id);
+        let safe_ext = match ext {
+            "webm" | "ogg" | "aac" | "m4a" => ext,
+            _ => "m4a",
+        };
+        self.dir.join(format!("{safe}.{safe_ext}"))
+    }
+
     pub fn aac_audio_path(&self, song_id: &str) -> PathBuf {
         let safe = safe_component(song_id);
         self.dir.join(format!("{safe}.aac"))
@@ -111,19 +120,14 @@ impl CacheLru {
         if sanitize_video_id(song_id).is_err() {
             return None;
         }
-        let m4a = self.audio_path(song_id);
-        if std::fs::metadata(&m4a)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-        {
-            return Some(m4a);
-        }
-        let aac = self.aac_audio_path(song_id);
-        if std::fs::metadata(&aac)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-        {
-            return Some(aac);
+        for ext in ["m4a", "webm", "ogg", "aac"] {
+            let p = self.audio_path_for_ext(song_id, ext);
+            if std::fs::metadata(&p)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
         }
         None
     }
@@ -172,7 +176,7 @@ impl CacheLru {
                 }
                 continue;
             }
-            if !matches!(ext, Some("m4a" | "aac")) {
+            if !matches!(ext, Some("m4a" | "aac" | "webm" | "ogg")) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

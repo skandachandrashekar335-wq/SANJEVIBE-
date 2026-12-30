@@ -135,8 +135,16 @@ impl QueueState {
 fn push_recent_played(recent: &mut VecDeque<String>, song_id: &str) {
     recent.retain(|id| id != song_id);
     recent.push_back(song_id.to_string());
-    while recent.len() > MAX_RECENT_PLAYED {
+    while recent.len() > MAX_RECENT_PLAYED * 2 {
         recent.pop_front();
+    }
+}
+
+fn push_recent_played_song(recent: &mut VecDeque<String>, song: &Song) {
+    push_recent_played(recent, &song.id);
+    let canon = crate::taste::canonical_track_key(song);
+    if !canon.is_empty() && canon != song.id {
+        push_recent_played(recent, &canon);
     }
 }
 
@@ -1455,7 +1463,7 @@ impl SanjeVibeCore {
             });
             if let Some((ref prev_song, prev_listened, prev_outcome)) = prev {
                 if prev_listened >= 3.0 {
-                    push_recent_played(&mut q.recent_played_ids, &prev_song.id);
+                    push_recent_played_song(&mut q.recent_played_ids, prev_song);
                 }
                 q.pending_transition_from =
                     if prev_listened >= 25.0 && prev_outcome != PlaybackOutcome::Failure {
@@ -1537,7 +1545,7 @@ impl SanjeVibeCore {
             });
             if let Some((ref prev_song, prev_listened, prev_outcome)) = prev {
                 if prev_listened >= 3.0 {
-                    push_recent_played(&mut q.recent_played_ids, &prev_song.id);
+                    push_recent_played_song(&mut q.recent_played_ids, prev_song);
                 }
                 q.pending_transition_from =
                     if prev_listened >= 25.0 && prev_outcome != PlaybackOutcome::Failure {
@@ -1840,7 +1848,7 @@ impl SanjeVibeCore {
                 });
                 if let Some((ref prev_song, prev_listened, prev_outcome)) = prev {
                     if prev_listened >= 3.0 {
-                        push_recent_played(&mut q.recent_played_ids, &prev_song.id);
+                        push_recent_played_song(&mut q.recent_played_ids, prev_song);
                     }
                     q.pending_transition_from =
                         if prev_listened >= 25.0 && prev_outcome != PlaybackOutcome::Failure {
@@ -1932,7 +1940,7 @@ impl SanjeVibeCore {
                 if did_advance {
                     if let Some((ref prev_song, prev_listened, prev_outcome, _)) = prev_info {
                         if prev_listened >= 3.0 {
-                            push_recent_played(&mut q.recent_played_ids, &prev_song.id);
+                            push_recent_played_song(&mut q.recent_played_ids, prev_song);
                         }
                         q.pending_transition_from =
                             if prev_listened >= 25.0 && prev_outcome != PlaybackOutcome::Failure {
@@ -2177,7 +2185,7 @@ impl SanjeVibeCore {
                 q.replay_recorded_for_current = true;
                 let cur = q.current_track().cloned();
                 if let Some(ref s) = cur {
-                    push_recent_played(&mut q.recent_played_ids, &s.id);
+                    push_recent_played_song(&mut q.recent_played_ids, s);
                 }
                 cur
             } else {
@@ -2253,7 +2261,7 @@ impl SanjeVibeCore {
                                 .map(|s| (s, q.listened_accum_sec, PlaybackOutcome::Completed));
                             if let Some((ref prev_song, prev_listened, _)) = prev {
                                 if prev_listened >= 3.0 {
-                                    push_recent_played(&mut q.recent_played_ids, &prev_song.id);
+                                    push_recent_played_song(&mut q.recent_played_ids, prev_song);
                                 }
                                 q.pending_transition_from = if prev_listened >= 25.0 {
                                     Some(prev_song.id.clone())

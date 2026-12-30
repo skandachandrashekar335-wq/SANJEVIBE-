@@ -274,7 +274,10 @@ async fn download_progressive_inner(
     buf.record_written(offset);
 
     let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
-    let _measured_bps = first_bytes.len() as f64 / elapsed_s;
+    let measured_bps = first_bytes.len() as f64 / elapsed_s;
+    if let Some(m) = metrics {
+        m.record_throughput_bps(measured_bps);
+    }
 
     let total = match total_opt {
         Some(t) if t > offset => t,

@@ -154,6 +154,7 @@ pub struct PlaybackMetrics {
     pub underruns: AtomicU64,
     pub recovery_attempts: AtomicU64,
     pub failed_loads: AtomicU64,
+    last_throughput_bps: AtomicU64,
     traces: Mutex<VecDeque<LatencyTrace>>,
     first_play_recorded: AtomicBool,
     first_play_ms: Mutex<Option<f64>>,
@@ -179,6 +180,7 @@ impl PlaybackMetrics {
             underruns: AtomicU64::new(0),
             recovery_attempts: AtomicU64::new(0),
             failed_loads: AtomicU64::new(0),
+            last_throughput_bps: AtomicU64::new(0),
             traces: Mutex::new(VecDeque::with_capacity(MAX_TRACE_HISTORY)),
             first_play_recorded: AtomicBool::new(false),
             first_play_ms: Mutex::new(None),
@@ -187,6 +189,24 @@ impl PlaybackMetrics {
 
     pub fn next_request_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn record_throughput_bps(&self, bps: f64) {
+        if bps.is_finite() && bps > 0.0 {
+            let clamped = bps.clamp(1.0, 1_000_000_000.0) as u64;
+            let prev = self.last_throughput_bps.load(Ordering::Relaxed);
+            // Smooth EWMA (60% new sample, 40% prior) so transient spikes don't swing buffering wildly.
+            let next = if prev == 0 {
+                clamped
+            } else {
+                ((prev as f64 * 0.4) + (clamped as f64 * 0.6)) as u64
+            };
+            self.last_throughput_bps.store(next, Ordering::Relaxed);
+        }
+    }
+
+    pub fn last_throughput_bps(&self) -> f64 {
+        self.last_throughput_bps.load(Ordering::Relaxed) as f64
     }
 
     pub fn record_trace(&self, trace: LatencyTrace) {

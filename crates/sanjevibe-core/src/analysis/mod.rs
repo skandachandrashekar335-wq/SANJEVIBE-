@@ -72,7 +72,7 @@ pub fn analyze_file_with_cancel(
         }
     }
 
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = crate::audio::sanjevibe_codec_registry()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| CoreError::Decode(e.to_string()))?;
 

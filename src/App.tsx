@@ -56,6 +56,7 @@ import {
   getLatestTelemetry,
   publishPlaybackTelemetry,
   resetPlaybackTelemetry,
+  subscribeTelemetry,
 } from "./lib/playback-store";
 import { mergeTastePreferences } from "./lib/taste-sync";
 import {
@@ -186,6 +187,10 @@ export default function App() {
   const playbackGenRef = useRef(0);
   const playbackSeqRef = useRef(0);
   const playbackEpochRef = useRef("");
+  const playbackRef = useRef<PlaybackStateEvent>(playback);
+  playbackRef.current = playback;
+  const preDuckVolumeRef = useRef<number | null>(null);
+  const lastAndroidMediaSigRef = useRef("");
   const playReqIdRef = useRef(0);
   const homeEpochRef = useRef(0);
   const lastResumeSyncMsRef = useRef(0);
@@ -685,11 +690,138 @@ export default function App() {
       if (document.visibilityState === "visible") handleResumeReconcile();
     };
     document.addEventListener("visibilitychange", onVisibility);
+
+    // Android native background playback bridge (MediaSession, notification, audio focus, WakeLock).
+    const isAndroidUa =
+      typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+    type AndroidMediaBridge = { updateState?: (json: string) => void };
+    type AndroidMediaAction =
+      | { type: "play" | "pause" | "toggle" | "next" | "previous" | "stop" | "unduck" }
+      | { type: "seek"; positionSec: number }
+      | { type: "duck"; factor: number };
+
+    const pushAndroidMediaState = () => {
+      if (!isAndroidUa || isVinylMode) return;
+      const bridge = (window as unknown as { SanjeVibeAndroidMedia?: AndroidMediaBridge })
+        .SanjeVibeAndroidMedia;
+      if (!bridge?.updateState) return;
+      const pb = playbackRef.current;
+      const tel = getLatestTelemetry();
+      const phase = tel.generation >= (pb.generation ?? 0) ? tel.phase : pb.phase ?? "idle";
+      const track = pb.track;
+      const hasTrack = Boolean(track);
+      const isBusy =
+        pb.isLoading ||
+        phase === "resolving" ||
+        phase === "connecting" ||
+        phase === "buffering" ||
+        phase === "recovering";
+      const isPlaying = !isBusy && (tel.generation >= (pb.generation ?? 0) ? tel.isPlaying : pb.isPlaying);
+      if (hasTrack && !isPlaying && (phase === "resolving" || phase === "connecting")) {
+        return;
+      }
+      const posSec = Math.max(0, tel.generation >= (pb.generation ?? 0) ? tel.positionSec : pb.positionSec);
+      const durSec = Math.max(
+        0,
+        tel.durationSec > 0 ? tel.durationSec : pb.durationSec > 0 ? pb.durationSec : track?.duration ?? 0
+      );
+      const candidateArt =
+        pb.artworkUrl && pb.artworkUrl.startsWith("https://")
+          ? pb.artworkUrl
+          : track?.thumbnail && track.thumbnail.startsWith("https://")
+            ? track.thumbnail
+            : track?.id
+              ? `https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`
+              : "";
+      const sig = `${track?.id ?? ""}|${track?.title ?? ""}|${track?.artist ?? ""}|${candidateArt}|${isPlaying}|${isBusy}|${Math.floor(posSec)}|${Math.round(durSec)}|${pb.generation ?? 0}`;
+      if (sig === lastAndroidMediaSigRef.current) return;
+      lastAndroidMediaSigRef.current = sig;
+      try {
+        bridge.updateState(
+          JSON.stringify({
+            trackId: track?.id ?? "",
+            title: track?.title ?? "",
+            artist: track?.artist ?? "",
+            artworkUrl: candidateArt,
+            isPlaying,
+            isLoading: isBusy,
+            hasTrack,
+            positionMs: Math.round(posSec * 1000),
+            durationMs: Math.round(durSec * 1000),
+            generation: pb.generation ?? 0,
+          })
+        );
+      } catch {
+        // Ignore bridge serialization/lifecycle race
+      }
+    };
+
+    const unsubAndroidTel = isAndroidUa ? subscribeTelemetry(pushAndroidMediaState) : undefined;
+    if (isAndroidUa) {
+      pushAndroidMediaState();
+      (window as unknown as { __SANJEVIBE_MEDIA_ACTION__?: (a: AndroidMediaAction) => void })
+        .__SANJEVIBE_MEDIA_ACTION__ = (action: AndroidMediaAction) => {
+        if (!action || typeof action.type !== "string") return;
+        switch (action.type) {
+          case "play":
+            preDuckVolumeRef.current = null;
+            void sanjeVibeApi.setPlaying(true).then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "pause":
+            void sanjeVibeApi.setPlaying(false).then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "toggle":
+            void sanjeVibeApi.togglePlayPause().then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "next":
+            void sanjeVibeApi.nextTrack().then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "previous":
+            void sanjeVibeApi.previousTrack().then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "stop":
+            preDuckVolumeRef.current = null;
+            void sanjeVibeApi.stopPlayback().then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          case "seek":
+            if (Number.isFinite(action.positionSec)) {
+              void sanjeVibeApi
+                .seekTo(Math.max(0, action.positionSec))
+                .then(applyPlaybackSnapshot)
+                .catch(() => {});
+            }
+            break;
+          case "duck": {
+            const factor = Number.isFinite(action.factor) ? Math.min(1, Math.max(0.05, action.factor)) : 0.25;
+            if (preDuckVolumeRef.current === null) {
+              preDuckVolumeRef.current = playbackRef.current.volume;
+            }
+            const target = Math.max(0.05, preDuckVolumeRef.current * factor);
+            void sanjeVibeApi.setVolume(target).then(applyPlaybackSnapshot).catch(() => {});
+            break;
+          }
+          case "unduck": {
+            if (preDuckVolumeRef.current !== null) {
+              const restore = preDuckVolumeRef.current;
+              preDuckVolumeRef.current = null;
+              void sanjeVibeApi.setVolume(restore).then(applyPlaybackSnapshot).catch(() => {});
+            }
+            break;
+          }
+        }
+      };
+    }
+
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
       delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
         .__SANJEVIBE_ON_RESUME__;
+      if (unsubAndroidTel) unsubAndroidTel();
+      if (isAndroidUa) {
+        delete (window as unknown as { __SANJEVIBE_MEDIA_ACTION__?: unknown })
+          .__SANJEVIBE_MEDIA_ACTION__;
+      }
       if (unlisten) unlisten();
       if (unlistenTelemetry) unlistenTelemetry();
       if (unlistenAuth) unlistenAuth();

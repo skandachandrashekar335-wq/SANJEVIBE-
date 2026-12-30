@@ -901,3 +901,149 @@ async fn reset_taste_isolation_and_manual_queue_priority_preserved() {
         Some("p2")
     );
 }
+
+#[test]
+fn held_out_noisy_catalog_compares_exact_order_vs_adaptive_mix() {
+    let now = 1_760_000_000i64;
+    let seed = mk("s0", "Mungaru Male Kannada", "Sonu Nigam", 250);
+
+    let early_history = [
+        mk("h1", "Anisuthide Kannada", "Sonu Nigam", 230),
+        mk("h2", "Ninnindale", "Sonu Nigam", 240),
+        mk("h3", "Belageddu Kannada", "Vijay Prakash", 210),
+        mk("h4", "Sandalwood Acoustic", "Sanjith Hegde", 200),
+        mk("h5", "Kannada Romantic", "Armaan Malik", 220),
+        mk("h6", "Sapta Sagaradaache", "Charan Raj", 245),
+        mk("h7", "Kantara Melody", "Charan Raj", 235),
+    ];
+    let mut events: Vec<TasteEvent> = early_history
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            TasteEvent::new(
+                s,
+                TasteSignalKind::CompleteHigh,
+                None,
+                now - 3600 + (i as i64) * 180,
+            )
+        })
+        .collect();
+    events.push(TasteEvent::new(
+        &mk("skip_dj", "Mungaru Male DJ Remix", "Club Bootleg", 190),
+        TasteSignalKind::EarlySkip,
+        None,
+        now - 1800,
+    ));
+    let snap = compute_adaptive_snapshot(&events, now);
+
+    let held_out: HashSet<&str> = ["rel_1", "rel_2", "rel_3", "rel_4", "rel_5", "rel_6"]
+        .into_iter()
+        .collect();
+
+    let noisy_radio = vec![
+        mk("dj_1", "Sapta Sagaradaache DJ Remix", "DJ Mix", 210),
+        mk("flood_1", "Random Track One", "Sonu Nigam", 200),
+        mk("flood_2", "Random Track Two", "Sonu Nigam", 205),
+        mk("flood_3", "Random Track Three", "Sonu Nigam", 208),
+        mk("tut_1", "Guitar Tutorial How To Play", "Teacher", 320),
+        mk("rel_1", "Ninna Danigaagi Kannada", "Vijay Prakash", 215),
+        mk(
+            "dup_h1",
+            "Anisuthide Kannada - Lyrical",
+            "Sonu Nigam - Topic",
+            230,
+        ),
+        mk("wrong_1", "White Noise Rain Sleep", "Sleep Studio", 600),
+        mk("rel_2", "Kannada Heartbeat", "Sanjith Hegde", 205),
+        mk("rel_3", "Kantara Rain Melody", "Charan Raj", 240),
+        mk("rel_4", "Sandalwood Strings", "Armaan Malik", 225),
+        mk("rel_5", "Mungaru Breeze", "Raghu Dixit", 230),
+        mk("rel_6", "Bangalore Nights Kannada", "Vasuki Vaibhav", 218),
+        mk("dj_2", "Kannada Nonstop DJ Mix", "Club King", 420),
+        mk("other_1", "Club Bass Boosted", "DJ X", 195),
+    ];
+
+    let mut recent_played = HashSet::new();
+    recent_played.insert(early_history[0].id.clone());
+    recent_played.insert(sanjevibe_core::taste::canonical_track_key(
+        &early_history[0],
+    ));
+
+    let (exact_ranked, _) = fuse_dual_graph_mix(
+        noisy_radio.clone(),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::ExactYoutubeOrder,
+        &snap,
+        &HashSet::new(),
+        &recent_played,
+        &HashSet::new(),
+        false,
+        10,
+    );
+    let (adapt_ranked, _) = fuse_dual_graph_mix(
+        noisy_radio,
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &snap,
+        &HashSet::new(),
+        &recent_played,
+        &HashSet::new(),
+        false,
+        10,
+    );
+
+    let hits = |xs: &[Song]| {
+        xs.iter()
+            .take(5)
+            .filter(|s| held_out.contains(s.id.as_str()))
+            .count()
+    };
+    let unique_artists = |xs: &[Song]| {
+        xs.iter()
+            .take(5)
+            .map(|s| s.artist.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    let exact_hits = hits(&exact_ranked);
+    let adapt_hits = hits(&adapt_ranked);
+    let exact_recall = exact_hits as f64 / held_out.len() as f64;
+    let adapt_recall = adapt_hits as f64 / held_out.len() as f64;
+    let exact_div = unique_artists(&exact_ranked);
+    let adapt_div = unique_artists(&adapt_ranked);
+    assert!(
+        adapt_ranked.iter().all(|s| s.id != "dup_h1"),
+        "topic re-upload of recently played track leaked: {adapt_ranked:?}"
+    );
+    assert!(
+        adapt_ranked
+            .iter()
+            .take(5)
+            .all(|s| !s.id.starts_with("dj_") && s.id != "tut_1" && s.id != "wrong_1"),
+        "junk/remix leaked into top 5: {:?}",
+        adapt_ranked
+            .iter()
+            .take(5)
+            .map(|s| &s.id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        adapt_hits >= exact_hits,
+        "adaptive should match or beat raw order on held-out noisy set ({adapt_hits} vs {exact_hits})"
+    );
+    assert!(
+        adapt_div >= 3,
+        "expected diverse artists in top 5, got {adapt_div}"
+    );
+    eprintln!(
+        "held_out_ab: exact(hits@5={exact_hits}, R@5={exact_recall:.2}, artists={exact_div}) vs adaptive(hits@5={adapt_hits}, R@5={adapt_recall:.2}, artists={adapt_div})"
+    );
+}

@@ -769,13 +769,22 @@ pub fn score_song_affinity(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> f64
         }
     }
     for tag in &clusters {
+        let is_artist = tag.starts_with("artist:");
         if let Some(c_score) = snapshot.cluster_scores.get(tag) {
-            score += c_score * 0.25;
+            // Artist scores are already weighted directly via `artist_scores` above;
+            // dampen duplicate `artist:` cluster contribution to prevent overconcentration.
+            score += c_score * if is_artist { 0.10 } else { 0.25 };
         }
-        // Instant Reels-style session vibe pivot boost (stronger on mood/artist/keyword tags
-        // than broad language tags so shifting vibe cleanly lifts fresh matching tracks).
+        // Instant Reels-style session vibe pivot boost (stronger on mood/keyword tags
+        // than broad language or already-counted artist tags).
         if let Some(s_score) = snapshot.session_cluster_scores.get(tag) {
-            let mult = if tag.starts_with("lang:") { 0.5 } else { 3.0 };
+            let mult = if tag.starts_with("lang:") {
+                0.5
+            } else if is_artist {
+                0.9
+            } else {
+                2.6
+            };
             score += s_score * mult;
         }
     }

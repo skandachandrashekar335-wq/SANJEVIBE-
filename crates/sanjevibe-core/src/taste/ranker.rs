@@ -219,7 +219,7 @@ pub fn fuse_dual_graph_mix(
             let rank_prior = (source_base - (idx as f64) * rank_decay).max(0.0);
             let affinity = score_song_affinity(&s, snapshot);
             let remix_penalty = if is_unwanted_remix(&s, snapshot.prefers_remixes_or_live) {
-                -2.5
+                -6.5
             } else {
                 0.0
             };
@@ -300,7 +300,14 @@ pub fn fuse_dual_graph_mix(
         let mut best_mmr_idx: Option<usize> = None;
         let mut best_mmr_val = f64::NEG_INFINITY;
         for (i, (sc, s)) in main_pool.iter().take(search_limit).enumerate() {
-            if *sc < best_score - 2.5 {
+            let a = primary_artist_key(s);
+            let is_repeat_artist = !a.is_empty() && window_artists.contains(a.as_str());
+            let score_floor = if is_repeat_artist {
+                best_score - 2.5
+            } else {
+                best_score - 4.0
+            };
+            if *sc < score_floor {
                 continue;
             }
             if seed_lang != TrackLanguage::Unknown {
@@ -309,10 +316,9 @@ pub fn fuse_dual_graph_mix(
                     continue;
                 }
             }
-            let a = primary_artist_key(s);
             let mv = extract_movie_or_album_tag(&s.title);
             let mut max_sim = 0.0f64;
-            if !a.is_empty() && window_artists.contains(a.as_str()) {
+            if is_repeat_artist {
                 max_sim = max_sim.max(0.85);
             }
             if mv.as_deref().is_some_and(|m| window_movies.contains(m)) {
@@ -320,7 +326,12 @@ pub fn fuse_dual_graph_mix(
             }
             // Genuine MMR trade-off: exploration_ratio = 0.0 is pure relevance (lambda = 1.0),
             // higher exploration penalizes artist/movie redundancy across all candidates.
-            let mmr = lambda * (*sc) - (1.0 - lambda) * (max_sim * 4.5);
+            let repeat_penalty = if is_repeat_artist && lambda < 0.999 {
+                1.8
+            } else {
+                0.0
+            };
+            let mmr = lambda * (*sc) - (1.0 - lambda) * (max_sim * 4.5) - repeat_penalty;
             if mmr > best_mmr_val {
                 best_mmr_val = mmr;
                 best_mmr_idx = Some(i);

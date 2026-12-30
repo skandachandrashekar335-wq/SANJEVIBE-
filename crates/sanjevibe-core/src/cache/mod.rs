@@ -286,7 +286,6 @@ impl CacheManager {
             if let Some(ref m) = metrics {
                 m.prefetch_hits.fetch_add(1, Ordering::Relaxed);
             }
-            let m4a_dest = self.lru.audio_path(&song.id);
             let aac_dest = self.lru.aac_audio_path(&song.id);
             if let Some(existing_buf) = entry.buffer {
                 if existing_buf.is_complete() && entry.audio_path.exists() {
@@ -370,7 +369,10 @@ impl CacheManager {
             let dest = if entry.stream.url.is_empty() {
                 aac_dest
             } else {
-                m4a_dest
+                self.lru.audio_path_for_ext(
+                    &song.id,
+                    crate::audio::cache_extension_for_mime(&entry.stream.mime_type),
+                )
             };
             let part = unique_part_path(&dest, generation, request_id);
             let buf = ProgressiveBuffer::new(part, dest.clone(), cancel.clone());
@@ -418,7 +420,12 @@ impl CacheManager {
                     Err(e) => buf_bg.mark_failed(e.to_string()),
                 }
             });
-            let init_target = adaptive_initial_buffer_bytes(1_500_000.0, false);
+            let measured = metrics
+                .as_deref()
+                .map(|m| m.last_throughput_bps())
+                .filter(|&v| v > 0.0)
+                .unwrap_or(1_500_000.0);
+            let init_target = adaptive_initial_buffer_bytes(measured, false);
             tokio::time::timeout(
                 std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS),
                 buf.wait_for_bytes(init_target),
@@ -456,7 +463,6 @@ impl CacheManager {
             m.cache_misses.fetch_add(1, Ordering::Relaxed);
             m.prefetch_misses.fetch_add(1, Ordering::Relaxed);
         }
-        let m4a_dest = self.lru.audio_path(&song.id);
         let aac_dest = self.lru.aac_audio_path(&song.id);
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(PLAYBACK_DEADLINE_SECS);
@@ -501,8 +507,10 @@ impl CacheManager {
                 remembered_hls = Some((hls.clone(), resolved.user_agent));
             }
 
-            let part = unique_part_path(&m4a_dest, generation, request_id);
-            let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
+            let ext = crate::audio::cache_extension_for_mime(&resolved.mime_type);
+            let stream_dest = self.lru.audio_path_for_ext(&song.id, ext);
+            let part = unique_part_path(&stream_dest, generation, request_id);
+            let buf = ProgressiveBuffer::new(part, stream_dest.clone(), cancel.clone());
             let http_bg = self.http.clone();
             let buf_bg = buf.clone();
             let cancel_bg = cancel.clone();
@@ -549,7 +557,12 @@ impl CacheManager {
                 }
             });
 
-            let init_target = adaptive_initial_buffer_bytes(1_200_000.0, false);
+            let measured = metrics
+                .as_deref()
+                .map(|m| m.last_throughput_bps())
+                .filter(|&v| v > 0.0)
+                .unwrap_or(1_200_000.0);
+            let init_target = adaptive_initial_buffer_bytes(measured, false);
             let rem_wait = deadline.saturating_duration_since(std::time::Instant::now());
             let first_t0 = std::time::Instant::now();
             match tokio::time::timeout(rem_wait, buf.wait_for_bytes(init_target)).await {
@@ -572,7 +585,7 @@ impl CacheManager {
                     }
                     return Ok(PreparedAudio {
                         song_id: song.id.clone(),
-                        audio_path: m4a_dest,
+                        audio_path: stream_dest,
                         analysis: load_analysis_stub(),
                         progressive: Some(buf),
                     });
@@ -716,7 +729,8 @@ impl CacheManager {
             return Ok(false);
         }
 
-        let m4a_dest = self.lru.audio_path(&song.id);
+        let stream_ext = crate::audio::cache_extension_for_mime(&stream.mime_type);
+        let stream_dest = self.lru.audio_path_for_ext(&song.id, stream_ext);
         match policy {
             PrefetchPolicy::ResolveOnly => {
                 self.replace_prefetch(
@@ -726,7 +740,7 @@ impl CacheManager {
                         stream,
                         buffer: None,
                         bytes_fetched: 0,
-                        audio_path: m4a_dest,
+                        audio_path: stream_dest,
                         created_at: std::time::Instant::now(),
                     },
                     metrics.as_deref(),
@@ -735,8 +749,8 @@ impl CacheManager {
                 Ok(true)
             }
             PrefetchPolicy::BoundedPrebuffer { budget_bytes } => {
-                let part = unique_part_path(&m4a_dest, 0, 0);
-                let buf = ProgressiveBuffer::new(part, m4a_dest.clone(), cancel.clone());
+                let part = unique_part_path(&stream_dest, 0, 0);
+                let buf = ProgressiveBuffer::new(part, stream_dest.clone(), cancel.clone());
                 let bytes = match download_progressive_with_headers(
                     &self.http,
                     &stream.url,
@@ -766,7 +780,7 @@ impl CacheManager {
                         stream,
                         buffer: Some(buf),
                         bytes_fetched: bytes,
-                        audio_path: m4a_dest,
+                        audio_path: stream_dest,
                         created_at: std::time::Instant::now(),
                     },
                     metrics.as_deref(),

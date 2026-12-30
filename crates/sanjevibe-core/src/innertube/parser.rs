@@ -430,21 +430,15 @@ fn is_symphonia_supported_mime(mime: &str) -> bool {
     if !m.starts_with("audio/") {
         return false;
     }
-    if m.contains("opus")
-        || m.contains("webm")
-        || m.contains("ac-3")
-        || m.contains("ec-3")
-        || m.contains("eac3")
-        || m.contains("ac3")
-    {
+    if m.contains("ac-3") || m.contains("ec-3") || m.contains("eac3") || m.contains("ac3") {
         return false;
     }
     true
 }
 
 /// Parses playable adaptive audio formats from a `/youtubei/v1/player` JSON response.
-/// Filters out codecs Symphonia 0.5 cannot decode (`opus`, `webm`, `ac-3`, `ec-3`) and
-/// ranks AAC/MP4 formats (`itag` 140/141/139) ahead of other supported formats.
+/// Supports AAC/MP4, WebM/Opus, Ogg/Opus/Vorbis, FLAC, MP3, ALAC, and PCM (filters out
+/// proprietary Dolby `ac-3`/`ec-3`). Ranks AAC/MP4 (`itag` 140/141/139) ahead of Opus/WebM.
 pub fn parse_stream_candidates(json: &Value) -> Vec<StreamCandidate> {
     let status = json
         .get("playabilityStatus")
@@ -1195,13 +1189,14 @@ mod tests {
             }
         });
         let cands = parse_stream_candidates(&player);
-        assert_eq!(cands.len(), 1);
+        assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].itag, 140);
+        assert_eq!(cands[1].itag, 251);
         assert_eq!(cands[0].duration_secs, Some(210));
     }
 
     #[test]
-    fn filters_out_unsupported_opus_webm_and_dolby_codecs() {
+    fn filters_out_unsupported_dolby_and_accepts_opus_webm() {
         let player = json!({
             "playabilityStatus": { "status": "OK" },
             "streamingData": {
@@ -1213,7 +1208,9 @@ mod tests {
                 ]
             }
         });
-        assert!(parse_stream_candidates(&player).is_empty());
+        let cands_mixed = parse_stream_candidates(&player);
+        assert_eq!(cands_mixed.len(), 2); // Opus + Vorbis accepted; Dolby ec-3/ac-3 filtered out
+        assert!(cands_mixed.iter().all(|c| c.itag != 328 && c.itag != 325));
 
         let supported = json!({
             "playabilityStatus": { "status": "OK" },

@@ -511,7 +511,7 @@ fn open_stream(
         .ok_or_else(|| "no audio track".to_string())?;
     let track_id = track.id;
     let src_rate = track.codec_params.sample_rate.unwrap_or(44_100).max(8000) as f64;
-    let decoder = symphonia::default::get_codecs()
+    let decoder = crate::audio::sanjevibe_codec_registry()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| e.to_string())?;
 
