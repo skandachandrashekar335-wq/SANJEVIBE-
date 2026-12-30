@@ -414,6 +414,12 @@ export interface LatencyTrace {
   initialBufferMs: number;
   decoderOpenMs: number;
   firstSampleMs: number;
+  firstOutputCallbackMs?: number;
+  stabilizedMs?: number;
+  cancelCompleteMs?: number;
+  failureReason?: string;
+  decoderOpenRecorded?: boolean;
+  firstSampleRecorded?: boolean;
   totalMs: number;
 }
 

@@ -22,6 +22,14 @@ pub struct SharedAtomics {
     pub deck_flushed_ack: [AtomicU64; 2],
     pub deck_tempo_rate_bits: [AtomicU32; 2],
 
+    // Lock-free monotonic playback observability timestamps (`0` = unset, never conflated with 0.0 ms).
+    pub deck_generation: [AtomicU64; 2],
+    pub deck_load_origin_ns: [AtomicU64; 2],
+    pub deck_decoder_open_ns: [AtomicU64; 2],
+    pub deck_first_sample_ns: [AtomicU64; 2],
+    pub deck_first_callback_ns: [AtomicU64; 2],
+    pub deck_failure_code: [AtomicU8; 2],
+
     pub master_volume_bits: AtomicU32,
     pub automix_active: AtomicBool,
     pub automix_progress_bits: AtomicU32,
@@ -90,6 +98,12 @@ impl SharedAtomics {
                 AtomicU32::new(1.0_f32.to_bits()),
                 AtomicU32::new(1.0_f32.to_bits()),
             ],
+            deck_generation: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_load_origin_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_decoder_open_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_first_sample_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_first_callback_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_failure_code: [AtomicU8::new(0), AtomicU8::new(0)],
             master_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             automix_active: AtomicBool::new(false),
             automix_progress_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -563,6 +577,15 @@ impl AudioCallbackProcessor {
 
         if consumed_a > 0 {
             self.atomics.deck_frames_consumed[active].fetch_add(consumed_a, Ordering::Relaxed);
+            // Wait-free first-callback timestamp: zero alloc, zero lock, zero logging.
+            if self.atomics.deck_first_callback_ns[active].load(Ordering::Relaxed) == 0 {
+                let _ = self.atomics.deck_first_callback_ns[active].compare_exchange(
+                    0,
+                    crate::perf::monotonic_now_ns(),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
         }
         if consumed_b > 0 {
             self.atomics.deck_frames_consumed[incoming].fetch_add(consumed_b, Ordering::Relaxed);

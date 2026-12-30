@@ -92,6 +92,17 @@ pub struct EngineStatusSnapshot {
     pub underrun_count: u64,
 }
 
+/// Lock-free monotonic decoder/callback timing snapshot for the active deck.
+/// Fields are `None` until actually recorded — never conflated with `0.0` ms.
+#[derive(Debug, Clone, Default)]
+pub struct DeckTimingSnapshot {
+    pub generation: u64,
+    pub decoder_open_ms: Option<f64>,
+    pub first_sample_ms: Option<f64>,
+    pub first_output_callback_ms: Option<f64>,
+    pub failure_reason: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub enum EngineTickEvent {
     Swapped { new_song_id: String },
@@ -431,6 +442,16 @@ impl AudioEngine {
         start_sec: f64,
         cancel: Option<crate::perf::CancelToken>,
     ) {
+        self.start_track_for_generation(prepared, start_sec, cancel, 0);
+    }
+
+    pub fn start_track_for_generation(
+        &self,
+        prepared: &PreparedAudio,
+        start_sec: f64,
+        cancel: Option<crate::perf::CancelToken>,
+        generation: u64,
+    ) {
         self.ensure_host_started();
         let mut inner = self.inner.lock().unwrap();
         inner.scheduled = None;
@@ -449,9 +470,49 @@ impl AudioEngine {
 
         inner.active = 0;
         self.atomics.active_deck.store(0, Ordering::Release);
+        self.atomics.deck_generation[0].store(generation, Ordering::Release);
+        self.atomics.deck_load_origin_ns[0]
+            .store(crate::perf::monotonic_now_ns(), Ordering::Release);
+        self.atomics.deck_decoder_open_ns[0].store(0, Ordering::Release);
+        self.atomics.deck_first_sample_ns[0].store(0, Ordering::Release);
+        self.atomics.deck_first_callback_ns[0].store(0, Ordering::Release);
+        self.atomics.deck_failure_code[0].store(0, Ordering::Release);
         self.load_and_play_locked_with_cancel(
             &mut inner, 0, prepared, start_sec, true, 1.0, cancel,
         );
+    }
+
+    /// Reads the lock-free monotonic timing snapshot for the currently active deck.
+    pub fn active_deck_timing(&self) -> DeckTimingSnapshot {
+        let idx = (self.atomics.active_deck.load(Ordering::Acquire) as usize) & 1;
+        let generation = self.atomics.deck_generation[idx].load(Ordering::Acquire);
+        let origin = self.atomics.deck_load_origin_ns[idx].load(Ordering::Acquire);
+        let delta_ms = |ts: u64| -> Option<f64> {
+            if origin == 0 || ts == 0 {
+                None
+            } else {
+                Some(ts.saturating_sub(origin) as f64 / 1_000_000.0)
+            }
+        };
+        let failure_reason = match self.atomics.deck_failure_code[idx].load(Ordering::Acquire) {
+            1 => Some("decoder_open_failed"),
+            2 => Some("fatal_decode_error"),
+            3 => Some("stream_packet_error"),
+            _ => None,
+        };
+        DeckTimingSnapshot {
+            generation,
+            decoder_open_ms: delta_ms(
+                self.atomics.deck_decoder_open_ns[idx].load(Ordering::Acquire),
+            ),
+            first_sample_ms: delta_ms(
+                self.atomics.deck_first_sample_ns[idx].load(Ordering::Acquire),
+            ),
+            first_output_callback_ms: delta_ms(
+                self.atomics.deck_first_callback_ns[idx].load(Ordering::Acquire),
+            ),
+            failure_reason,
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -1276,6 +1337,12 @@ impl AudioEngine {
         self.atomics.deck_finished[idx].store(false, Ordering::Release);
         self.atomics.deck_open_failed[idx].store(false, Ordering::Release);
         self.atomics.deck_has_first_frame[idx].store(false, Ordering::Release);
+        self.atomics.deck_decoder_open_ns[idx].store(0, Ordering::Release);
+        self.atomics.deck_first_sample_ns[idx].store(0, Ordering::Release);
+        self.atomics.deck_first_callback_ns[idx].store(0, Ordering::Release);
+        self.atomics.deck_failure_code[idx].store(0, Ordering::Release);
+        self.atomics.deck_generation[idx].store(0, Ordering::Release);
+        self.atomics.deck_load_origin_ns[idx].store(0, Ordering::Release);
         self.atomics.deck_tempo_rate_bits[idx].store(1.0_f32.to_bits(), Ordering::Release);
         let _ = self.decoder_txs[idx].send(DecoderCmd::Stop { epoch });
         inner.decks[idx] = DeckMeta {

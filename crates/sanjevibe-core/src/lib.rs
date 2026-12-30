@@ -2153,6 +2153,22 @@ impl SanjeVibeCore {
         let events = self.audio.step();
         let status = self.audio.status_snapshot();
         let cur_gen = self.coordinator.current_gen();
+        let timing = self.audio.active_deck_timing();
+        if timing.generation > 0 && timing.generation == cur_gen {
+            if let Some(ms) = timing.decoder_open_ms {
+                self.metrics.record_decoder_open_ms(timing.generation, ms);
+            }
+            if let Some(ms) = timing.first_sample_ms {
+                self.metrics.record_first_sample_ms(timing.generation, ms);
+            }
+            if let Some(ms) = timing.first_output_callback_ms {
+                self.metrics.record_first_callback_ms(timing.generation, ms);
+            }
+            if let Some(reason) = timing.failure_reason {
+                self.metrics
+                    .record_failure_reason(timing.generation, reason);
+            }
+        }
 
         // Accumulate listened time strictly from actual monotonic elapsed playback delta
         // while playing & position advances (never a hardcoded 1/60s assumption).
@@ -2895,10 +2911,11 @@ impl SanjeVibeCore {
                             return;
                         }
                         let desired_play = coord.desired_playing();
-                        audio.start_track_with_cancel(
+                        audio.start_track_for_generation(
                             &prepared,
                             prepared.analysis.leading_silence,
                             Some(cancel.clone()),
+                            gen,
                         );
                         if !desired_play {
                             audio.pause();
@@ -3242,10 +3259,11 @@ impl SanjeVibeCore {
                                 return;
                             }
                             let desired_play = coord.desired_playing();
-                            audio.start_track_with_cancel(
+                            audio.start_track_for_generation(
                                 &prepared,
                                 prepared.analysis.leading_silence,
                                 Some(cancel.clone()),
+                                gen,
                             );
                             if !desired_play {
                                 audio.pause();

@@ -265,6 +265,10 @@ fn decoder_loop(
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
                     atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_decoder_open_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_sample_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_callback_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_failure_code[deck_idx].store(0, Ordering::Release);
                     continue;
                 }
                 DecoderCmd::Load {
@@ -281,6 +285,10 @@ fn decoder_loop(
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
                     atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
                     atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_decoder_open_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_sample_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_callback_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_failure_code[deck_idx].store(0, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if cancel.as_ref().is_some_and(|c| c.is_cancelled())
                         || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch
@@ -297,6 +305,8 @@ fn decoder_loop(
                                 active = None;
                                 continue;
                             }
+                            atomics.deck_decoder_open_ns[deck_idx]
+                                .store(crate::perf::monotonic_now_ns(), Ordering::Release);
                             active = Some(stream);
                         }
                         Err(err) => {
@@ -312,6 +322,7 @@ fn decoder_loop(
                                 path.display()
                             );
                             active = None;
+                            atomics.deck_failure_code[deck_idx].store(1, Ordering::Release);
                             atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                             atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                             atomics.deck_finished[deck_idx].store(true, Ordering::Release);
@@ -407,6 +418,17 @@ fn decoder_loop(
                             }
                             let pushed = prod.push_slice(&slice[offset..]);
                             if pushed > 0 {
+                                if atomics.deck_first_sample_ns[deck_idx].load(Ordering::Relaxed)
+                                    == 0
+                                {
+                                    let _ = atomics.deck_first_sample_ns[deck_idx]
+                                        .compare_exchange(
+                                            0,
+                                            crate::perf::monotonic_now_ns(),
+                                            Ordering::Release,
+                                            Ordering::Relaxed,
+                                        );
+                                }
                                 atomics.deck_has_first_frame[deck_idx]
                                     .store(true, Ordering::Release);
                             }
@@ -430,6 +452,7 @@ fn decoder_loop(
                             continue;
                         }
                         tracing::warn!("Deck {deck_idx} fatal decode error: {e}");
+                        atomics.deck_failure_code[deck_idx].store(2, Ordering::Release);
                         atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                         atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                         atomics.deck_finished[deck_idx].store(true, Ordering::Release);
@@ -455,6 +478,7 @@ fn decoder_loop(
                     continue;
                 }
                 tracing::warn!("Deck {deck_idx} stream packet error: {e}");
+                atomics.deck_failure_code[deck_idx].store(3, Ordering::Release);
                 atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 atomics.deck_finished[deck_idx].store(true, Ordering::Release);

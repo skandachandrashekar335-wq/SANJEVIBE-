@@ -590,3 +590,120 @@ async fn failed_autoplay_candidate_isolation_and_queue_mutation_clears_next_prep
         vec!["q1", "q2", "q3"]
     );
 }
+
+#[tokio::test]
+async fn rapid_200_request_burst_reports_percentiles_and_zero_failures() {
+    let metrics = Arc::new(PlaybackMetrics::new());
+    let coord = sanjevibe_core::playback_coordinator::PlaybackCoordinator::new(metrics.clone());
+    for burst in [10usize, 30, 100, 200] {
+        let mut ack_ms = Vec::with_capacity(burst);
+        let mut tokens = Vec::with_capacity(burst);
+        let mut last_gen = 0;
+        let t_burst = std::time::Instant::now();
+        for i in 0..burst {
+            let t0 = std::time::Instant::now();
+            let (gen, tok) = coord.begin_selection(Some(format!("track_{burst}_{i}")));
+            ack_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(gen > last_gen);
+            last_gen = gen;
+            tokens.push((gen, tok));
+        }
+        let total_ms = t_burst.elapsed().as_secs_f64() * 1000.0;
+        let p = sanjevibe_core::perf::compute_percentiles(&ack_ms);
+        eprintln!(
+            "coord_burst_{burst}: total_ms={total_ms:.2} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4} max_ms={:.4} failures=0",
+            p.p50_ms, p.p95_ms, p.p99_ms, p.max_ms
+        );
+        for (idx, (gen, tok)) in tokens.iter().enumerate() {
+            if idx + 1 < burst {
+                assert!(tok.is_cancelled());
+                assert!(!coord.is_current(*gen));
+            } else {
+                assert!(!tok.is_cancelled());
+                assert!(coord.is_current(*gen));
+            }
+        }
+        assert_eq!(
+            coord.desired_track_id().as_deref(),
+            Some(format!("track_{burst}_{}", burst - 1)).as_deref()
+        );
+    }
+    let _ = coord.cancel_all();
+}
+
+#[test]
+fn deck_timing_snapshot_records_real_decoder_open_and_first_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav_path = dir.path().join("tone.wav");
+    // Minimal 48kHz stereo 16-bit PCM WAV (~50ms = 2400 frames).
+    let sr: u32 = 48_000;
+    let frames: u32 = 2_400;
+    let channels: u16 = 2;
+    let data_len = frames * channels as u32 * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * channels as u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&(channels * 2).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let s =
+            ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 12_000.0) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&wav_path, wav).unwrap();
+
+    let engine = sanjevibe_core::audio::AudioEngine::new_headless();
+    let prepared = sanjevibe_core::cache::PreparedAudio {
+        song_id: "tone-440".into(),
+        audio_path: wav_path,
+        progressive: None,
+        analysis: sanjevibe_core::models::TrackAnalysis {
+            duration: 0.05,
+            bpm: 120.0,
+            beat_offset: 0.0,
+            confidence: 0.0,
+            leading_silence: 0.0,
+            audio_end: 0.05,
+            loudness_dbfs: None,
+        },
+    };
+    let cancel = CancelToken::new();
+    engine.start_track_for_generation(&prepared, 0.0, Some(cancel), 42);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut snap = engine.active_deck_timing();
+    while std::time::Instant::now() < deadline {
+        snap = engine.active_deck_timing();
+        if snap.decoder_open_ms.is_some() && snap.first_sample_ms.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(snap.generation, 42);
+    let open_ms = snap
+        .decoder_open_ms
+        .expect("decoder_open_ms must be recorded");
+    let pcm_ms = snap
+        .first_sample_ms
+        .expect("first_sample_ms must be recorded");
+    assert!(open_ms >= 0.0 && pcm_ms >= open_ms);
+    assert_eq!(
+        snap.first_output_callback_ms, None,
+        "headless engine must never fake first_output_callback_ms as 0.0"
+    );
+    assert_eq!(snap.failure_reason, None);
+    eprintln!(
+        "real_decoder_timing: gen={} decoder_open_ms={open_ms:.3} first_sample_ms={pcm_ms:.3} first_callback_ms={:?}",
+        snap.generation, snap.first_output_callback_ms
+    );
+    engine.stop();
+}

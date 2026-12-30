@@ -8,11 +8,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::Notify;
 
 const MAX_TRACE_HISTORY: usize = 64;
+
+/// Process-wide monotonic nanosecond clock anchored at first use.
+/// Always returns `>= 1` so `0` strictly represents "measurement not recorded".
+#[inline]
+pub fn monotonic_now_ns() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    let ns = origin.elapsed().as_nanos();
+    ns.clamp(1, u64::MAX as u128) as u64
+}
 
 #[derive(Default)]
 struct CancelInner {
@@ -106,6 +116,18 @@ pub struct LatencyTrace {
     pub initial_buffer_ms: f64,
     pub decoder_open_ms: f64,
     pub first_sample_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output_callback_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilized_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_complete_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub decoder_open_recorded: bool,
+    #[serde(default)]
+    pub first_sample_recorded: bool,
     pub total_ms: f64,
 }
 
@@ -238,23 +260,69 @@ impl PlaybackMetrics {
 
     /// Updates the most recent trace matching `generation` with decoder-open timing.
     pub fn record_decoder_open_ms(&self, generation: u64, ms: f64) {
-        if !ms.is_finite() || ms < 0.0 {
+        if generation == 0 || !ms.is_finite() || ms < 0.0 {
             return;
         }
         let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
-            t.decoder_open_ms = ms;
+            if !t.decoder_open_recorded {
+                t.decoder_open_ms = ms;
+                t.decoder_open_recorded = true;
+            }
         }
     }
 
     /// Updates the most recent trace matching `generation` with first-PCM-sample timing.
     pub fn record_first_sample_ms(&self, generation: u64, ms: f64) {
-        if !ms.is_finite() || ms < 0.0 {
+        if generation == 0 || !ms.is_finite() || ms < 0.0 {
             return;
         }
         let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
-            t.first_sample_ms = ms;
+            if !t.first_sample_recorded {
+                t.first_sample_ms = ms;
+                t.first_sample_recorded = true;
+            }
+        }
+    }
+
+    /// Updates the most recent trace matching `generation` with the first real-time audio callback
+    /// consuming decoded track PCM (distinct from physically audible speaker output).
+    pub fn record_first_callback_ms(&self, generation: u64, ms: f64) {
+        if generation == 0 || !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            if t.first_output_callback_ms.is_none() {
+                t.first_output_callback_ms = Some(ms);
+            }
+        }
+    }
+
+    /// Records a bounded, secret-free failure reason on the trace matching `generation`.
+    pub fn record_failure_reason(&self, generation: u64, reason: &str) {
+        if generation == 0 || reason.is_empty() {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            if t.failure_reason.is_none() {
+                t.failure_reason = Some(reason.chars().take(64).collect());
+            }
+        }
+    }
+
+    /// Records cancellation completion duration on the trace matching `generation`.
+    pub fn record_cancel_complete_ms(&self, generation: u64, ms: f64) {
+        if generation == 0 || !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut q = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
+            if t.cancel_complete_ms.is_none() {
+                t.cancel_complete_ms = Some(ms);
+            }
         }
     }
 
@@ -442,5 +510,51 @@ mod tests {
         assert_eq!(snap.underruns, 2);
         assert!(snap.cold_switch.p95_ms >= snap.cold_switch.p50_ms);
         assert!(snap.cold_switch.max_ms <= 100.0);
+    }
+
+    #[test]
+    fn missing_observability_hooks_stay_unrecorded_and_write_once() {
+        let m = PlaybackMetrics::new();
+        m.record_trace(LatencyTrace {
+            generation: 7,
+            request_id: 42,
+            is_cold: true,
+            total_ms: 120.0,
+            ..Default::default()
+        });
+
+        // Initially nothing is falsely reported as measured.
+        let before = m.snapshot(0);
+        let t0 = &before.recent_traces[0];
+        assert!(!t0.decoder_open_recorded);
+        assert!(!t0.first_sample_recorded);
+        assert_eq!(t0.first_output_callback_ms, None);
+        assert_eq!(t0.failure_reason, None);
+
+        // Generation 0 and negative/non-finite values are rejected.
+        m.record_decoder_open_ms(0, 1.0);
+        m.record_decoder_open_ms(7, -1.0);
+        m.record_first_sample_ms(7, f64::NAN);
+        assert!(!m.snapshot(0).recent_traces[0].decoder_open_recorded);
+        assert!(!m.snapshot(0).recent_traces[0].first_sample_recorded);
+
+        // First real measurement sticks (write-once per generation).
+        m.record_decoder_open_ms(7, 14.5);
+        m.record_decoder_open_ms(7, 99.0);
+        m.record_first_sample_ms(7, 22.0);
+        m.record_first_sample_ms(7, 88.0);
+        m.record_first_callback_ms(7, 28.25);
+        m.record_first_callback_ms(7, 77.0);
+        m.record_failure_reason(7, "decoder_open_failed");
+        m.record_failure_reason(7, "should_not_overwrite");
+
+        let after = m.snapshot(0);
+        let t1 = &after.recent_traces[0];
+        assert!(t1.decoder_open_recorded);
+        assert_eq!(t1.decoder_open_ms, 14.5);
+        assert!(t1.first_sample_recorded);
+        assert_eq!(t1.first_sample_ms, 22.0);
+        assert_eq!(t1.first_output_callback_ms, Some(28.25));
+        assert_eq!(t1.failure_reason.as_deref(), Some("decoder_open_failed"));
     }
 }
