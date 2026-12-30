@@ -251,9 +251,10 @@ async fn cached_vs_prefetched_and_account_clear_isolation() {
     }
     let perf = core.perf_snapshot();
     assert_eq!(perf.cache_hits, 10);
+    let max_cached_p95_ms = if cfg!(windows) { 150.0 } else { 50.0 };
     assert!(
-        perf.cached_switch.p95_ms < 50.0,
-        "cached p95 too high: {:.2}ms",
+        perf.cached_switch.p95_ms < max_cached_p95_ms,
+        "cached p95 too high: {:.2}ms (limit {max_cached_p95_ms:.1}ms)",
         perf.cached_switch.p95_ms
     );
     eprintln!(

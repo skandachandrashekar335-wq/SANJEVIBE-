@@ -30,7 +30,7 @@ on:
       version_code:
         description: "Android versionCode (must exceed previous release)"
         required: false
-        default: 22
+        default: 23
         type: number
 
 permissions:
