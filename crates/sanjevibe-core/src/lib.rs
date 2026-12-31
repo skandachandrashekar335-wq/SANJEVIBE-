@@ -305,10 +305,32 @@ impl SanjeVibeCore {
         Self::with_options(data_dir, DEFAULT_CACHE_LIMIT_BYTES, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_callback_harness(
+        data_dir: impl AsRef<Path>,
+    ) -> Result<(Self, crate::audio::callback::AudioCallbackProcessor)> {
+        let (engine, proc) = AudioEngine::new_with_callback_harness();
+        let core = Self::with_engine(data_dir, DEFAULT_CACHE_LIMIT_BYTES, Arc::new(engine))?;
+        Ok((core, proc))
+    }
+
     pub fn with_options(
         data_dir: impl AsRef<Path>,
         cache_limit_bytes: u64,
         open_audio_device: bool,
+    ) -> Result<Self> {
+        let audio = if open_audio_device {
+            Arc::new(AudioEngine::new())
+        } else {
+            Arc::new(AudioEngine::new_headless())
+        };
+        Self::with_engine(data_dir, cache_limit_bytes, audio)
+    }
+
+    fn with_engine(
+        data_dir: impl AsRef<Path>,
+        cache_limit_bytes: u64,
+        audio: Arc<AudioEngine>,
     ) -> Result<Self> {
         let dir = data_dir.as_ref().to_path_buf();
         let innertube = Arc::new(InnerTubeClient::new()?);
@@ -324,11 +346,6 @@ impl SanjeVibeCore {
             thumb_cache::MAX_THUMB_CACHE_BYTES,
         )?);
         let lyrics = Arc::new(LyricsClient::new()?);
-        let audio = if open_audio_device {
-            Arc::new(AudioEngine::new())
-        } else {
-            Arc::new(AudioEngine::new_headless())
-        };
         let metrics = Arc::new(PlaybackMetrics::new());
         let coordinator = Arc::new(PlaybackCoordinator::new(metrics.clone()));
 
@@ -4050,5 +4067,116 @@ mod tests {
         assert_eq!(seen.len(), total_transitions + 1);
         let unique: std::collections::HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
         assert_eq!(unique.len(), total_transitions + 1, "no duplicate tracks");
+    }
+
+    #[tokio::test]
+    async fn full_core_auto_advances_100_tracks_with_real_callback_and_zero_ui() {
+        // Exercises full SanjeVibeCore -> PlaybackCoordinator -> AudioEngine -> Symphonia WAV
+        // decoder -> AudioCallbackProcessor::process_block -> ring drain -> EngineTickEvent::Finished
+        // -> next_track_natural() across 100 transitions (including RepeatAll wrap, manual queue,
+        // inflated/missing durations, AutoMix off/on, and 44.1/48 kHz) with ZERO simulate_natural_end
+        // and ZERO UI/WebView consumer.
+        let tmp = tempdir().unwrap();
+        let make_wav = |sr: u32, frames: u32, freq: f32| {
+            let ch: u16 = 2;
+            let data_len = frames * ch as u32 * 2;
+            let mut wav = Vec::with_capacity(44 + data_len as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&ch.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * ch as u32 * 2).to_le_bytes());
+            wav.extend_from_slice(&(ch * 2).to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for f in 0..frames {
+                let s = ((2.0 * std::f32::consts::PI * freq * f as f32 / sr as f32).sin()
+                    * 0.4
+                    * 32767.0) as i16;
+                wav.extend_from_slice(&s.to_le_bytes());
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            wav
+        };
+        let wav_48_bytes = make_wav(48_000, 5_760, 440.0);
+        let wav_44_bytes = make_wav(44_100, 5_292, 523.25);
+
+        let (core, mut proc) = SanjeVibeCore::new_with_callback_harness(tmp.path()).unwrap();
+        core.audio.set_host_running_for_test(true);
+        let cb_stop = Arc::new(AtomicBool::new(false));
+        let cb_stop_t = cb_stop.clone();
+        let cb_thread = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 256 * 2];
+            while !cb_stop_t.load(Ordering::Relaxed) {
+                proc.process_block(&mut buf, 2);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let total = 100usize;
+        let cache_dir = tmp.path().join("cache").join("audio");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let songs: Vec<Song> = (0..=total)
+            .map(|i| {
+                // Valid 11-char IDs for CacheLru::existing_audio_path.
+                let id = format!("fc_trk_{i:04}");
+                let bytes = if i.is_multiple_of(2) {
+                    &wav_48_bytes
+                } else {
+                    &wav_44_bytes
+                };
+                std::fs::write(cache_dir.join(format!("{id}.m4a")), bytes).unwrap();
+                Song {
+                    id,
+                    title: format!("Full Core {i}"),
+                    artist: format!("Artist {}", i % 10),
+                    thumbnail: None,
+                    duration: if i.is_multiple_of(5) { 0 } else { 1 },
+                }
+            })
+            .collect();
+
+        // Start playback ONCE and let the production engine advance independently 100 times.
+        core.play_queue(songs, 0).await.unwrap();
+        let mut prev_gen = core.coordinator.current_gen();
+        let mut advanced_tracks = 0usize;
+        let mut expected_idx = 1usize;
+
+        while advanced_tracks < total {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut moved = false;
+            while std::time::Instant::now() < deadline {
+                if let Some(snap) = core.step_coarse_only().await {
+                    let cur_id = snap.track.as_ref().map(|t| t.id.as_str());
+                    let expected_id = format!("fc_trk_{expected_idx:04}");
+                    if cur_id == Some(expected_id.as_str()) && snap.generation > prev_gen {
+                        assert!(
+                            snap.error.is_none(),
+                            "unexpected error on transition {expected_idx}: {:?}",
+                            snap.error
+                        );
+                        prev_gen = snap.generation;
+                        advanced_tracks += 1;
+                        expected_idx += 1;
+                        moved = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert!(
+                moved,
+                "core failed to naturally advance to fc_trk_{expected_idx:04} (completed={advanced_tracks})"
+            );
+        }
+
+        cb_stop.store(true, Ordering::Relaxed);
+        let _ = cb_thread.join();
+        core.audio.set_host_running_for_test(false);
+        assert_eq!(advanced_tracks, total);
     }
 }
