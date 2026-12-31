@@ -44,14 +44,15 @@ pub fn spawn_deck_decoder(
     mut prod: HeapProd<f32>,
     atomics: Arc<SharedAtomics>,
     target_sample_rate: u32,
-) -> Sender<DecoderCmd> {
+) -> (Sender<DecoderCmd>, Option<std::thread::JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel::<DecoderCmd>();
-    let _ = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(format!("sanjevibe-decoder-{deck_index}"))
         .spawn(move || {
             decoder_loop(deck_index, &mut prod, &atomics, target_sample_rate, rx);
-        });
-    tx
+        })
+        .ok();
+    (tx, handle)
 }
 
 struct ActiveStream {
@@ -69,6 +70,10 @@ struct ActiveStream {
 /// Pre-allocated WSOLA / linear resampler state (reused across tracks, zero hot-loop allocs).
 struct ResamplerAndTimeStretch {
     out_rate: f64,
+    resample_phase: f64,
+    resample_last_l: f32,
+    resample_last_r: f32,
+    resample_has_prev: bool,
     src_frames_l: Vec<f32>,
     src_frames_r: Vec<f32>,
     resampled_l: Vec<f32>,
@@ -91,6 +96,10 @@ impl ResamplerAndTimeStretch {
     fn new(out_rate: f64) -> Self {
         Self {
             out_rate,
+            resample_phase: 0.0,
+            resample_last_l: 0.0,
+            resample_last_r: 0.0,
+            resample_has_prev: false,
             src_frames_l: Vec::with_capacity(8192),
             src_frames_r: Vec::with_capacity(8192),
             resampled_l: Vec::with_capacity(16384),
@@ -105,7 +114,17 @@ impl ResamplerAndTimeStretch {
         }
     }
 
+    fn set_out_rate(&mut self, out_rate: f64) {
+        if out_rate.is_finite() && out_rate >= 8000.0 {
+            self.out_rate = out_rate;
+        }
+    }
+
     fn reset(&mut self) {
+        self.resample_phase = 0.0;
+        self.resample_last_l = 0.0;
+        self.resample_last_r = 0.0;
+        self.resample_has_prev = false;
         self.wsola_in_len = 0;
         self.wsola_in_pos = 0.0;
         self.wsola_prev_l.fill(0.0);
@@ -123,6 +142,11 @@ impl ResamplerAndTimeStretch {
 
         self.src_frames_l.clear();
         self.src_frames_r.clear();
+        let same_rate = (src_rate - self.out_rate).abs() < 1.0;
+        if !same_rate && self.resample_has_prev {
+            self.src_frames_l.push(self.resample_last_l);
+            self.src_frames_r.push(self.resample_last_r);
+        }
         for f in 0..frames {
             let l = interleaved[f * channels];
             let r = if channels > 1 {
@@ -136,24 +160,41 @@ impl ResamplerAndTimeStretch {
 
         self.resampled_l.clear();
         self.resampled_r.clear();
-        if (src_rate - self.out_rate).abs() < 1.0 {
+        if same_rate {
+            self.resample_phase = 0.0;
+            self.resample_has_prev = false;
             self.resampled_l.extend_from_slice(&self.src_frames_l);
             self.resampled_r.extend_from_slice(&self.src_frames_r);
         } else {
+            let total = self.src_frames_l.len();
+            let last_idx = total - 1;
             let step = src_rate / self.out_rate;
-            let out_len = ((frames as f64) / step).ceil() as usize;
-            for i in 0..out_len {
-                let pos = i as f64 * step;
-                let idx = (pos as usize).min(frames - 1);
-                let next = (idx + 1).min(frames - 1);
-                let frac = (pos - idx as f64) as f32;
-                let l = self.src_frames_l[idx]
-                    + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
-                let r = self.src_frames_r[idx]
-                    + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
-                self.resampled_l.push(l);
-                self.resampled_r.push(r);
+            if last_idx == 0 {
+                // Single-frame packet before any carry: emit once if phase < 1.0, preserve last.
+                if self.resample_phase < 1.0 {
+                    self.resampled_l.push(self.src_frames_l[0]);
+                    self.resampled_r.push(self.src_frames_r[0]);
+                    self.resample_phase += step;
+                }
+            } else {
+                let mut pos = self.resample_phase;
+                while pos < last_idx as f64 {
+                    let idx = pos as usize;
+                    let next = idx + 1;
+                    let frac = (pos - idx as f64) as f32;
+                    let l = self.src_frames_l[idx]
+                        + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
+                    let r = self.src_frames_r[idx]
+                        + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
+                    self.resampled_l.push(l);
+                    self.resampled_r.push(r);
+                    pos += step;
+                }
+                self.resample_phase = pos - last_idx as f64;
             }
+            self.resample_last_l = self.src_frames_l[last_idx];
+            self.resample_last_r = self.src_frames_r[last_idx];
+            self.resample_has_prev = true;
         }
 
         self.out_interleaved.clear();
@@ -451,6 +492,8 @@ fn decoder_loop(
                         let rate = f32::from_bits(
                             atomics.deck_tempo_rate_bits[deck_idx].load(Ordering::Relaxed),
                         ) as f64;
+                        let live_out_rate = atomics.sample_rate_hz.load(Ordering::Relaxed) as f64;
+                        processor.set_out_rate(live_out_rate);
                         processor.process(buf.samples(), channels, stream.src_rate, rate);
 
                         // Push into SPSC ring buffer in chunks, aborting promptly if epoch bumped
@@ -665,7 +708,7 @@ mod tests {
         let state = SharedAtomics::new(44100);
         state.deck_flush_epoch[0].store(2, Ordering::Release);
         let (prod, cons) = ringbuf::HeapRb::<f32>::new(65536).split();
-        let tx = spawn_deck_decoder(0, prod, state.clone(), 44100);
+        let (tx, _handle) = spawn_deck_decoder(0, prod, state.clone(), 44100);
         tx.send(DecoderCmd::Load {
             path,
             progressive: None,
@@ -687,5 +730,44 @@ mod tests {
         tx.send(DecoderCmd::Shutdown).unwrap();
         assert!(!cons.is_empty(), "seek left the decoder idle");
         assert!(!state.deck_open_failed[0].load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resampler_preserves_continuous_phase_across_packet_boundaries() {
+        // 44.1 kHz -> 48 kHz sine wave split into small 137-frame chunks must match
+        // a single contiguous resample (zero packet-boundary phase reset or click).
+        let total_frames = 2048usize;
+        let mut full = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin() * 0.6;
+            full.push(v);
+            full.push(-v);
+        }
+
+        let mut single = ResamplerAndTimeStretch::new(48_000.0);
+        single.process(&full, 2, 44_100.0, 1.0);
+        let single_out = single.out_interleaved.clone();
+
+        let mut chunked = ResamplerAndTimeStretch::new(48_000.0);
+        let mut chunked_out = Vec::new();
+        for chunk in full.chunks(137 * 2) {
+            chunked.process(chunk, 2, 44_100.0, 1.0);
+            chunked_out.extend_from_slice(&chunked.out_interleaved);
+        }
+
+        let cmp_len = single_out.len().min(chunked_out.len());
+        assert!(
+            cmp_len > 4000,
+            "unexpected short resampled output: {cmp_len}"
+        );
+        let max_err = single_out[..cmp_len]
+            .iter()
+            .zip(chunked_out[..cmp_len].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "chunked resampling diverged from contiguous resampling: max_err={max_err}"
+        );
     }
 }

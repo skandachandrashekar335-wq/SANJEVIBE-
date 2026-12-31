@@ -154,12 +154,14 @@ pub struct AudioEngine {
     sample_rate: u32,
     atomics: Arc<SharedAtomics>,
     decoder_txs: [Sender<DecoderCmd>; 2],
+    decoder_handles: Mutex<[Option<std::thread::JoinHandle<()>>; 2]>,
     inner: Mutex<EngineInner>,
     pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
     host_starting: Arc<AtomicBool>,
     host_shutting_down: Arc<AtomicBool>,
     host_last_attempt: Mutex<Option<Instant>>,
     host_shutdown: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    host_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl AudioEngine {
@@ -189,8 +191,8 @@ impl AudioEngine {
         let (prod1, cons1) = rb1.split();
 
         let atomics = SharedAtomics::new(chosen_rate);
-        let tx0 = spawn_deck_decoder(0, prod0, atomics.clone(), chosen_rate);
-        let tx1 = spawn_deck_decoder(1, prod1, atomics.clone(), chosen_rate);
+        let (tx0, h0) = spawn_deck_decoder(0, prod0, atomics.clone(), chosen_rate);
+        let (tx1, h1) = spawn_deck_decoder(1, prod1, atomics.clone(), chosen_rate);
 
         let mut processor = Some(AudioCallbackProcessor::new(
             [cons0, cons1],
@@ -201,6 +203,7 @@ impl AudioEngine {
         let pending_host = Arc::new(Mutex::new(None));
         let host_starting = Arc::new(AtomicBool::new(false));
         let host_shutting_down = Arc::new(AtomicBool::new(false));
+        let host_handle = Mutex::new(None);
         let mut host_shutdown = None;
 
         if open_device {
@@ -210,14 +213,16 @@ impl AudioEngine {
                 *pending_host.lock().unwrap() = Some((proc_owned, chosen_rate));
             } else {
                 host_starting.store(true, Ordering::Release);
-                host_shutdown = Some(Self::spawn_cpal_host(
+                let (tx, h) = Self::spawn_cpal_host(
                     proc_owned,
                     chosen_rate,
                     atomics.clone(),
                     pending_host.clone(),
                     host_starting.clone(),
                     host_shutting_down.clone(),
-                ));
+                );
+                host_shutdown = Some(tx);
+                *host_handle.lock().unwrap() = h;
             }
         }
 
@@ -227,6 +232,7 @@ impl AudioEngine {
                 sample_rate: chosen_rate,
                 atomics,
                 decoder_txs: [tx0, tx1],
+                decoder_handles: Mutex::new([h0, h1]),
                 inner: Mutex::new(EngineInner {
                     active: 0,
                     decks: [DeckMeta::default(), DeckMeta::default()],
@@ -255,6 +261,7 @@ impl AudioEngine {
                 host_shutting_down,
                 host_last_attempt: Mutex::new(None),
                 host_shutdown: Mutex::new(host_shutdown),
+                host_handle,
             },
             processor,
         )
@@ -370,7 +377,10 @@ impl AudioEngine {
         pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
         host_starting: Arc<AtomicBool>,
         host_shutting_down: Arc<AtomicBool>,
-    ) -> std::sync::mpsc::SyncSender<()> {
+    ) -> (
+        std::sync::mpsc::SyncSender<()>,
+        Option<std::thread::JoinHandle<()>>,
+    ) {
         let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let err_stop_tx = stop_tx.clone();
         let proc_slot = Arc::new(Mutex::new(Some(proc_owned)));
@@ -431,7 +441,11 @@ impl AudioEngine {
                                 err_stop_tx.clone(),
                                 heartbeat.clone(),
                             ) {
-                                Ok(s) => s,
+                                Ok(s) => {
+                                    // Propagate actual device fallback rate to decoder & position math.
+                                    atomics.sample_rate_hz.store(default_rate.0, Ordering::Release);
+                                    s
+                                }
                                 Err(err2) => {
                                     tracing::warn!(
                                         "cpal fallback build_output_stream failed at {} Hz ({sample_format:?}): {err2}",
@@ -483,15 +497,20 @@ impl AudioEngine {
                 host_starting_cleanup.store(false, Ordering::Release);
             });
 
-        if let Err(err) = spawn_res {
-            tracing::warn!("failed to spawn cpal host thread: {err}");
-            if let Some(recovered) = proc_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                *pending_host.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((recovered, chosen_rate));
+        let host_join = match spawn_res {
+            Ok(h) => Some(h),
+            Err(err) => {
+                tracing::warn!("failed to spawn cpal host thread: {err}");
+                if let Some(recovered) = proc_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    *pending_host.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((recovered, chosen_rate));
+                }
+                host_starting.store(false, Ordering::Release);
+                None
             }
-            host_starting.store(false, Ordering::Release);
-        }
-        stop_tx
+        };
+        (stop_tx, host_join)
     }
 
     fn ensure_host_started(&self) {
@@ -532,7 +551,7 @@ impl AudioEngine {
             return;
         };
         tracing::info!("cpal opening/recovering audio output stream at {chosen_rate} Hz");
-        let tx = Self::spawn_cpal_host(
+        let (tx, h) = Self::spawn_cpal_host(
             proc_owned,
             chosen_rate,
             self.atomics.clone(),
@@ -540,7 +559,21 @@ impl AudioEngine {
             self.host_starting.clone(),
             self.host_shutting_down.clone(),
         );
-        *self.host_shutdown.lock().unwrap() = Some(tx);
+        *self.host_shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let prev = {
+            let mut g = self.host_handle.lock().unwrap_or_else(|e| e.into_inner());
+            let old = g.take();
+            *g = h;
+            old
+        };
+        if let Some(prev) = prev {
+            let _ = prev.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_host_running_for_test(&self, running: bool) {
+        self.atomics.host_running.store(running, Ordering::Release);
     }
 
     pub fn underrun_count(&self) -> u64 {
@@ -1578,7 +1611,8 @@ impl AudioEngine {
         }
         let consumed = self.atomics.deck_frames_consumed[idx].load(Ordering::Relaxed);
         let delta_frames = consumed.saturating_sub(meta.base_frames_snapshot);
-        let pos = meta.segment_start_sec + (delta_frames as f64 / self.sample_rate as f64);
+        let sr = self.atomics.sample_rate_hz.load(Ordering::Relaxed).max(1) as f64;
+        let pos = meta.segment_start_sec + (delta_frames as f64 / sr);
         if meta.duration_sec > 0.0 {
             pos.min(meta.duration_sec)
         } else {
@@ -1694,6 +1728,13 @@ impl Default for AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.host_shutting_down.store(true, Ordering::Release);
+        if let Ok(mut inner) = self.inner.lock() {
+            for slot in &mut inner.deck_cancels {
+                if let Some(cancel) = slot.take() {
+                    cancel.cancel();
+                }
+            }
+        }
         if let Some(tx) = self
             .host_shutdown
             .lock()
@@ -1704,6 +1745,21 @@ impl Drop for AudioEngine {
         }
         let _ = self.decoder_txs[0].send(DecoderCmd::Shutdown);
         let _ = self.decoder_txs[1].send(DecoderCmd::Shutdown);
+        if let Some(h) = self
+            .host_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = h.join();
+        }
+        if let Ok(mut handles) = self.decoder_handles.lock() {
+            for slot in handles.iter_mut() {
+                if let Some(h) = slot.take() {
+                    let _ = h.join();
+                }
+            }
+        }
     }
 }
 
