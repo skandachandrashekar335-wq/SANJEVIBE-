@@ -3878,4 +3878,126 @@ mod tests {
         assert_eq!(core.list_liked().unwrap().len(), 1);
         assert_eq!(core.list_playlists().unwrap().len(), 1);
     }
+
+    #[tokio::test]
+    async fn ten_consecutive_natural_ends_advance_without_webview_consumer() {
+        // Real valid PCM WAV decoded by Symphonia on the actual AudioEngine worker threads.
+        let tmp = tempdir().unwrap();
+        let sr: u32 = 48_000;
+        let frames: u32 = 4_800; // 100 ms per track
+        let channels: u16 = 2;
+        let data_len = frames * channels as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+
+        let mk_song = |i: usize| Song {
+            id: format!("nat_{i}"),
+            title: format!("Natural Track {i}"),
+            artist: format!("Artist {i}"),
+            thumbnail: None,
+            duration: 180,
+        };
+        let mk_prepared = |i: usize| {
+            let p = tmp.path().join(format!("nat_{i}.wav"));
+            std::fs::write(&p, &wav).unwrap();
+            crate::cache::PreparedAudio {
+                song_id: format!("nat_{i}"),
+                audio_path: p,
+                analysis: crate::models::TrackAnalysis {
+                    duration: 180.0,
+                    bpm: 120.0,
+                    beat_offset: 0.0,
+                    confidence: 0.9,
+                    leading_silence: 0.0,
+                    audio_end: 180.0,
+                    loudness_dbfs: Some(-12.0),
+                },
+                progressive: None,
+            }
+        };
+
+        let total_transitions = 10usize;
+        let songs: Vec<Song> = (0..=total_transitions).map(mk_song).collect();
+        let preps: Vec<crate::cache::PreparedAudio> =
+            (0..=total_transitions).map(mk_prepared).collect();
+
+        let core = SanjeVibeCore::new_headless(tmp.path()).unwrap();
+        core.play_queue(songs.clone(), 0).await.unwrap();
+
+        let mut seen = vec!["nat_0".to_string()];
+        let mut prev_gen = core.coordinator.current_gen();
+
+        for i in 0..total_transitions {
+            let cur_id = format!("nat_{i}");
+            let next_id = format!("nat_{}", i + 1);
+            // Seed real decoded WAV for current & next track so no external network is touched.
+            core.audio.start_track_for_generation(
+                &preps[i],
+                0.0,
+                Some(crate::perf::CancelToken::new()),
+                prev_gen,
+            );
+            {
+                let mut q = core.queue.lock().await;
+                q.current_prepared = Some(preps[i].clone());
+                q.next_prepared = Some(preps[i + 1].clone());
+                q.is_loading = false;
+                q.last_error = None;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if core.audio.active_deck_timing().first_sample_ms.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                core.audio.active_deck_timing().first_sample_ms.is_some(),
+                "decoder must produce PCM for {cur_id}"
+            );
+
+            // Simulate natural EOF with ZERO UI/WebView consumer reading snapshots.
+            // Use duration <= 5.0 so headless mode (where no cpal callback advances
+            // deck_frames_consumed) exercises EngineTickEvent::Finished rather than
+            // the premature-EOF DecodeFailed guard.
+            core.audio.simulate_natural_end_for_test(&cur_id, 1.0);
+            let emitted = core.step_coarse_only().await;
+            let snap = emitted.unwrap_or(core.snapshot().await);
+
+            let actual_id = snap.track.as_ref().map(|t| t.id.as_str());
+            assert_eq!(
+                actual_id,
+                Some(next_id.as_str()),
+                "transition {i} must advance {cur_id} -> {next_id}"
+            );
+            assert!(
+                snap.generation > prev_gen,
+                "generation must strictly increase on transition {i}: prev={prev_gen} next={}",
+                snap.generation
+            );
+            assert!(
+                snap.error.is_none(),
+                "unexpected error on transition {i}: {:?}",
+                snap.error
+            );
+            prev_gen = snap.generation;
+            seen.push(next_id);
+        }
+
+        assert_eq!(seen.len(), total_transitions + 1);
+        let unique: std::collections::HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), total_transitions + 1, "no duplicate tracks");
+    }
 }

@@ -1121,6 +1121,23 @@ impl AudioEngine {
 
     /// 60 Hz step driver: arms beat-accurate AutoMix transitions, updates equal-power + bass-swap
     /// progress, eases tempo ratio back to 1.0, and surfaces track-swap / track-finished events.
+    #[cfg(test)]
+    pub(crate) fn simulate_natural_end_for_test(&self, song_id: &str, duration: f64) {
+        let mut inner = self.inner.lock().unwrap();
+        let active = inner.active;
+        inner.scheduled = None;
+        inner.transition = None;
+        inner.decks[active].song_id = Some(song_id.to_string());
+        inner.decks[active].duration_sec = duration;
+        inner.decks[active].base_frames_snapshot = self.atomics.deck_frames_consumed[active]
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.sample_rate as u64);
+        self.atomics.deck_open_failed[active].store(false, Ordering::Release);
+        self.atomics.deck_eof_reached[active].store(true, Ordering::Release);
+        self.atomics.deck_finished[active].store(true, Ordering::Release);
+        self.atomics.deck_playing[active].store(true, Ordering::Release);
+    }
+
     pub fn step(&self) -> Vec<EngineTickEvent> {
         let mut events = Vec::new();
         // Automatically recover audio output if the OS disconnected the active device
