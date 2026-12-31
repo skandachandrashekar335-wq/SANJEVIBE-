@@ -15,6 +15,30 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+// A route change can silence the platform callback without a CPAL error.
+// Count callback entry even during buffering so a network stall never resets
+// a healthy device. This state belongs to one output stream only.
+#[derive(Default)]
+struct OutputHeartbeat {
+    seen: AtomicBool,
+}
+
+impl OutputHeartbeat {
+    fn pulse(&self) {
+        self.seen.store(true, Ordering::Relaxed);
+    }
+
+    fn expired(&self, playing: bool, missed: &mut u8) -> bool {
+        let alive = self.seen.swap(false, Ordering::Relaxed);
+        if !playing || alive {
+            *missed = 0;
+        } else {
+            *missed = missed.saturating_add(1);
+        }
+        *missed >= 3
+    }
+}
+
 const RING_SECONDS: usize = 3;
 const RATE_EASE_SECONDS: f64 = 8.0;
 /// Continuous underrun-free audio progression required before reporting `stabilized_ms`.
@@ -234,6 +258,7 @@ impl AudioEngine {
         proc_slot: Arc<Mutex<Option<AudioCallbackProcessor>>>,
         atomics: Arc<SharedAtomics>,
         err_stop_tx: std::sync::mpsc::SyncSender<()>,
+        heartbeat: Arc<OutputHeartbeat>,
     ) -> Result<cpal::Stream, String> {
         let ch = (config.channels as usize).max(1);
         let err_fn = move |err: cpal::StreamError| {
@@ -254,6 +279,7 @@ impl AudioEngine {
                 .build_output_stream(
                     config,
                     move |data: &mut [f32], _| {
+                        heartbeat.pulse();
                         if let Ok(mut guard) = proc_slot.try_lock() {
                             if let Some(ref mut p) = *guard {
                                 p.process_block(data, ch);
@@ -270,6 +296,7 @@ impl AudioEngine {
                     .build_output_stream(
                         config,
                         move |data: &mut [i16], _| {
+                            heartbeat.pulse();
                             if scratch.len() < data.len() {
                                 scratch.resize(data.len(), 0.0);
                             }
@@ -299,6 +326,7 @@ impl AudioEngine {
                     .build_output_stream(
                         config,
                         move |data: &mut [u16], _| {
+                            heartbeat.pulse();
                             if scratch.len() < data.len() {
                                 scratch.resize(data.len(), 0.0);
                             }
@@ -364,6 +392,7 @@ impl AudioEngine {
                     let mut preferred_cfg: cpal::StreamConfig = default_cfg.into();
                     preferred_cfg.sample_rate = cpal::SampleRate(chosen_rate);
 
+                    let heartbeat = Arc::new(OutputHeartbeat::default());
                     let stream = match Self::build_typed_stream(
                         &device,
                         &preferred_cfg,
@@ -371,6 +400,7 @@ impl AudioEngine {
                         proc_slot_thread.clone(),
                         atomics.clone(),
                         err_stop_tx.clone(),
+                        heartbeat.clone(),
                     ) {
                         Ok(s) => s,
                         Err(err) => {
@@ -390,6 +420,7 @@ impl AudioEngine {
                                 proc_slot_thread.clone(),
                                 atomics.clone(),
                                 err_stop_tx.clone(),
+                                heartbeat.clone(),
                             ) {
                                 Ok(s) => s,
                                 Err(err2) => {
@@ -409,7 +440,18 @@ impl AudioEngine {
                         return;
                     }
                     atomics.host_running.store(true, Ordering::Release);
-                    let _ = stop_rx.recv();
+                    let mut missed = 0;
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        stop_rx.recv_timeout(Duration::from_secs(1))
+                    {
+                        let playing = atomics.deck_playing.iter().any(|p| p.load(Ordering::Relaxed));
+                        if heartbeat.expired(playing, &mut missed) {
+                            tracing::warn!(
+                                "cpal callback silent during playback, reopening default output"
+                            );
+                            break;
+                        }
+                    }
                     atomics.host_running.store(false, Ordering::Release);
                     drop(stream);
                 }));
@@ -1622,6 +1664,27 @@ impl Drop for AudioEngine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn silent_route_recovers_but_pause_and_buffering_do_not_recycle_output() {
+        let heartbeat = OutputHeartbeat::default();
+        let mut missed = 0;
+        for _ in 0..5 {
+            heartbeat.pulse();
+            assert!(!heartbeat.expired(true, &mut missed));
+        }
+        assert!(!heartbeat.expired(true, &mut missed));
+        assert!(!heartbeat.expired(true, &mut missed));
+        assert!(!heartbeat.expired(false, &mut missed));
+        assert_eq!(missed, 0);
+        assert!(!heartbeat.expired(true, &mut missed));
+        heartbeat.pulse();
+        assert!(!heartbeat.expired(true, &mut missed));
+        assert_eq!(missed, 0);
+        assert!(!heartbeat.expired(true, &mut missed));
+        assert!(!heartbeat.expired(true, &mut missed));
+        assert!(heartbeat.expired(true, &mut missed));
+    }
 
     fn mock_prepared(song_id: &str, duration: f64) -> PreparedAudio {
         PreparedAudio {
