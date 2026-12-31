@@ -27,9 +27,9 @@ adb "${adb_args[@]}" shell dumpsys media_session | grep -iA 8 sanjevibe | head -
 echo "=== WAKE LOCKS ==="
 adb "${adb_args[@]}" shell dumpsys power | grep -iE 'AudioMix|sanjevibe' | head -10 || true
 echo "=== CRASH BUFFER ==="
-adb "${adb_args[@]}" logcat -d -b crash | grep -i sanjevibe || echo "Zero crashes"
+adb "${adb_args[@]}" logcat -d -b crash | grep -i sanjevibe || echo "No matching crash lines, or crash log unavailable"
 echo "=== PLAYBACK TRACES (REDACTED) ==="
 adb "${adb_args[@]}" logcat -d -s 'SanjeVibe:*' \
-  | grep -E 'playback_trace|playback_first_callback|playback_stabilized|Deck [01] loading|WARN|ERROR|prewarm' \
+  | grep -E 'playback_natural_end|playback_handoff|playback_output_stalled|playback_trace|playback_first_callback|playback_stabilized|Deck [01] loading|WARN|ERROR|prewarm' \
   | sed -E 's/(token|cookie|auth|email|SID|SAPISID|visitorData)=[^ &;]+/\1=<REDACTED>/gi' \
   | tail -60 || true

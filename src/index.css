@@ -67,6 +67,18 @@
     cursor: pointer;
   }
 
+  input[type="range"].sv-slider.sv-mobile-seek {
+    display: block;
+    height: 44px;
+    margin: -12px 0;
+    touch-action: none;
+  }
+
+  input[type="range"].sv-slider.sv-mobile-seek::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+  }
+
   input[type="range"].sv-slider::-webkit-slider-thumb {
     -webkit-appearance: none;
     appearance: none;

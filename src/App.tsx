@@ -658,7 +658,32 @@ export default function App() {
         void refreshTasteSelection(false).then(() => refreshTasteSelection(true));
       }
     }
+    // A suspended WebView may miss events. Reconcile from real Rust position
+    // on resume and when playback advances without fresh telemetry.
+    let reconciling = false;
+    let lastPosition = -1;
+    let lastMotion = performance.now();
+    const observeMotion = subscribeTelemetry((event) => {
+      if (event.positionSec !== lastPosition) {
+        lastPosition = event.positionSec;
+        lastMotion = performance.now();
+      }
+    });
+    const reconcilePlayer = () => {
+      if (cancelled || reconciling || !isTauriRuntime() || isVinylMode) return;
+      reconciling = true;
+      void sanjeVibeApi.getPlaybackState()
+        .then((snap) => { if (!cancelled) applyPlaybackSnapshot(snap); })
+        .catch(() => {})
+        .finally(() => { reconciling = false; });
+    };
+    const positionWatch = window.setInterval(() => {
+      const pb = playbackRef.current;
+      if (!document.hidden && (pb.isPlaying || pb.isLoading || getLatestTelemetry().isPlaying)
+          && performance.now() - lastMotion > 1100) reconcilePlayer();
+    }, 750);
     const handleResumeReconcile = () => {
+      reconcilePlayer();
       if (!isTauriRuntime() || isVinylMode) return;
       const epoch = homeEpochRef.current;
       void refreshLibrary();
@@ -717,9 +742,6 @@ export default function App() {
         phase === "buffering" ||
         phase === "recovering";
       const isPlaying = !isBusy && (tel.generation >= (pb.generation ?? 0) ? tel.isPlaying : pb.isPlaying);
-      if (hasTrack && !isPlaying && (phase === "resolving" || phase === "connecting")) {
-        return;
-      }
       const posSec = Math.max(0, tel.generation >= (pb.generation ?? 0) ? tel.positionSec : pb.positionSec);
       const durSec = Math.max(
         0,
@@ -814,6 +836,8 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearInterval(positionWatch);
+      observeMotion();
       document.removeEventListener("visibilitychange", onVisibility);
       delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
         .__SANJEVIBE_ON_RESUME__;

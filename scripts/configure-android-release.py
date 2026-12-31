@@ -862,6 +862,23 @@ class SanjeVibeMediaService : Service() {{
   private var ducked = false
   private var noisyRegistered = false
   private var isForeground = false
+  private val timer = android.os.Handler(android.os.Looper.getMainLooper())
+  private var bridging = false
+  private val bridgeTimeout = Runnable {{
+    bridging = false
+    val current = SanjeVibeMediaBridge.lastState
+    if (isForeground && current?.isPlaying != true) {{
+      unregisterNoisy()
+      releaseWakeLock()
+      isForeground = false
+      stopForeground(STOP_FOREGROUND_DETACH)
+    }}
+  }}
+
+  private fun cancelBridge() {{
+    timer.removeCallbacks(bridgeTimeout)
+    bridging = false
+  }}
   private var lastArtUrl: String = ""
   private var lastArtBitmap: Bitmap? = null
 
@@ -900,7 +917,7 @@ class SanjeVibeMediaService : Service() {{
   private val noisyReceiver = object : BroadcastReceiver() {{
     override fun onReceive(context: Context?, intent: Intent?) {{
       if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {{
-        if (SanjeVibeMediaBridge.lastState?.isPlaying == true) {{
+        if (bridging || SanjeVibeMediaBridge.lastState?.isPlaying == true) {{
           SanjeVibeMediaBridge.dispatchAction(JSONObject().put("type", "pause"))
         }}
       }}
@@ -969,6 +986,7 @@ class SanjeVibeMediaService : Service() {{
 
   override fun onDestroy() {{
     isRunning = false
+    cancelBridge()
     scope.cancel()
     unregisterNoisy()
     releaseWakeLock()
@@ -999,9 +1017,19 @@ class SanjeVibeMediaService : Service() {{
       shutdownService()
       return
     }}
+    // Buffering between tracks is not a user pause. Keep an existing
+    // foreground service alive briefly, never start one from the background.
+    val handoff = isForeground && snap.isLoading && !snap.isPlaying
+    if (!handoff) cancelBridge()
+    if (handoff && !bridging) {{
+      bridging = true
+      timer.postDelayed(bridgeTimeout, 30000L)
+    }}
     if (snap.isPlaying) {{
       requestFocus()
       registerNoisy()
+      acquireWakeLock()
+    }} else if (handoff) {{
       acquireWakeLock()
     }} else {{
       unregisterNoisy()
@@ -1031,7 +1059,7 @@ class SanjeVibeMediaService : Service() {{
     updateMetadata(snap, if (snap.artworkUrl == lastArtUrl) lastArtBitmap else null)
 
     val notif = buildNotification(snap, if (snap.artworkUrl == lastArtUrl) lastArtBitmap else null)
-    if (snap.isPlaying) {{
+    if (snap.isPlaying || handoff) {{
       startForegroundCompat(notif)
     }} else if (isForeground) {{
       isForeground = false
@@ -1124,6 +1152,7 @@ class SanjeVibeMediaService : Service() {{
   }}
 
   private fun shutdownService() {{
+    cancelBridge()
     unregisterNoisy()
     releaseWakeLock()
     abandonFocus()
@@ -1393,6 +1422,10 @@ android {
         assert "PARTIAL_WAKE_LOCK" in svc_out
         assert "ACTION_AUDIO_BECOMING_NOISY" in svc_out
         assert "WAKELOCK_TIMEOUT_MS" in svc_out
+        assert "val handoff = isForeground && snap.isLoading && !snap.isPlaying" in svc_out
+        assert "if (snap.isPlaying || handoff)" in svc_out
+        assert "timer.postDelayed(bridgeTimeout, 30000L)" in svc_out
+        assert "timer.removeCallbacks(bridgeTimeout)" in svc_out
         assert (kt_dir / "SanjeVibeMediaBridge.kt").exists()
         assert (p / "app" / "src" / "main" / "res" / "drawable" / "ic_sv_media_notify.xml").exists()
         assert kt_out.count("import android.os.Bundle") == 1

@@ -1565,9 +1565,42 @@ pub fn run() {
             // Emits full `sanjevibe://playback-state` ONLY on coarse state changes and compact
             // ~120 B `sanjevibe://playback-telemetry` throttled by 80 ms wall-clock time during
             // active playback/mixing or Buffering/Connecting/Recovering.
+            // A locked Android WebView can stall event delivery. Never make
+            // end-of-track processing wait on UI IPC. Keep one pending value
+            // per stream so progress cannot overwrite track changes.
+            let (state_tx, mut states) = tokio::sync::watch::channel(None::<PlaybackStateEvent>);
+            let (progress_tx, mut progress) =
+                tokio::sync::watch::channel(None::<sanjevibe_core::models::PlaybackTelemetryEvent>);
+            let ui = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        result = states.changed() => {
+                            if result.is_err() { break; }
+                            let snap = states.borrow_and_update().clone();
+                            if let Some(snap) = snap {
+                                let app = ui.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+                                    media_controls::sync_snapshot(&app, &snap, false);
+                                }).await;
+                            }
+                        }
+                        result = progress.changed() => {
+                            if result.is_err() { break; }
+                            let tel = progress.borrow_and_update().clone();
+                            if let Some(tel) = tel {
+                                let app = ui.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = app.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                                }).await;
+                            }
+                        }
+                    }
+                }
+            });
             let tick_core = core.clone();
             let tick_notify = core.tick_notify();
-            let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_telemetry_at: Option<std::time::Instant> = None;
                 loop {
@@ -1600,8 +1633,7 @@ pub fn run() {
                         }
                     }
                     if let Some(snap) = tick_core.step_coarse_only().await {
-                        let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
-                        media_controls::sync_snapshot(&app_handle, &snap, false);
+                        state_tx.send_replace(Some(snap));
                     } else {
                         let now_phase = tick_core.coordinator.phase();
                         let now_active =
@@ -1618,7 +1650,7 @@ pub fn run() {
                         {
                             last_telemetry_at = Some(std::time::Instant::now());
                             let tel = tick_core.telemetry_snapshot().await;
-                            let _ = app_handle.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                            progress_tx.send_replace(Some(tel));
                         }
                     }
                 }

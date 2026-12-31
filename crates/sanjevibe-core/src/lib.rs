@@ -2367,7 +2367,18 @@ impl SanjeVibeCore {
                 }
                 EngineTickEvent::Finished => {
                     if self.coordinator.is_current(cur_gen) {
-                        let _ = self.next_track_natural().await;
+                        tracing::info!("playback_natural_end gen={cur_gen}");
+                        match self.next_track_natural().await {
+                            Ok(snap) => tracing::info!(
+                                "playback_handoff gen={} next_gen={} loading={} finding={} failed={}",
+                                cur_gen,
+                                snap.generation,
+                                snap.is_loading,
+                                snap.autoplay_finding,
+                                snap.error.is_some()
+                            ),
+                            Err(_) => tracing::warn!("playback_handoff_failed gen={cur_gen}"),
+                        }
                     }
                 }
                 EngineTickEvent::OutputStalled { song_id } => {
