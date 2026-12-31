@@ -2128,13 +2128,31 @@ mod tests {
         };
 
         let (engine, mut proc) = AudioEngine::new_with_callback_harness();
-        let mut buf = vec![0.0f32; 512 * 2];
+        // Run the production callback on its own dedicated thread with host_running=true
+        // so wait_for_flush_ack handshakes match real CoreAudio/AAudio concurrency.
+        engine.atomics.host_running.store(true, Ordering::Release);
+        let cb_stop = Arc::new(AtomicBool::new(false));
+        let cb_peak_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cb_stop_t = cb_stop.clone();
+        let cb_peak_t = cb_peak_bits.clone();
+        let cb_thread = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 256 * 2];
+            while !cb_stop_t.load(Ordering::Relaxed) {
+                proc.process_block(&mut buf, 2);
+                let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                if peak > f32::from_bits(cb_peak_t.load(Ordering::Relaxed)) {
+                    cb_peak_t.store(peak.to_bits(), Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
         let mut finished_count = 0usize;
         let mut swapped_count = 0usize;
         let mut first_cb_latencies = Vec::with_capacity(100);
 
         let total = 100usize;
         for i in 0..total {
+            cb_peak_bits.store(0, Ordering::Relaxed);
             let cur = mk(i);
             let gen = (i + 1) as u64;
             let prev_swapped = i > 0 && (i - 1).is_multiple_of(2);
@@ -2167,8 +2185,7 @@ mod tests {
             let mut saw_pcm = false;
             let mut advanced = false;
             while Instant::now() < deadline {
-                proc.process_block(&mut buf, 2);
-                let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let peak = f32::from_bits(cb_peak_bits.load(Ordering::Relaxed));
                 if peak > 0.01 && !saw_pcm {
                     saw_pcm = true;
                     if let Some(cb) = engine.active_deck_timing().first_output_callback_ms {
@@ -2183,6 +2200,8 @@ mod tests {
                             | EngineTickEvent::OutputStalled { .. }
                     )
                 }) {
+                    cb_stop.store(true, Ordering::Relaxed);
+                    let _ = cb_thread.join();
                     panic!("unexpected failure on track {i}: {events:?}");
                 }
                 for ev in events {
@@ -2205,15 +2224,18 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert!(
-                saw_pcm,
-                "track {i} must emit real non-zero PCM via process_block"
-            );
-            assert!(
-                advanced,
-                "track {i} must naturally reach EOF and advance (scheduled={use_scheduled})"
-            );
+            if !saw_pcm || !advanced {
+                cb_stop.store(true, Ordering::Relaxed);
+                let _ = cb_thread.join();
+                panic!(
+                    "track {i} failed: saw_pcm={saw_pcm} advanced={advanced} scheduled={use_scheduled}"
+                );
+            }
         }
+
+        cb_stop.store(true, Ordering::Relaxed);
+        let _ = cb_thread.join();
+        engine.atomics.host_running.store(false, Ordering::Release);
 
         assert_eq!(finished_count + swapped_count, total);
         assert!(swapped_count > 0 && finished_count > 0);
