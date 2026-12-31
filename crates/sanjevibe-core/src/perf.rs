@@ -363,6 +363,15 @@ impl PlaybackMetrics {
         if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
             if t.first_output_callback_ms.is_none() {
                 t.first_output_callback_ms = Some(ms);
+                tracing::info!(
+                    "playback_first_callback gen={} req={} dec_open_ms={:.2} first_pcm_ms={:.2} first_cb_ms={:.2} total_prep_ms={:.2}",
+                    t.generation,
+                    t.request_id,
+                    t.decoder_open_ms,
+                    t.first_sample_ms,
+                    ms,
+                    t.total_ms
+                );
             }
         }
     }
@@ -421,6 +430,15 @@ impl PlaybackMetrics {
         if let Some(t) = q.iter_mut().rev().find(|t| t.generation == generation) {
             if t.stabilized_ms.is_none() {
                 t.stabilized_ms = Some(ms);
+                tracing::info!(
+                    "playback_stabilized gen={} req={} dec_open_ms={:.2} first_pcm_ms={:.2} first_cb_ms={:.2} stabilized_ms={:.2}",
+                    t.generation,
+                    t.request_id,
+                    t.decoder_open_ms,
+                    t.first_sample_ms,
+                    t.first_output_callback_ms.unwrap_or(-1.0),
+                    ms
+                );
             }
         }
     }

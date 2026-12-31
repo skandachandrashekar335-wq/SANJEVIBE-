@@ -55,10 +55,13 @@ pub fn spawn_deck_decoder(
 }
 
 struct ActiveStream {
+    path: PathBuf,
+    progressive: Option<Arc<ProgressiveBuffer>>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
     src_rate: f64,
+    seekable: bool,
     sample_buf: Option<SampleBuffer<f32>>,
     _worker: Option<crate::perf::PlaybackWorker>,
 }
@@ -344,6 +347,24 @@ fn decoder_loop(
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if let Some(ref mut stream) = active {
                         let secs = start_sec.max(0.0);
+                        // Reopen seekably if this stream started in fast non-seekable progressive mode
+                        // so Symphonia's `isomp4` can seek accurately without stalling initial startup.
+                        if !stream.seekable {
+                            let path = stream.path.clone();
+                            let prog = stream.progressive.clone();
+                            match open_stream_with_seekable(&path, prog, secs, true) {
+                                Ok(mut reopened) => {
+                                    reopened._worker = stream._worker.take();
+                                    *stream = reopened;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Deck {deck_idx} seekable reopen to {secs:.2}s failed: {err}"
+                                    );
+                                }
+                            }
+                        }
                         let whole = secs.trunc() as u64;
                         let frac = secs.fract();
                         if let Err(err) = stream.format.seek(
@@ -513,10 +534,27 @@ fn open_stream(
     progressive: Option<Arc<ProgressiveBuffer>>,
     start_sec: f64,
 ) -> std::result::Result<ActiveStream, String> {
-    let mss = if let Some(pb) = progressive {
-        let reader = pb.open_reader().map_err(|e| e.to_string())?;
+    open_stream_with_seekable(path, progressive, start_sec, start_sec > 0.01)
+}
+
+fn open_stream_with_seekable(
+    path: &PathBuf,
+    progressive: Option<Arc<ProgressiveBuffer>>,
+    start_sec: f64,
+    force_seekable: bool,
+) -> std::result::Result<ActiveStream, String> {
+    let seekable;
+    let mss = if let Some(ref pb) = progressive {
+        let reader = if force_seekable || pb.is_complete() {
+            seekable = true;
+            pb.open_seekable_reader().map_err(|e| e.to_string())?
+        } else {
+            seekable = false;
+            pb.open_reader().map_err(|e| e.to_string())?
+        };
         MediaSourceStream::new(Box::new(reader), Default::default())
     } else {
+        seekable = true;
         let file = File::open(path).map_err(|e| e.to_string())?;
         MediaSourceStream::new(Box::new(file), Default::default())
     };
@@ -558,10 +596,13 @@ fn open_stream(
     }
 
     Ok(ActiveStream {
+        path: path.clone(),
+        progressive,
         format,
         decoder,
         track_id,
         src_rate,
+        seekable,
         sample_buf: None,
         _worker: None,
     })
