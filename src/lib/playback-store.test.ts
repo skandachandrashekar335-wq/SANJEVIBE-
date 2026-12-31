@@ -97,8 +97,21 @@ test("resetPlaybackTelemetry clears stale values and sets duration/phase", () =>
   assert.equal(snap.isMixing, false);
   assert.equal(snap.bufferRatio, 0);
   assert.equal(snap.phase, "resolving");
-  assert.equal(snap.seq, 0);
+  assert.equal(snap.seq, 7);
   assert.equal(snap.generation, 3);
+
+  // Older same-gen telemetry tick must be rejected after reset without generation.
+  publishPlaybackTelemetry(
+    makeEvent({
+      coreEpoch: "epoch-reset",
+      generation: 3,
+      seq: 2,
+      positionSec: 88,
+      isPlaying: true,
+      phase: "playing",
+    })
+  );
+  assert.equal(getPlaybackTelemetry().positionSec, 0);
 
   resetPlaybackTelemetry(150, "buffering", 4);
   const withGen = getPlaybackTelemetry();
@@ -378,4 +391,14 @@ test("deriveTransportUiState applies unified duration fallback and freshness", (
   // isCoarsePlaybackChanged ignores pure seq ticks so root App does not re-render.
   const base = makePlayback({ generation: 2, seq: 1 });
   assert.equal(isCoarsePlaybackChanged(base, { ...base, seq: 2 }), false);
+
+  // Stale same-gen telemetry (telSeq < pbSeq) must never override newer playback snapshot.
+  const staleSameGen = deriveTransportUiState(
+    makePlayback({ generation: 2, seq: 10, durationSec: 200, positionSec: 50, bufferRatio: 0.9, isPlaying: true, phase: "playing" }),
+    makeEvent({ generation: 2, seq: 3, durationSec: 120, positionSec: 10, bufferRatio: 0.1, isPlaying: false, phase: "paused" })
+  );
+  assert.equal(staleSameGen.positionSec, 50);
+  assert.equal(staleSameGen.durationSec, 200);
+  assert.equal(staleSameGen.bufferRatio, 0.9);
+  assert.equal(staleSameGen.displayPlaying, true);
 });

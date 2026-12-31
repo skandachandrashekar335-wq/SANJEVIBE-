@@ -56,7 +56,8 @@ export function deriveTransportUiState(
   const telGen = telemetry.generation ?? 0;
   const pbSeq = playback.seq ?? 0;
   const telSeq = telemetry.seq ?? 0;
-  const telStaleGen = telGen < pbGen;
+  const telStaleGen =
+    telGen < pbGen || (telGen === pbGen && telSeq < pbSeq);
   const telemetryIsFresher =
     telGen > pbGen || (telGen === pbGen && telSeq > pbSeq);
 

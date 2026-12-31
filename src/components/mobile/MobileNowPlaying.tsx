@@ -85,6 +85,7 @@ export function MobileNowPlaying({
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
   const seekDragRef = useRef<number | null>(null);
   const pointer = useRef<number | null>(null);
+  const suppressNextChange = useRef(false);
   const lastTapRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
 
   const runDeduped = useCallback((key: string, fn: () => void) => {
@@ -129,7 +130,7 @@ export function MobileNowPlaying({
   }, [onSeek]);
 
   const dur = ui.durationSec;
-  const pos = seekDrag !== null ? Math.min(Math.max(1, dur), seekDrag) : ui.positionSec;
+  const pos = seekDrag !== null ? Math.min(dur > 0 ? dur : 0, Math.max(0, seekDrag)) : ui.positionSec;
   const previewSeek = (el: HTMLInputElement, clientX: number) => {
     const rect = el.getBoundingClientRect();
     if (!rect.width) return;
@@ -374,15 +375,22 @@ export function MobileNowPlaying({
           onPointerUp={(e) => {
             if (pointer.current !== e.pointerId) return;
             previewSeek(e.currentTarget, e.clientX);
-            pointer.current = null;
+            suppressNextChange.current = true;
             commitSeek();
+            pointer.current = null;
           }}
           onPointerCancel={cancelSeek}
           onLostPointerCapture={(e) => {
             if (pointer.current === e.pointerId) cancelSeek();
           }}
           onChange={(e) => {
-            if (pointer.current === null) onSeek(Number(e.currentTarget.value));
+            if (suppressNextChange.current) {
+              suppressNextChange.current = false;
+              return;
+            }
+            if (pointer.current === null && seekDragRef.current === null) {
+              onSeek(Number(e.currentTarget.value));
+            }
           }}
           onBlur={cancelSeek}
           className="sv-slider sv-mobile-seek w-full"

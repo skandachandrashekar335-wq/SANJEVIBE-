@@ -132,9 +132,10 @@ export function resetPlaybackTelemetry(
   phase: PlaybackPhase = "resolving",
   generation?: number
 ): void {
+  const nextGen = generation ?? latest.generation;
   const next: PlaybackTelemetry = {
-    generation: generation ?? latest.generation,
-    seq: 0,
+    generation: nextGen,
+    seq: generation === undefined || generation === latest.generation ? latest.seq : 0,
     coreEpoch: latest.coreEpoch,
     positionSec: 0,
     durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0,
