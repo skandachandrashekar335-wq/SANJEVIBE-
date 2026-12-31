@@ -166,14 +166,20 @@ impl AudioEngine {
     /// Initializes the two-deck engine. If no hardware audio output device is available
     /// (e.g., headless CI), gracefully falls back to headless processor mode.
     pub fn new() -> Self {
-        Self::with_hardware(true)
+        Self::with_hardware(true).0
     }
 
     pub fn new_headless() -> Self {
-        Self::with_hardware(false)
+        Self::with_hardware(false).0
     }
 
-    fn with_hardware(open_device: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_with_callback_harness() -> (Self, AudioCallbackProcessor) {
+        let (engine, proc_opt) = Self::with_hardware(false);
+        (engine, proc_opt.expect("headless harness processor"))
+    }
+
+    fn with_hardware(open_device: bool) -> (Self, Option<AudioCallbackProcessor>) {
         let chosen_rate = 48_000u32;
 
         let cap_samples = chosen_rate as usize * 2 * RING_SECONDS;
@@ -215,40 +221,43 @@ impl AudioEngine {
             }
         }
 
-        Self {
-            hardware_output: open_device,
-            sample_rate: chosen_rate,
-            atomics,
-            decoder_txs: [tx0, tx1],
-            inner: Mutex::new(EngineInner {
-                active: 0,
-                decks: [DeckMeta::default(), DeckMeta::default()],
-                scheduled: None,
-                transition: None,
-                rate_ease: None,
-                paused_at: None,
-                automix_enabled: true,
-                mixer_config: MixerConfig::default(),
-                engineer_params: EngineerParams::default(),
-                dj_controls: DjDeckControls::default(),
-                active_preset_id: None,
-                previous_normal_profile: None,
-                epochs: [0, 0],
-                deck_cancels: [None, None],
-                stabilize_window_start_ns: [None, None],
-                stabilize_window_frames: [0, 0],
-                window_base_frames: [0, 0],
-                last_progress_ns: [0, 0],
-                output_watch: [None, None],
-                stabilize_window_underruns: [0, 0],
-                stabilized_ms_recorded: [None, None],
-            }),
-            pending_host,
-            host_starting,
-            host_shutting_down,
-            host_last_attempt: Mutex::new(None),
-            host_shutdown: Mutex::new(host_shutdown),
-        }
+        (
+            Self {
+                hardware_output: open_device,
+                sample_rate: chosen_rate,
+                atomics,
+                decoder_txs: [tx0, tx1],
+                inner: Mutex::new(EngineInner {
+                    active: 0,
+                    decks: [DeckMeta::default(), DeckMeta::default()],
+                    scheduled: None,
+                    transition: None,
+                    rate_ease: None,
+                    paused_at: None,
+                    automix_enabled: true,
+                    mixer_config: MixerConfig::default(),
+                    engineer_params: EngineerParams::default(),
+                    dj_controls: DjDeckControls::default(),
+                    active_preset_id: None,
+                    previous_normal_profile: None,
+                    epochs: [0, 0],
+                    deck_cancels: [None, None],
+                    stabilize_window_start_ns: [None, None],
+                    stabilize_window_frames: [0, 0],
+                    window_base_frames: [0, 0],
+                    last_progress_ns: [0, 0],
+                    output_watch: [None, None],
+                    stabilize_window_underruns: [0, 0],
+                    stabilized_ms_recorded: [None, None],
+                }),
+                pending_host,
+                host_starting,
+                host_shutting_down,
+                host_last_attempt: Mutex::new(None),
+                host_shutdown: Mutex::new(host_shutdown),
+            },
+            processor,
+        )
     }
 
     fn build_typed_stream(
@@ -1301,7 +1310,9 @@ impl AudioEngine {
             let base = inner.decks[active].base_frames_snapshot;
             let decoded_frames = consumed.saturating_sub(base);
             let dur_a = inner.decks[active].duration_sec;
-            if decoded_frames < (self.sample_rate as u64 / 4) && dur_a > 5.0 {
+            let seg_start = inner.decks[active].segment_start_sec;
+            let near_eof_seek = seg_start > 0.5 && dur_a > 5.0 && (dur_a - seg_start) < 5.0;
+            if decoded_frames < (self.sample_rate as u64 / 4) && dur_a > 5.0 && !near_eof_seek {
                 if let Some(song_id) = inner.decks[active].song_id.clone() {
                     tracing::warn!(
                         "Deck {active} finished prematurely for song={song_id} (decoded_frames={decoded_frames}, dur={dur_a:.1}s)"
@@ -1310,10 +1321,29 @@ impl AudioEngine {
                     return events;
                 }
             }
-            if inner.scheduled.is_none() {
-                events.push(EngineTickEvent::Finished);
+            if let Some(sched) = inner.scheduled.take() {
+                // Active deck hit genuine EOF before metadata mix_start_a / dur_a; hand over
+                // immediately instead of dropping Finished and stalling silently.
+                self.load_and_play_locked(
+                    &mut inner,
+                    incoming,
+                    &sched.track,
+                    sched.plan.start_b,
+                    true,
+                    sched.plan.rate_b,
+                );
+                self.stop_deck_locked(&mut inner, active);
+                inner.active = incoming;
+                self.atomics
+                    .active_deck
+                    .store(incoming as u8, Ordering::Release);
+                events.push(EngineTickEvent::Swapped {
+                    new_song_id: sched.track.song_id,
+                });
                 return events;
             }
+            events.push(EngineTickEvent::Finished);
+            return events;
         }
 
         // 2. Arm scheduled blend when outgoing deck reaches `mix_start_a`
@@ -2041,5 +2071,182 @@ mod tests {
         // A duplicate error event (like Android emitting DeviceNotAvailable twice) must never block.
         assert!(tx.try_send(()).is_err());
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_ok());
+    }
+
+    fn build_tone_wav(sr: u32, frames: u32, freq_hz: f32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let data_len = frames * channels as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.4;
+            let pcm = (sample * 32767.0) as i16;
+            wav.extend_from_slice(&pcm.to_le_bytes());
+            wav.extend_from_slice(&pcm.to_le_bytes());
+        }
+        wav
+    }
+
+    #[test]
+    fn real_pcm_callback_drains_100_consecutive_natural_eof_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_48 = dir.path().join("tone_48k.wav");
+        let wav_44 = dir.path().join("tone_44k.wav");
+        // Short 60ms real stereo PCM sine tones (audible non-zero samples).
+        std::fs::write(&wav_48, build_tone_wav(48_000, 2_880, 440.0)).unwrap();
+        std::fs::write(&wav_44, build_tone_wav(44_100, 2_646, 554.37)).unwrap();
+
+        let mk = |idx: usize| -> PreparedAudio {
+            let is_48 = idx.is_multiple_of(2);
+            let path = if is_48 { &wav_48 } else { &wav_44 };
+            PreparedAudio {
+                song_id: format!("e2e_{idx}"),
+                audio_path: path.clone(),
+                progressive: None,
+                analysis: TrackAnalysis {
+                    duration: 0.06,
+                    bpm: 120.0,
+                    beat_offset: 0.0,
+                    confidence: 0.9,
+                    leading_silence: 0.0,
+                    audio_end: 0.06,
+                    loudness_dbfs: Some(-10.0),
+                },
+            }
+        };
+
+        let (engine, mut proc) = AudioEngine::new_with_callback_harness();
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut finished_count = 0usize;
+        let mut swapped_count = 0usize;
+        let mut first_cb_latencies = Vec::with_capacity(100);
+
+        let total = 100usize;
+        for i in 0..total {
+            let cur = mk(i);
+            let gen = (i + 1) as u64;
+            let prev_swapped = i > 0 && (i - 1).is_multiple_of(2);
+            if !prev_swapped {
+                engine.start_track_for_generation(
+                    &cur,
+                    0.0,
+                    Some(crate::perf::CancelToken::new()),
+                    gen,
+                );
+            }
+            let use_scheduled = i.is_multiple_of(2) && i + 1 < total;
+            if use_scheduled {
+                // Intentionally set mix_start_a beyond actual audio EOF to prove
+                // early-EOF scheduled handover never stalls silently.
+                let next = mk(i + 1);
+                engine.schedule_next(
+                    &next,
+                    TransitionPlan {
+                        mix_start_a: 10.0,
+                        overlap: 0.0,
+                        start_b: 0.0,
+                        rate_b: 1.0,
+                        beat_matched: false,
+                    },
+                );
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_pcm = false;
+            let mut advanced = false;
+            while Instant::now() < deadline {
+                proc.process_block(&mut buf, 2);
+                let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                if peak > 0.01 && !saw_pcm {
+                    saw_pcm = true;
+                    if let Some(cb) = engine.active_deck_timing().first_output_callback_ms {
+                        first_cb_latencies.push(cb);
+                    }
+                }
+                let events = engine.step();
+                if events.iter().any(|e| {
+                    matches!(
+                        e,
+                        EngineTickEvent::DecodeFailed { .. }
+                            | EngineTickEvent::OutputStalled { .. }
+                    )
+                }) {
+                    panic!("unexpected failure on track {i}: {events:?}");
+                }
+                for ev in events {
+                    match ev {
+                        EngineTickEvent::Finished => {
+                            assert!(!use_scheduled, "scheduled track {i} must swap, not drop");
+                            finished_count += 1;
+                            advanced = true;
+                        }
+                        EngineTickEvent::Swapped { new_song_id } => {
+                            assert_eq!(new_song_id, format!("e2e_{}", i + 1));
+                            swapped_count += 1;
+                            advanced = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if advanced {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                saw_pcm,
+                "track {i} must emit real non-zero PCM via process_block"
+            );
+            assert!(
+                advanced,
+                "track {i} must naturally reach EOF and advance (scheduled={use_scheduled})"
+            );
+        }
+
+        assert_eq!(finished_count + swapped_count, total);
+        assert!(swapped_count > 0 && finished_count > 0);
+        assert!(
+            !first_cb_latencies.is_empty(),
+            "production callback must record real first_output_callback_ms"
+        );
+        first_cb_latencies.sort_by(|a, b| a.total_cmp(b));
+        let n = first_cb_latencies.len();
+        let p50 = first_cb_latencies[n / 2];
+        let p95 = first_cb_latencies[((n - 1) * 95) / 100];
+        let max = first_cb_latencies[n - 1];
+        eprintln!(
+            "real_pcm_100: finished={finished_count} swapped={swapped_count} cb_n={n} p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn seek_near_eof_emits_finished_not_decode_failed() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "seek_eof", 180.0, true);
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.decks[0].segment_start_sec = 179.0;
+        }
+        engine.atomics.deck_eof_reached[0].store(true, Ordering::Release);
+        engine.atomics.deck_finished[0].store(true, Ordering::Release);
+        let events = engine.step();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(events[0], EngineTickEvent::Finished),
+            "got {events:?}"
+        );
     }
 }

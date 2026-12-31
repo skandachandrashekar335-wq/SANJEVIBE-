@@ -513,6 +513,13 @@ fn decoder_loop(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if active_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                    || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != current_epoch
+                {
+                    active = None;
+                    active_cancel = None;
+                    continue;
+                }
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 active = None;
             }

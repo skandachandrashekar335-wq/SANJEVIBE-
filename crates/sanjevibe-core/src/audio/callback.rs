@@ -417,6 +417,7 @@ impl AudioCallbackProcessor {
         }
 
         // 1. Wait-free ring buffer drain if controller requested a flush (seek/stop)
+        let active_for_flush = (self.atomics.active_deck.load(Ordering::Relaxed) as usize) & 1;
         for idx in 0..2 {
             let target_epoch = self.atomics.deck_flush_epoch[idx].load(Ordering::Acquire);
             if target_epoch != self.local_flush_epoch[idx] {
@@ -427,7 +428,9 @@ impl AudioCallbackProcessor {
                 self.local_flush_epoch[idx] = target_epoch;
                 self.in_underrun[idx] = false;
                 self.atomics.deck_flushed_ack[idx].store(target_epoch, Ordering::Release);
-                self.automix.reset();
+                if idx == active_for_flush {
+                    self.automix.reset();
+                }
             }
         }
 
