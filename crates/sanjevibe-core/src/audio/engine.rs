@@ -1061,6 +1061,16 @@ impl AudioEngine {
                 Some((last, since)) if frames == last => {
                     if now.saturating_duration_since(since) >= Duration::from_secs(12) {
                         if let Some(song_id) = inner.decks[active].song_id.clone() {
+                            tracing::warn!(
+                                "playback_output_stalled gen={} epoch={} frames={} first_pcm={} eof={} underruns={} idle_ms={}",
+                                self.atomics.deck_generation[active].load(Ordering::Acquire),
+                                inner.epochs[active],
+                                frames,
+                                self.atomics.deck_has_first_frame[active].load(Ordering::Acquire),
+                                self.atomics.deck_eof_reached[active].load(Ordering::Acquire),
+                                self.atomics.underrun_count.load(Ordering::Relaxed),
+                                now.saturating_duration_since(since).as_millis()
+                            );
                             self.stop_deck_locked(&mut inner, active);
                             inner.scheduled = None;
                             events.push(EngineTickEvent::OutputStalled { song_id });

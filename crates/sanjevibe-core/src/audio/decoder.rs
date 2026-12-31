@@ -242,6 +242,9 @@ fn decoder_loop(
 ) {
     let mut active: Option<ActiveStream> = None;
     let mut active_cancel: Option<CancelToken> = None;
+    // A seek may supersede Load during open, or arrive after decoder EOF
+    // while the device is still draining buffered audio.
+    let mut source = None;
     let mut pending_cmd: Option<DecoderCmd> = None;
     let mut processor = ResamplerAndTimeStretch::new(target_sample_rate as f64);
     let mut current_epoch: u64 = 0;
@@ -266,6 +269,7 @@ fn decoder_loop(
                     current_epoch = epoch;
                     active = None;
                     active_cancel = None;
+                    source = None;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
@@ -285,6 +289,7 @@ fn decoder_loop(
                     epoch,
                 } => {
                     current_epoch = epoch;
+                    source = Some((path.clone(), progressive.clone(), cancel.clone()));
                     active_cancel = cancel.clone();
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
@@ -338,6 +343,23 @@ fn decoder_loop(
                     continue;
                 }
                 DecoderCmd::Seek { start_sec, epoch } => {
+                    if atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch {
+                        continue;
+                    }
+                    if active.is_none() {
+                        if let Some((path, progressive, cancel)) = source.clone() {
+                            let worker = cancel.as_ref().and_then(CancelToken::register_worker);
+                            pending_cmd = Some(DecoderCmd::Load {
+                                path,
+                                progressive,
+                                cancel,
+                                worker,
+                                start_sec,
+                                epoch,
+                            });
+                        }
+                        continue;
+                    }
                     current_epoch = epoch;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
@@ -606,4 +628,57 @@ fn open_stream_with_seekable(
         sample_buf: None,
         _worker: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::traits::Split;
+
+    #[test]
+    fn seek_superseding_load_reopens_source_and_produces_pcm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("seek.wav");
+        // Mono PCM16, 44100 Hz, one second of silence.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(88236u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend(88200u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(88200u32.to_le_bytes());
+        wav.resize(88244, 0);
+        std::fs::write(&path, wav).unwrap();
+
+        let state = SharedAtomics::new(44100);
+        state.deck_flush_epoch[0].store(2, Ordering::Release);
+        let (prod, cons) = ringbuf::HeapRb::<f32>::new(65536).split();
+        let tx = spawn_deck_decoder(0, prod, state.clone(), 44100);
+        tx.send(DecoderCmd::Load {
+            path,
+            progressive: None,
+            cancel: None,
+            worker: None,
+            start_sec: 0.0,
+            epoch: 1,
+        })
+        .unwrap();
+        tx.send(DecoderCmd::Seek {
+            start_sec: 0.5,
+            epoch: 2,
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cons.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(DecoderCmd::Shutdown).unwrap();
+        assert!(!cons.is_empty(), "seek left the decoder idle");
+        assert!(!state.deck_open_failed[0].load(Ordering::Acquire));
+    }
 }
