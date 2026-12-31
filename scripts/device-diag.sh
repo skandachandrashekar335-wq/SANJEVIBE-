@@ -29,7 +29,17 @@ adb "${adb_args[@]}" shell dumpsys power | grep -iE 'AudioMix|sanjevibe' | head 
 echo "=== CRASH BUFFER ==="
 adb "${adb_args[@]}" logcat -d -b crash | grep -i sanjevibe || echo "No matching crash lines, or crash log unavailable"
 echo "=== PLAYBACK TRACES (REDACTED) ==="
-adb "${adb_args[@]}" logcat -d -s 'SanjeVibe:*' \
-  | grep -E 'playback_natural_end|playback_handoff|playback_output_stalled|playback_trace|playback_first_callback|playback_stabilized|Deck [01] loading|WARN|ERROR|prewarm' \
-  | sed -E 's/(token|cookie|auth|email|SID|SAPISID|visitorData)=[^ &;]+/\1=<REDACTED>/gi' \
-  | tail -60 || true
+TRACES=$(adb "${adb_args[@]}" logcat -d -s 'SanjeVibe:*' \
+  | grep -E 'playback_natural_end|playback_handoff|playback_output_stalled|playback_trace|playback_first_callback|playback_stabilized|cpal.*(error|recover|silent)|AudioFocus|AUDIO_BECOMING_NOISY|Initialized native Android MediaSession|Deck [01] loading|WARN|ERROR|prewarm' \
+  | sed -E 's/(token|cookie|auth|email|SID|SAPISID|visitorData)=[^ &;]+/\1=<REDACTED>/gi' || true)
+printf '%s\n' "$TRACES" | tail -60
+echo "=== EVENT COUNTS ==="
+printf 'selections=%s natural_end=%s handoffs=%s handoff_failed=%s first_cb=%s stabilized=%s stalled=%s recovery=%s\n' \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_trace ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_natural_end ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_handoff ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_handoff_failed ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_first_callback ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_stabilized ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -c 'playback_output_stalled ' || true)" \
+  "$(printf '%s\n' "$TRACES" | grep -cE 'cpal.*(recover|silent|opening)' || true)"
