@@ -522,8 +522,8 @@ async fn play_song(
     song: Song,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.play_song(song).await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -539,8 +539,8 @@ async fn play_queue(
         .play_queue(songs, start_index)
         .await
         .map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -551,8 +551,8 @@ async fn toggle_play_pause(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.toggle_play_pause().await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -564,8 +564,8 @@ async fn set_playing(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.set_playing(playing).await.map_err(map_err)?;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -576,8 +576,8 @@ async fn stop_playback(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.stop_playback().await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -589,8 +589,8 @@ async fn seek_to(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.seek(seconds).await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -600,8 +600,8 @@ async fn next_track(
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.next_track().await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -611,8 +611,8 @@ async fn previous_track(
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.previous_track().await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 

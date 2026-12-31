@@ -402,6 +402,7 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 "    super.onWebViewCreate(webView)\n"
                 "    migrateLegacyPlaintextSession()\n"
                 "    svWebView = webView\n"
+                "    SanjeVibeMediaBridge.setContext(applicationContext)\n"
                 "    SanjeVibeMediaBridge.attach(webView)\n"
                 '    webView.addJavascriptInterface(NativeAuthBridge(), "SanjeVibeAndroidAuth")\n'
                 '    webView.addJavascriptInterface(NativeMediaBridge(), "SanjeVibeAndroidMedia")\n'
@@ -469,25 +470,15 @@ def patch_themes_and_activity(android_dir: pathlib.Path) -> None:
                 '        val positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L)\n'
                 '        val durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L)\n'
                 '        val generation = obj.optLong("generation", 0L).coerceAtLeast(0L)\n'
-                "        val snap = MediaPlaybackSnapshot(trackId, title, artist, artworkUrl, isPlaying, isLoading, hasTrack, positionMs, durationMs, generation)\n"
-                "        SanjeVibeMediaBridge.lastState = snap\n"
                 "        if (isPlaying) {\n"
                 "          SanjeVibeMediaBridge.requestNotificationPermissionIfNeeded(this@MainActivity)\n"
                 "        }\n"
-                "        val intent = android.content.Intent(this@MainActivity, SanjeVibeMediaService::class.java).apply {\n"
-                "          action = SanjeVibeMediaService.ACTION_UPDATE\n"
-                "        }\n"
-                "        if (isPlaying && !SanjeVibeMediaService.isRunning) {\n"
-                "          try {\n"
-                "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
-                "              this@MainActivity.startForegroundService(intent)\n"
-                "            } else {\n"
-                "              this@MainActivity.startService(intent)\n"
-                "            }\n"
-                "          } catch (_: Exception) {}\n"
-                "        } else if (SanjeVibeMediaService.isRunning) {\n"
-                "          try { this@MainActivity.startService(intent) } catch (_: Exception) {}\n"
-                "        }\n"
+                "        SanjeVibeMediaBridge.applyFromNative(\n"
+                "          trackId, title, artist, artworkUrl,\n"
+                "          isPlaying, isLoading, hasTrack,\n"
+                "          positionMs, durationMs, generation,\n"
+                "          0L, true\n"
+                "        )\n"
                 "      }\n"
                 "    }\n"
                 "  }\n\n"
@@ -744,8 +735,12 @@ def write_media_service_files(android_dir: pathlib.Path) -> None:
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.webkit.WebView
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -765,11 +760,23 @@ data class MediaPlaybackSnapshot(
 
 object SanjeVibeMediaBridge {{
   @Volatile private var webViewRef: WeakReference<WebView>? = null
+  @Volatile private var appContext: Context? = null
   @Volatile var lastState: MediaPlaybackSnapshot? = null
   @Volatile private var notifPermissionAsked: Boolean = false
+  private var lastAcceptedGen: Long = 0L
+  private var lastAcceptedSeq: Long = 0L
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  @JvmStatic
+  private external fun nativeDispatchAction(action: String, value: Double): Boolean
+
+  fun setContext(context: Context) {{
+    appContext = context.applicationContext
+  }}
 
   fun attach(webView: WebView) {{
     webViewRef = WeakReference(webView)
+    appContext = webView.context.applicationContext
   }}
 
   fun detach(webView: WebView?) {{
@@ -779,7 +786,101 @@ object SanjeVibeMediaBridge {{
     }}
   }}
 
+  @JvmStatic
+  fun applyFromNative(
+    trackId: String,
+    title: String,
+    artist: String,
+    artworkUrl: String,
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    hasTrack: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    generation: Long,
+    seq: Long,
+    fromWebView: Boolean
+  ) {{
+    val safeGen = generation.coerceAtLeast(0L)
+    val safeSeq = seq.coerceAtLeast(0L)
+    val accepted = synchronized(this) {{
+      if (fromWebView) {{
+        if (lastAcceptedSeq > 0L && safeGen <= lastAcceptedGen) {{
+          false
+        }} else {{
+          lastAcceptedGen = maxOf(lastAcceptedGen, safeGen)
+          true
+        }}
+      }} else {{
+        if (lastAcceptedSeq > 0L && (safeGen < lastAcceptedGen || (safeGen == lastAcceptedGen && safeSeq <= lastAcceptedSeq))) {{
+          false
+        }} else {{
+          lastAcceptedGen = safeGen
+          lastAcceptedSeq = safeSeq
+          true
+        }}
+      }}
+    }}
+    if (!accepted) return
+
+    val snap = MediaPlaybackSnapshot(
+      trackId = trackId.take(64),
+      title = title.take(256),
+      artist = artist.take(256),
+      artworkUrl = artworkUrl.take(2048),
+      isPlaying = isPlaying,
+      isLoading = isLoading,
+      hasTrack = hasTrack,
+      positionMs = positionMs.coerceAtLeast(0L),
+      durationMs = durationMs.coerceAtLeast(0L),
+      generation = safeGen
+    )
+    lastState = snap
+
+    mainHandler.post {{
+      val latest = lastState ?: return@post
+      val act = webViewRef?.get()?.context as? Activity
+      if (latest.isPlaying && act != null) {{
+        requestNotificationPermissionIfNeeded(act)
+      }}
+      val svc = SanjeVibeMediaService.activeInstance
+      if (svc != null) {{
+        svc.applySnapshotFromBridge(latest)
+        return@post
+      }}
+      val ctx = appContext ?: return@post
+      val intent = Intent(ctx, SanjeVibeMediaService::class.java).apply {{
+        action = SanjeVibeMediaService.ACTION_UPDATE
+      }}
+      if (latest.isPlaying && !SanjeVibeMediaService.isRunning) {{
+        try {{
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+            ctx.startForegroundService(intent)
+          }} else {{
+            ctx.startService(intent)
+          }}
+        }} catch (_: Exception) {{}}
+      }} else if (SanjeVibeMediaService.isRunning) {{
+        try {{ ctx.startService(intent) }} catch (_: Exception) {{}}
+      }}
+    }}
+  }}
+
   fun dispatchAction(payload: JSONObject) {{
+    val actionType = payload.optString("type", "")
+    if (actionType.isNotEmpty()) {{
+      val value = when (actionType) {{
+        "seek" -> payload.optDouble("positionSec", Double.NaN)
+        "duck" -> payload.optDouble("factor", 0.25)
+        else -> 0.0
+      }}
+      val handledByRust = try {{
+        nativeDispatchAction(actionType, value)
+      }} catch (_: UnsatisfiedLinkError) {{
+        false
+      }}
+      if (handledByRust) return
+    }}
     val wv = webViewRef?.get() ?: return
     val encoded = payload.toString()
     wv.post {{
@@ -849,6 +950,7 @@ class SanjeVibeMediaService : Service() {{
     private const val MAX_ARTWORK_DIM = 512
     private const val WAKELOCK_TIMEOUT_MS = 15L * 60L * 1000L
     @Volatile var isRunning: Boolean = false
+    @Volatile var activeInstance: SanjeVibeMediaService? = null
   }}
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -927,6 +1029,8 @@ class SanjeVibeMediaService : Service() {{
   override fun onCreate() {{
     super.onCreate()
     isRunning = true
+    activeInstance = this
+    SanjeVibeMediaBridge.setContext(applicationContext)
     audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
     notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -986,6 +1090,7 @@ class SanjeVibeMediaService : Service() {{
 
   override fun onDestroy() {{
     isRunning = false
+    if (activeInstance === this) activeInstance = null
     cancelBridge()
     scope.cancel()
     unregisterNoisy()
@@ -1010,6 +1115,10 @@ class SanjeVibeMediaService : Service() {{
       }}
       notifManager.createNotificationChannel(channel)
     }}
+  }}
+
+  fun applySnapshotFromBridge(snap: MediaPlaybackSnapshot?) {{
+    applySnapshot(snap)
   }}
 
   private fun applySnapshot(snap: MediaPlaybackSnapshot?) {{
@@ -1414,7 +1523,21 @@ android {
         kt_out = kt.read_text(encoding="utf-8")
         assert "NativeMediaBridge" in kt_out
         assert "SanjeVibeMediaBridge.attach(webView)" in kt_out
+        assert "SanjeVibeMediaBridge.setContext(applicationContext)" in kt_out
+        assert "SanjeVibeMediaBridge.applyFromNative(" in kt_out
         assert "SanjeVibeMediaBridge.detach(svWebView)" in kt_out
+        bridge_out = (kt_dir / "SanjeVibeMediaBridge.kt").read_text(encoding="utf-8")
+        assert "fun applyFromNative(" in bridge_out
+        assert "private external fun nativeDispatchAction(" in bridge_out
+        assert "fun setContext(context: Context)" in bridge_out
+        assert "lastAcceptedGen" in bridge_out
+        assert "lastAcceptedSeq" in bridge_out
+        assert "if (handledByRust) return" in bridge_out
+        assert "svc.applySnapshotFromBridge(latest)" in bridge_out
+        svc_out = (kt_dir / "SanjeVibeMediaService.kt").read_text(encoding="utf-8")
+        assert "activeInstance = this" in svc_out
+        assert "SanjeVibeMediaBridge.setContext(applicationContext)" in svc_out
+        assert "fun applySnapshotFromBridge(" in svc_out
         svc_out = (kt_dir / "SanjeVibeMediaService.kt").read_text(encoding="utf-8")
         assert "FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK" in svc_out
         assert "RECEIVER_NOT_EXPORTED" in svc_out
