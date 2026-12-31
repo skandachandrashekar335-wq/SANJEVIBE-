@@ -1575,14 +1575,18 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::select! {
+                        biased;
                         result = states.changed() => {
                             if result.is_err() { break; }
                             let snap = states.borrow_and_update().clone();
                             if let Some(snap) = snap {
                                 let app = ui.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+                                    // Update Android MediaSession / foreground-service handoff
+                                    // BEFORE WebView emit so a locked/stalled WebView cannot delay
+                                    // wake-lock renewal or media notification transitions.
                                     media_controls::sync_snapshot(&app, &snap, false);
+                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
                                 }).await;
                             }
                         }
