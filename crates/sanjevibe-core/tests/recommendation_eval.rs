@@ -1254,3 +1254,114 @@ fn ranker_wires_contextual_duration_and_distinguishes_balanced_vs_adaptive() {
     assert_eq!(adaptive.len(), 5);
     assert_eq!(adaptive[0].id, "fav1");
 }
+
+#[test]
+fn hundred_simulated_autoplay_transitions_never_loop_duplicate_or_stall() {
+    let now = 1_760_000_000i64;
+    let langs = [
+        ("Kannada", "Sanjith Hegde"),
+        ("Kannada", "Vijay Prakash"),
+        ("Kannada", "Armaan Malik"),
+        ("Kannada", "Shreya Ghoshal"),
+        ("Kannada", "Sonu Nigam"),
+        ("Kannada", "Rajesh Krishnan"),
+    ];
+    // Build a realistic 180-track catalog mixing clean songs, duplicates, junk, and remixes.
+    let mut catalog = Vec::new();
+    for i in 0..150 {
+        let (lang, artist) = langs[i % langs.len()];
+        catalog.push(mk(
+            &format!("cat_{i}"),
+            &format!("{lang} Melody {i}"),
+            artist,
+            190 + (i as u32 % 60),
+        ));
+    }
+    for i in 0..15 {
+        let (lang, artist) = langs[i % langs.len()];
+        catalog.push(mk(
+            &format!("dup_{i}"),
+            &format!("{lang} Melody {i} (Lyrical)"),
+            &format!("{artist} - Topic"),
+            195,
+        ));
+    }
+    for i in 0..10 {
+        catalog.push(mk(
+            &format!("junk_{i}"),
+            &format!("Song {i} Reaction Video"),
+            "Youtuber",
+            420,
+        ));
+    }
+    for i in 0..5 {
+        catalog.push(mk(
+            &format!("rmx_{i}"),
+            &format!("Track {i} DJ Remix"),
+            "DJ",
+            200,
+        ));
+    }
+
+    let mut recent = HashSet::new();
+    let mut played_ids = HashSet::new();
+    let mut seed = mk("seed_0", "Kannada Romantic Start", "Sanjith Hegde", 215);
+    recent.insert(seed.id.clone());
+    played_ids.insert(seed.id.clone());
+    let snap = compute_adaptive_snapshot(&[], now);
+    let mut failed_transitions = 0usize;
+    let mut back_to_back_artist = 0usize;
+    let mut last_artist = seed.artist.clone();
+
+    for step in 0..100 {
+        let (ranked, _) = fuse_dual_graph_mix(
+            catalog.clone(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            &seed,
+            RecommendationMode::AdaptiveTasteMix,
+            &snap,
+            &HashSet::new(),
+            &recent,
+            &HashSet::new(),
+            false,
+            5,
+        );
+        let Some(next) = ranked.into_iter().next() else {
+            failed_transitions += 1;
+            break;
+        };
+        assert!(!next.id.starts_with("junk_"), "junk leaked at step {step}");
+        assert!(
+            !next.id.starts_with("dup_"),
+            "canonical dup leaked at step {step}"
+        );
+        assert!(
+            !next.id.starts_with("rmx_"),
+            "unwanted remix leaked at step {step}"
+        );
+        assert!(
+            played_ids.insert(next.id.clone()),
+            "AutoPlay repeated track {} at step {step}",
+            next.id
+        );
+        if next.artist == last_artist {
+            back_to_back_artist += 1;
+        }
+        last_artist = next.artist.clone();
+        recent.insert(next.id.clone());
+        seed = next;
+    }
+
+    assert_eq!(
+        failed_transitions, 0,
+        "AutoPlay stalled before 100 transitions"
+    );
+    assert_eq!(played_ids.len(), 101);
+    assert_eq!(
+        back_to_back_artist, 0,
+        "expected zero back-to-back identical artists with 6 diverse artists available"
+    );
+}
