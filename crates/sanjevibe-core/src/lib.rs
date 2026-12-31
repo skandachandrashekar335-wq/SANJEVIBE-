@@ -103,6 +103,13 @@ impl QueueState {
         self.manual_queue
             .first()
             .or_else(|| self.items.get(self.index + 1))
+            .or_else(|| {
+                if self.repeat_mode == RepeatMode::All && !self.items.is_empty() {
+                    self.items.first()
+                } else {
+                    None
+                }
+            })
     }
 
     fn bump_rev(&mut self) {
@@ -1728,7 +1735,10 @@ impl SanjeVibeCore {
             let mut q = self.queue.lock().await;
             if context_index < q.items.len() && context_index != q.index {
                 let prev_next = q.peek_next_track().map(|s| s.id.clone());
-                q.items.remove(context_index);
+                let removed = q.items.remove(context_index);
+                if let Some(orig_pos) = q.original_items.iter().position(|s| s.id == removed.id) {
+                    q.original_items.remove(orig_pos);
+                }
                 if context_index < q.index {
                     q.index = q.index.saturating_sub(1);
                 }
@@ -2290,69 +2300,89 @@ impl SanjeVibeCore {
             had_event = true;
             match ev {
                 EngineTickEvent::Swapped { new_song_id } => {
+                    if !self.coordinator.is_current(cur_gen) {
+                        continue;
+                    }
                     let gen = self.coordinator.current_gen();
                     let token = self.coordinator.active_token();
                     let (prev_completed, seed_for_autoplay) = {
                         let mut q = self.queue.lock().await;
-                        let matches_manual = q.manual_queue.first().map(|s| s.id.as_str())
-                            == Some(new_song_id.as_str());
-                        let matches_prepared = q.next_prepared.as_ref().map(|p| p.song_id.as_str())
-                            == Some(new_song_id.as_str());
-                        let item_pos = q.items.iter().position(|s| s.id == new_song_id);
-
-                        if !matches_manual && !matches_prepared && item_pos.is_none() {
-                            tracing::warn!(
-                                "Ignoring unexpected EngineTickEvent::Swapped for '{new_song_id}'"
-                            );
+                        // Ignore duplicate Swapped events for the already-active track so
+                        // we never overwrite current_prepared or double-record Completed.
+                        if q.current_track().map(|s| s.id.as_str()) == Some(new_song_id.as_str()) {
                             (None, None)
                         } else {
-                            // Flush Completed outcome for the outgoing track BEFORE resetting accumulators.
-                            let prev = q
-                                .current_track()
-                                .cloned()
-                                .map(|s| (s, q.listened_accum_sec, PlaybackOutcome::Completed));
-                            if let Some((ref prev_song, prev_listened, _)) = prev {
-                                if prev_listened >= 3.0 {
-                                    push_recent_played_song(&mut q.recent_played_ids, prev_song);
+                            let matches_manual = q.manual_queue.first().map(|s| s.id.as_str())
+                                == Some(new_song_id.as_str());
+                            let matches_prepared =
+                                q.next_prepared.as_ref().map(|p| p.song_id.as_str())
+                                    == Some(new_song_id.as_str());
+                            let item_pos = q
+                                .items
+                                .iter()
+                                .enumerate()
+                                .skip(q.index + 1)
+                                .find(|(_, s)| s.id == new_song_id)
+                                .map(|(i, _)| i)
+                                .or_else(|| q.items.iter().position(|s| s.id == new_song_id));
+
+                            if !matches_manual && !matches_prepared && item_pos.is_none() {
+                                tracing::warn!(
+                                    "Ignoring unexpected EngineTickEvent::Swapped for '{new_song_id}'"
+                                );
+                                (None, None)
+                            } else {
+                                // Flush Completed outcome for the outgoing track BEFORE resetting accumulators.
+                                let prev = q
+                                    .current_track()
+                                    .cloned()
+                                    .map(|s| (s, q.listened_accum_sec, PlaybackOutcome::Completed));
+                                if let Some((ref prev_song, prev_listened, _)) = prev {
+                                    if prev_listened >= 3.0 {
+                                        push_recent_played_song(
+                                            &mut q.recent_played_ids,
+                                            prev_song,
+                                        );
+                                    }
+                                    q.pending_transition_from = if prev_listened >= 25.0 {
+                                        Some(prev_song.id.clone())
+                                    } else {
+                                        None
+                                    };
+                                } else {
+                                    q.pending_transition_from = None;
                                 }
-                                q.pending_transition_from = if prev_listened >= 25.0 {
-                                    Some(prev_song.id.clone())
+
+                                if matches_manual {
+                                    let m = q.manual_queue.remove(0);
+                                    q.active_manual_track = Some(m);
+                                } else if let Some(pos) = item_pos {
+                                    q.active_manual_track = None;
+                                    q.index = pos;
+                                    q.trim_played_prefix();
+                                }
+                                q.current_prepared = q.next_prepared.take();
+                                q.listened_accum_sec = 0.0;
+                                q.play_recorded_for_current = false;
+                                q.replay_recorded_for_current = false;
+                                q.reset_progress_tracking(0.0);
+                                q.bump_rev();
+                                let rem = q.items.len().saturating_sub(q.index + 1)
+                                    + q.manual_queue.len();
+                                let seed = if should_trigger_autoplay(
+                                    rem,
+                                    self.autoplay_similar_songs.load(Ordering::SeqCst),
+                                    q.repeat_mode,
+                                ) {
+                                    q.items
+                                        .last()
+                                        .or_else(|| q.current_track())
+                                        .map(|s| s.id.clone())
                                 } else {
                                     None
                                 };
-                            } else {
-                                q.pending_transition_from = None;
+                                (prev, seed)
                             }
-
-                            if matches_manual {
-                                let m = q.manual_queue.remove(0);
-                                q.active_manual_track = Some(m);
-                            } else if let Some(pos) = item_pos {
-                                q.active_manual_track = None;
-                                q.index = pos;
-                                q.trim_played_prefix();
-                            }
-                            q.current_prepared = q.next_prepared.take();
-                            q.listened_accum_sec = 0.0;
-                            q.play_recorded_for_current = false;
-                            q.replay_recorded_for_current = false;
-                            q.reset_progress_tracking(0.0);
-                            q.bump_rev();
-                            let rem =
-                                q.items.len().saturating_sub(q.index + 1) + q.manual_queue.len();
-                            let seed = if should_trigger_autoplay(
-                                rem,
-                                self.autoplay_similar_songs.load(Ordering::SeqCst),
-                                q.repeat_mode,
-                            ) {
-                                q.items
-                                    .last()
-                                    .or_else(|| q.current_track())
-                                    .map(|s| s.id.clone())
-                            } else {
-                                None
-                            };
-                            (prev, seed)
                         }
                     };
                     if let Some(prev) = prev_completed {
@@ -2363,10 +2393,11 @@ impl SanjeVibeCore {
                         if let Some(seed_id) = seed_for_autoplay {
                             self.spawn_up_next_mix(gen, token, seed_id, true).await;
                         }
+                        break;
                     }
                 }
                 EngineTickEvent::Finished => {
-                    if self.coordinator.is_current(cur_gen) {
+                    if self.coordinator.is_current(cur_gen) && self.coordinator.desired_playing() {
                         tracing::info!("playback_natural_end gen={cur_gen}");
                         match self.next_track_natural().await {
                             Ok(snap) => tracing::info!(
@@ -2379,6 +2410,7 @@ impl SanjeVibeCore {
                             ),
                             Err(_) => tracing::warn!("playback_handoff_failed gen={cur_gen}"),
                         }
+                        break;
                     }
                 }
                 EngineTickEvent::OutputStalled { song_id } => {
@@ -3228,11 +3260,13 @@ impl SanjeVibeCore {
                 };
                 let mut q = queue.lock().await;
                 if !coord.is_current(gen)
+                    || cancel.is_cancelled()
+                    || q.repeat_mode == RepeatMode::One
                     || q.peek_next_track().map(|s| s.id.as_str()) != Some(next_song.id.as_str())
                 {
                     return;
                 }
-                if let Some(cur_prep) = cur_opt {
+                if let Some(cur_prep) = q.current_prepared.as_ref().or(cur_opt.as_ref()) {
                     if audio.mixer_config().automix_enabled {
                         let pos = audio.current_position_sec();
                         let xfade = audio.engineer_params().crossfade_sec;
@@ -3281,32 +3315,41 @@ impl SanjeVibeCore {
                     return;
                 }
                 q.autoplay_finding = false;
-                if !autoplay_flag.load(Ordering::SeqCst) || q.repeat_mode != RepeatMode::Off {
-                    q.is_loading = false;
-                    coord.set_phase_if_current(gen, PlaybackPhase::Idle);
-                    return;
-                }
-                let picks = radio::admit(&q, songs);
-                diag.final_count = picks.len();
-                let start = q.items.len();
-                q.items.extend(picks.iter().cloned());
-                q.original_items.extend(picks.iter().cloned());
-                let candidates = if !q.manual_queue.is_empty() {
-                    let manual = q.manual_queue.remove(0);
-                    q.active_manual_track = Some(manual.clone());
-                    vec![manual]
-                } else if !picks.is_empty() {
-                    q.active_manual_track = None;
-                    q.index = start;
-                    q.trim_played_prefix();
-                    picks
-                } else {
-                    q.is_loading = false;
-                    q.last_error = Some("No playable recommendations. Try another track.".into());
-                    q.bump_rev();
-                    coord.set_phase_if_current(gen, PlaybackPhase::Failed);
-                    return;
-                };
+                let candidates =
+                    if !autoplay_flag.load(Ordering::SeqCst) || q.repeat_mode != RepeatMode::Off {
+                        if !q.manual_queue.is_empty() {
+                            let manual = q.manual_queue.remove(0);
+                            q.active_manual_track = Some(manual.clone());
+                            vec![manual]
+                        } else {
+                            q.is_loading = false;
+                            coord.set_phase_if_current(gen, PlaybackPhase::Idle);
+                            return;
+                        }
+                    } else {
+                        let picks = radio::admit(&q, songs);
+                        diag.final_count = picks.len();
+                        let start = q.items.len();
+                        q.items.extend(picks.iter().cloned());
+                        q.original_items.extend(picks.iter().cloned());
+                        if !q.manual_queue.is_empty() {
+                            let manual = q.manual_queue.remove(0);
+                            q.active_manual_track = Some(manual.clone());
+                            vec![manual]
+                        } else if !picks.is_empty() {
+                            q.active_manual_track = None;
+                            q.index = start;
+                            q.trim_played_prefix();
+                            picks
+                        } else {
+                            q.is_loading = false;
+                            q.last_error =
+                                Some("No playable recommendations. Try another track.".into());
+                            q.bump_rev();
+                            coord.set_phase_if_current(gen, PlaybackPhase::Failed);
+                            return;
+                        }
+                    };
                 q.is_loading = true;
                 q.current_prepared = None;
                 q.next_prepared = None;
@@ -3341,7 +3384,8 @@ impl SanjeVibeCore {
                 let result = match tokio::time::timeout_at(deadline, preparation).await {
                     Ok(result) => result,
                     Err(_) => {
-                        cancel.cancel();
+                        // Do NOT cancel the coordinator's active token on timeout — future
+                        // queue mutations / prefetch on this generation must still work.
                         last_err =
                             Some("Autoplay timed out. Check your connection and retry.".into());
                         break;
@@ -3355,6 +3399,13 @@ impl SanjeVibeCore {
                         let want_play = {
                             let mut q = queue.lock().await;
                             if !coord.is_current(gen) || cancel.is_cancelled() {
+                                return;
+                            }
+                            if q.active_manual_track.is_none()
+                                && !autoplay_flag.load(Ordering::SeqCst)
+                            {
+                                q.is_loading = false;
+                                coord.set_phase_if_current(gen, PlaybackPhase::Idle);
                                 return;
                             }
                             let desired_play = coord.desired_playing();

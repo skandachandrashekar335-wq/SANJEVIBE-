@@ -2,7 +2,8 @@ use crate::cache::progressive::ProgressiveBuffer;
 use crate::error::{CoreError, Result};
 use crate::perf::{jittered_backoff_ms, CancelToken, PlaybackMetrics};
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, CONTENT_TYPE, ORIGIN, RANGE,
+    REFERER, USER_AGENT,
 };
 use std::io::SeekFrom;
 use std::path::Path;
@@ -660,22 +661,46 @@ async fn fetch_range_once_cancel(
                     });
                 }
                 // A server ignoring Range can send an entire track. Stream it directly.
-                if status == 200 && !use_query_param_only {
+                if status == 200 && from == 0 {
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
                     return Ok(RangeReply::Full(resp));
                 }
-                if status == 206 || status == 200 {
-                    let total = resp
+                if status == 206 {
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
+                    let cr = resp
                         .headers()
                         .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_total)
-                        .or_else(|| {
-                            if status == 200 && from == 0 {
-                                resp.content_length()
-                            } else {
-                                None
+                        .and_then(|v| v.to_str().ok());
+                    if let Some(cr_val) = cr {
+                        if let Some(start) = parse_content_range_start(cr_val) {
+                            if start != from {
+                                return Err(CoreError::InvalidState(format!(
+                                    "mismatched Content-Range start {start} != requested {from}"
+                                )));
                             }
-                        });
+                        }
+                    }
+                    let total = cr.and_then(parse_content_range_total);
                     let bytes = tokio::select! {
                         b = read_timed(resp, MAX_RANGE_MEM_BYTES,timing) => b?,
                         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
@@ -1147,18 +1172,37 @@ async fn fetch_range_once(
                     });
                 }
                 if status == 206 || status == 200 {
-                    let total = resp
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
+                    let cr = resp
                         .headers()
                         .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_total)
-                        .or_else(|| {
-                            if status == 200 && from == 0 {
-                                resp.content_length()
-                            } else {
-                                None
+                        .and_then(|v| v.to_str().ok());
+                    if status == 206 {
+                        if let Some(start) = cr.and_then(parse_content_range_start) {
+                            if start != from {
+                                return Err(CoreError::InvalidState(format!(
+                                    "mismatched Content-Range start {start} != requested {from}"
+                                )));
                             }
-                        });
+                        }
+                    }
+                    let total = cr.and_then(parse_content_range_total).or_else(|| {
+                        if status == 200 && from == 0 {
+                            resp.content_length()
+                        } else {
+                            None
+                        }
+                    });
                     let bytes = read_response_capped(resp, MAX_RANGE_MEM_BYTES).await?;
                     if bytes.is_empty() && from > 0 {
                         return Err(CoreError::InvalidState(format!(
@@ -1332,6 +1376,28 @@ fn format_response_diag(headers: &HeaderMap) -> String {
 pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     let (_, total_str) = header_val.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
+}
+
+/// Extracts start byte offset from `Content-Range: bytes 1024-2047/6012345`.
+pub fn parse_content_range_start(header_val: &str) -> Option<u64> {
+    let rest = header_val
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| header_val.trim().strip_prefix("BYTES "))?;
+    let (range_part, _) = rest.split_once('/')?;
+    let (start_str, _) = range_part.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
+}
+
+/// Rejects obvious non-media error responses (HTML/JSON/plain text) before writing to audio cache.
+pub fn is_non_media_content_type(header_val: &str) -> bool {
+    let mime = header_val
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/") || mime == "application/json" || mime == "application/xml"
 }
 
 /// Strips one or more leading ID3v2 tags from an HLS ADTS AAC segment so concatenated
@@ -2002,5 +2068,22 @@ mod tests {
             .expect("wait_for_bytes must not hang when download fails");
         assert!(res.is_err());
         assert!(pb.is_failed());
+    }
+
+    #[test]
+    fn content_range_start_and_non_media_content_type_guards() {
+        assert_eq!(parse_content_range_start("bytes 0-1023/4096"), Some(0));
+        assert_eq!(
+            parse_content_range_start("bytes 65536-131071/*"),
+            Some(65536)
+        );
+        assert_eq!(parse_content_range_start("BYTES 512-1023/2048"), Some(512));
+        assert_eq!(parse_content_range_start("bytes */0"), None);
+        assert!(is_non_media_content_type("text/html; charset=utf-8"));
+        assert!(is_non_media_content_type("text/plain"));
+        assert!(is_non_media_content_type("application/json"));
+        assert!(!is_non_media_content_type("audio/mp4"));
+        assert!(!is_non_media_content_type("audio/webm; codecs=opus"));
+        assert!(!is_non_media_content_type("application/octet-stream"));
     }
 }

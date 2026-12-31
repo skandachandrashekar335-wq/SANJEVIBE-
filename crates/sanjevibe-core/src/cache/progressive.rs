@@ -433,6 +433,24 @@ impl Seek for ProgressiveReader {
                     .unwrap_or_else(|| "stream download failed".into()),
             ));
         }
+        let known_total = {
+            let t = self.buf.total_bytes();
+            if t > 0 {
+                Some(t)
+            } else if self.buf.is_complete() {
+                Some(self.buf.bytes_written())
+            } else {
+                None
+            }
+        };
+        if let Some(total) = known_total {
+            if target_u64 > total {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("seek offset {target_u64} exceeds media length {total}"),
+                ));
+            }
+        }
         self.pos = target_u64;
         let _ = self.file.seek(SeekFrom::Start(self.pos));
         Ok(self.pos)
