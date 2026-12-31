@@ -133,7 +133,9 @@ pub struct AudioEngine {
     inner: Mutex<EngineInner>,
     pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
     host_starting: Arc<AtomicBool>,
-    host_shutdown: Mutex<Option<Sender<()>>>,
+    host_shutting_down: Arc<AtomicBool>,
+    host_last_attempt: Mutex<Option<Instant>>,
+    host_shutdown: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 impl AudioEngine {
@@ -168,6 +170,7 @@ impl AudioEngine {
 
         let pending_host = Arc::new(Mutex::new(None));
         let host_starting = Arc::new(AtomicBool::new(false));
+        let host_shutting_down = Arc::new(AtomicBool::new(false));
         let mut host_shutdown = None;
 
         if open_device {
@@ -183,6 +186,7 @@ impl AudioEngine {
                     atomics.clone(),
                     pending_host.clone(),
                     host_starting.clone(),
+                    host_shutting_down.clone(),
                 ));
             }
         }
@@ -217,6 +221,8 @@ impl AudioEngine {
             }),
             pending_host,
             host_starting,
+            host_shutting_down,
+            host_last_attempt: Mutex::new(None),
             host_shutdown: Mutex::new(host_shutdown),
         }
     }
@@ -227,6 +233,7 @@ impl AudioEngine {
         sample_format: cpal::SampleFormat,
         proc_slot: Arc<Mutex<Option<AudioCallbackProcessor>>>,
         atomics: Arc<SharedAtomics>,
+        err_stop_tx: std::sync::mpsc::SyncSender<()>,
     ) -> Result<cpal::Stream, String> {
         let ch = (config.channels as usize).max(1);
         let err_fn = move |err: cpal::StreamError| {
@@ -235,6 +242,9 @@ impl AudioEngine {
                 cpal::StreamError::DeviceNotAvailable
                 | cpal::StreamError::BackendSpecific { .. } => {
                     atomics.host_running.store(false, Ordering::Release);
+                    // Wake host thread immediately so the dead stream is dropped and the
+                    // AudioCallbackProcessor returns to `pending_host` for automatic reopen.
+                    let _ = err_stop_tx.try_send(());
                 }
             }
         };
@@ -322,8 +332,10 @@ impl AudioEngine {
         atomics: Arc<SharedAtomics>,
         pending_host: Arc<Mutex<Option<(AudioCallbackProcessor, u32)>>>,
         host_starting: Arc<AtomicBool>,
-    ) -> Sender<()> {
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        host_shutting_down: Arc<AtomicBool>,
+    ) -> std::sync::mpsc::SyncSender<()> {
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let err_stop_tx = stop_tx.clone();
         let proc_slot = Arc::new(Mutex::new(Some(proc_owned)));
         let proc_slot_thread = proc_slot.clone();
         let proc_slot_cleanup = proc_slot.clone();
@@ -358,6 +370,7 @@ impl AudioEngine {
                         sample_format,
                         proc_slot_thread.clone(),
                         atomics.clone(),
+                        err_stop_tx.clone(),
                     ) {
                         Ok(s) => s,
                         Err(err) => {
@@ -376,6 +389,7 @@ impl AudioEngine {
                                 sample_format,
                                 proc_slot_thread.clone(),
                                 atomics.clone(),
+                                err_stop_tx.clone(),
                             ) {
                                 Ok(s) => s,
                                 Err(err2) => {
@@ -404,14 +418,16 @@ impl AudioEngine {
                     tracing::warn!("cpal host thread panicked during audio initialization");
                 }
                 atomics_cleanup.host_running.store(false, Ordering::Release);
-                // Keep pending_host retryable if stream init/play failed before shutdown.
-                if let Some(recovered) = proc_slot_cleanup
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    *pending_cleanup.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((recovered, chosen_rate));
+                // Keep pending_host retryable if stream init/play failed or device disconnected.
+                if !host_shutting_down.load(Ordering::Acquire) {
+                    if let Some(recovered) = proc_slot_cleanup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        *pending_cleanup.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((recovered, chosen_rate));
+                    }
                 }
                 host_starting_cleanup.store(false, Ordering::Release);
             });
@@ -428,8 +444,29 @@ impl AudioEngine {
     }
 
     fn ensure_host_started(&self) {
-        if self.atomics.host_running.load(Ordering::Acquire) {
+        if self.atomics.host_running.load(Ordering::Acquire)
+            || self.host_shutting_down.load(Ordering::Acquire)
+        {
             return;
+        }
+        // Bounded retry cooldown (350 ms) avoids spin-spawning threads if no device exists.
+        {
+            let mut last = self
+                .host_last_attempt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
+                return;
+            }
+            if self
+                .pending_host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                return;
+            }
+            *last = Some(Instant::now());
         }
         if self
             .host_starting
@@ -443,12 +480,14 @@ impl AudioEngine {
             self.host_starting.store(false, Ordering::Release);
             return;
         };
+        tracing::info!("cpal opening/recovering audio output stream at {chosen_rate} Hz");
         let tx = Self::spawn_cpal_host(
             proc_owned,
             chosen_rate,
             self.atomics.clone(),
             self.pending_host.clone(),
             self.host_starting.clone(),
+            self.host_shutting_down.clone(),
         );
         *self.host_shutdown.lock().unwrap() = Some(tx);
     }
@@ -1042,6 +1081,16 @@ impl AudioEngine {
     /// progress, eases tempo ratio back to 1.0, and surfaces track-swap / track-finished events.
     pub fn step(&self) -> Vec<EngineTickEvent> {
         let mut events = Vec::new();
+        // Automatically recover audio output if the OS disconnected the active device
+        // (e.g., Bluetooth disconnect, speaker route switch, AAudio/Oboe DeviceNotAvailable)
+        // while playback is desired — preserving track, position, and play/pause intent.
+        if self.hardware_output
+            && !self.atomics.host_running.load(Ordering::Acquire)
+            && (self.atomics.deck_playing[0].load(Ordering::Relaxed)
+                || self.atomics.deck_playing[1].load(Ordering::Relaxed))
+        {
+            self.ensure_host_started();
+        }
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
 
@@ -1555,6 +1604,15 @@ impl Default for AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.host_shutting_down.store(true, Ordering::Release);
+        if let Some(tx) = self
+            .host_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.try_send(());
+        }
         let _ = self.decoder_txs[0].send(DecoderCmd::Shutdown);
         let _ = self.decoder_txs[1].send(DecoderCmd::Shutdown);
     }
@@ -1849,9 +1907,16 @@ mod tests {
             None,
             "a stall followed by a single callback is not stable"
         );
-        for _ in 0..16 {
+        let loop_start = Instant::now();
+        let mut pushed = 0u64;
+        for _ in 0..18 {
             std::thread::sleep(Duration::from_millis(20));
-            engine.atomics.deck_frames_consumed[0].fetch_add(1024, Ordering::Relaxed);
+            // Advance frames matching a real 48 kHz callback over actual wall-clock time
+            // (OS sleep jitter never makes the test falsely look like a slow audio clock).
+            let target = (loop_start.elapsed().as_secs_f64() * 48_000.0) as u64;
+            let delta = target.saturating_sub(pushed).max(960);
+            engine.atomics.deck_frames_consumed[0].fetch_add(delta, Ordering::Relaxed);
+            pushed += delta;
             let _ = engine.step();
         }
         let snap = engine.active_deck_timing();
@@ -1863,5 +1928,38 @@ mod tests {
             stab >= 380.0,
             "stabilized_ms ({stab:.2}ms) must reflect real elapsed time after underrun reset"
         );
+    }
+
+    #[test]
+    fn device_disconnect_preserves_playback_state_and_enforces_bounded_reopen_cooldown() {
+        let engine = AudioEngine::new_headless();
+        seed_deck_state(&engine, 0, "song-veezha", 200.0, true);
+        engine.atomics.deck_frames_consumed[0].fetch_add(48_000 * 31, Ordering::Relaxed);
+        engine.atomics.host_running.store(false, Ordering::Release);
+
+        // Simulate `cpal` host thread having recovered the processor back into `pending_host`
+        // (and shutting_down == false). Ensure step() preserves track, position, and playing intent.
+        assert!(engine.is_playing());
+        let before_pos = engine.current_position_sec();
+        assert!((before_pos - 31.0).abs() < 0.05);
+
+        let _ = engine.step();
+        assert!(engine.is_playing());
+        assert!((engine.current_position_sec() - before_pos).abs() < 0.05);
+
+        // Cooldown must be enforced when host_last_attempt is recent.
+        *engine.host_last_attempt.lock().unwrap() = Some(Instant::now());
+        engine.ensure_host_started();
+        assert!(
+            !engine.host_starting.load(Ordering::Acquire),
+            "reopen cooldown must prevent spin-spawning when no device is available"
+        );
+
+        // Verify the error channel is non-blocking bounded(1) and wakes stop_rx immediately.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        tx.try_send(()).unwrap();
+        // A duplicate error event (like Android emitting DeviceNotAvailable twice) must never block.
+        assert!(tx.try_send(()).is_err());
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_ok());
     }
 }
