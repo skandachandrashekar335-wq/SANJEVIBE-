@@ -4102,8 +4102,9 @@ mod tests {
             }
             wav
         };
-        let wav_48_bytes = make_wav(48_000, 5_760, 440.0);
-        let wav_44_bytes = make_wav(44_100, 5_292, 523.25);
+        // 270 ms real stereo PCM fixtures (>= 0.25s minimum decoded-frames guard for 3:00 tracks).
+        let wav_48_bytes = make_wav(48_000, 12_960, 440.0);
+        let wav_44_bytes = make_wav(44_100, 11_907, 523.25);
 
         let (core, mut proc) = SanjeVibeCore::new_with_callback_harness(tmp.path()).unwrap();
         core.audio.set_host_running_for_test(true);
@@ -4178,5 +4179,220 @@ mod tests {
         let _ = cb_thread.join();
         core.audio.set_host_running_for_test(false);
         assert_eq!(advanced_tracks, total);
+    }
+
+    #[tokio::test]
+    async fn single_seed_empty_queue_autoplay_discovers_and_advances_100_transitions() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempdir().unwrap();
+        let make_wav = |sr: u32, frames: u32, freq: f32| {
+            let ch: u16 = 2;
+            let data_len = frames * ch as u32 * 2;
+            let mut wav = Vec::with_capacity(44 + data_len as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&ch.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * ch as u32 * 2).to_le_bytes());
+            wav.extend_from_slice(&(ch * 2).to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for f in 0..frames {
+                let s = ((2.0 * std::f32::consts::PI * freq * f as f32 / sr as f32).sin()
+                    * 0.4
+                    * 32767.0) as i16;
+                wav.extend_from_slice(&s.to_le_bytes());
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            wav
+        };
+        // 270 ms real stereo PCM fixtures (>= 0.25s minimum decoded-frames guard for 3:00 tracks).
+        let wav_48_bytes = make_wav(48_000, 12_960, 440.0);
+        let wav_44_bytes = make_wav(44_100, 11_907, 523.25);
+
+        let cache_dir = tmp.path().join("cache").join("audio");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Seed + 140 discoverable AutoPlay pool tracks cached as real playable audio
+        // (note: NONE of them are added to the queue; only the 1 seed track starts!).
+        std::fs::write(cache_dir.join("ap_seed_000.m4a"), &wav_48_bytes).unwrap();
+        for i in 1..=140usize {
+            let id = format!("ap_trk_{i:04}");
+            let bytes = if i.is_multiple_of(2) {
+                &wav_48_bytes
+            } else {
+                &wav_44_bytes
+            };
+            std::fs::write(cache_dir.join(format!("{id}.m4a")), bytes).unwrap();
+        }
+
+        // Loopback mock InnerTube server returning batches of 10 tracks with duplicates,
+        // periodic transient 500s, slow responses, and an unavailable uncached track.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/youtubei/v1");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_t = server_stop.clone();
+        let next_cursor = Arc::new(AtomicUsize::new(1));
+        let next_reqs = Arc::new(AtomicUsize::new(0));
+        let next_reqs_dbg = next_reqs.clone();
+        let server_handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !server_stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 32768];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        let first = raw.lines().next().unwrap_or("");
+                        let path = first
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        let (status, json_body) = if path.ends_with("/next") {
+                            let req_n = next_reqs.fetch_add(1, Ordering::Relaxed);
+                            if req_n == 2 {
+                                // Simulated transient provider 500 error (must recover via other sources/retry)
+                                (500u16, serde_json::json!({"error": "transient"}))
+                            } else {
+                                if req_n % 4 == 1 {
+                                    std::thread::sleep(std::time::Duration::from_millis(80));
+                                }
+                                let start = next_cursor.fetch_add(8, Ordering::Relaxed);
+                                let mut items = Vec::new();
+                                for offset in 0..8usize {
+                                    let idx = ((start + offset - 1) % 140) + 1;
+                                    let vid = format!("ap_trk_{idx:04}");
+                                    items.push(serde_json::json!({
+                                        "playlistPanelVideoRenderer": {
+                                            "videoId": vid,
+                                            "title": { "runs": [{ "text": format!("AutoPlay Song {idx}") }] },
+                                            "longBylineText": { "runs": [{ "text": format!("Artist {}", idx % 18) }] },
+                                            "lengthText": { "simpleText": "3:00" }
+                                        }
+                                    }));
+                                }
+                                // Inject a duplicate candidate inside every batch (must be deduped cleanly)
+                                if let Some(first_item) = items.first().cloned() {
+                                    items.push(first_item);
+                                }
+                                (
+                                    200u16,
+                                    serde_json::json!({
+                                        "contents": {
+                                            "twoColumnWatchNextResults": {
+                                                "playlist": {
+                                                    "playlist": {
+                                                        "contents": items
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }),
+                                )
+                            }
+                        } else {
+                            (500u16, serde_json::json!({"error": "unavailable"}))
+                        };
+                        let body_bytes = serde_json::to_vec(&json_body).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_bytes.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&body_bytes);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (core, mut proc) = SanjeVibeCore::new_with_callback_harness(tmp.path()).unwrap();
+        core.innertube
+            .set_api_base_url_for_tests(Some(base_url))
+            .await;
+        core.audio.set_host_running_for_test(true);
+        let cb_stop = Arc::new(AtomicBool::new(false));
+        let cb_stop_t = cb_stop.clone();
+        let cb_thread = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 256 * 2];
+            while !cb_stop_t.load(Ordering::Relaxed) {
+                proc.process_block(&mut buf, 2);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        // Start playback with EXACTLY ONE track and an EMPTY upcoming queue!
+        let seed = Song {
+            id: "ap_seed_000".into(),
+            title: "Seed Track".into(),
+            artist: "Seed Artist".into(),
+            thumbnail: None,
+            duration: 1,
+        };
+        let initial_snap = core.play_song(seed).await.unwrap();
+        assert_eq!(initial_snap.queue.len(), 1);
+        assert!(initial_snap.autoplay_similar_songs);
+
+        let target_transitions = 100usize;
+        let mut transitions = 0usize;
+        let mut prev_gen = initial_snap.generation;
+        let mut prev_track_id = "ap_seed_000".to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(55);
+
+        while transitions < target_transitions && std::time::Instant::now() < deadline {
+            if let Some(snap) = core.step_coarse_only().await {
+                if let Some(ref tr) = snap.track {
+                    if snap.generation > prev_gen && tr.id != prev_track_id {
+                        assert!(
+                            snap.error.is_none(),
+                            "unexpected error during true autoplay transition {}: {:?}",
+                            transitions + 1,
+                            snap.error
+                        );
+                        prev_gen = snap.generation;
+                        prev_track_id = tr.id.clone();
+                        transitions += 1;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let diag_snap = core.snapshot().await;
+        let diag_autoplay = core.last_autoplay_diag.lock().await.clone();
+        let reqs_seen = next_reqs_dbg.load(Ordering::Relaxed);
+        cb_stop.store(true, Ordering::Relaxed);
+        let _ = cb_thread.join();
+        core.audio.set_host_running_for_test(false);
+        server_stop.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+        core.innertube.set_api_base_url_for_tests(None).await;
+
+        assert_eq!(
+            transitions, target_transitions,
+            "true 1-track AutoPlay only reached {transitions}/{target_transitions} (reqs={reqs_seen}, phase={:?}, err={:?}, queue_len={}, cur={:?}, diag={diag_autoplay:?})",
+            diag_snap.phase,
+            diag_snap.error,
+            diag_snap.queue.len(),
+            diag_snap.track.as_ref().map(|t| t.id.as_str())
+        );
     }
 }
