@@ -116,3 +116,16 @@ bash scripts/verify-reliability.sh
   2. `PlayerBar.tsx` keeps `seekDrag` state so `PlayerTopProgressBar` tracks scrubbing live while still isolating 12.5 Hz `usePlaybackTelemetry()` re-renders inside `PlayerTopProgressBar` and `PlayerScrubber`.
 - **Previous `fast check` exit code `1` cause:** `fast check -- node --experimental-strip-types --test src/lib/*.test.ts` exited `1` because `fast check` re-runs the command stored from the preceding `fast find` automatically and rejects passing another command after `--` (printing: `check compares your edit with the last fast find, which already knows the command. Give a command only with a limit, such as --max-memory 512MiB.`).
 
+## 10. Prefetch Promotion, Stale Completion & Optimistic UI Verification
+
+- **In-flight prefetch promotion (`crates/sanjevibe-core/src/cache/mod.rs`, `downloader.rs`):**
+  - Added unique `prefetch_id: u64` (`PREFETCH_SEQ`) and explicit writer-handoff fields (`writer_cancel`, `promoted`, `writer_done`, `writer_done_notify`) to `PrefetchEntry`.
+  - Updated `download_progressive_with_headers` so bounded prefetch (`byte_budget.is_some()`) disarms `ProgressiveAbortGuard` on cancellation instead of poisoning `ProgressiveBuffer` as failed; real network errors still mark the buffer failed.
+  - `prepare_audio_progressive` coordinates writer handoff before starting continuation from `existing_buf.bytes_written()`, ensuring zero concurrent writers to `.part`, zero duplicate `/player` calls, and full reuse of committed bytes across 0%, mid-flight, and 100% promotion.
+  - Stale prefetch completion/failure checks now match both `prefetch_id` and `account_scope`.
+  - Enabled `api_base_override` for `/player` in `innertube::InnerTubeClient::resolve_stream_excluding_with_cancel` so loopback tests exercise real `/player` + range streaming without hitting live YouTube.
+- **Optimistic Next/Previous reconciliation (`src/App.tsx`):**
+  - Guarded optimistic predictions in `handleNext`/`handlePrevious` against shuffle, `repeatMode === "one"`, and mid-track rewind (`positionSec > 3`), and added `getPlaybackState()` reconciliation on `.catch(...)` so failed or empty-queue skips always converge to the active Rust generation.
+- **Auth & startup concurrency audit (`src-tauri/src/lib.rs`, `crates/sanjevibe-core/src/lib.rs`, `innertube/mod.rs`):**
+  - Verified `restore_auth()` (Keychain/SQLite auth restore + `set_auth`) and `innertube.prewarm()` (`VISIONOS` visitor minting + `music.youtube.com/generate_204` ping) touch disjoint state, so `tokio::join!` has zero guest-state or account-isolation race.
+

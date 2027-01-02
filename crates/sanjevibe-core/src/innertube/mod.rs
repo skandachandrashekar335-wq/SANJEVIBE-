@@ -938,7 +938,11 @@ impl InnerTubeClient {
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             });
-            let url = format!("{}/youtubei/v1/player", profile.api_origin);
+            let url = if let Some(ref ovr) = *self.api_base_override.read().await {
+                format!("{ovr}/player")
+            } else {
+                format!("{}/youtubei/v1/player", profile.api_origin)
+            };
             let player_fut = tokio::time::timeout(
                 Duration::from_secs(4),
                 self.post_innertube_with_visitor(

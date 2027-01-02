@@ -1215,9 +1215,13 @@ export default function App() {
   const handleNext = useCallback(() => {
     const reqId = ++playReqIdRef.current;
     const pb = playbackRef.current;
-    const nextTrack = pb.manualQueue[0] ?? pb.queue[pb.queueIndex + 1];
-    resetPlaybackTelemetry(nextTrack?.duration ?? 0, "resolving");
+    const nextTrack =
+      pb.manualQueue[0] ??
+      (!pb.shuffleEnabled && pb.repeatMode !== "one"
+        ? pb.queue[pb.queueIndex + 1]
+        : undefined);
     if (nextTrack) {
+      resetPlaybackTelemetry(nextTrack.duration ?? 0, "resolving");
       setPlayback((prev) => ({
         ...prev,
         track: nextTrack,
@@ -1242,15 +1246,26 @@ export default function App() {
         if (reqId !== playReqIdRef.current) return;
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not skip track: ${msg}`);
+        void sanjeVibeApi
+          .getPlaybackState()
+          .then((snap) => {
+            if (reqId === playReqIdRef.current) applyPlaybackSnapshot(snap);
+          })
+          .catch(() => {
+            if (reqId === playReqIdRef.current) setPlayback(pb);
+          });
       });
   }, [applyPlaybackSnapshot]);
 
   const handlePrevious = useCallback(() => {
     const reqId = ++playReqIdRef.current;
     const pb = playbackRef.current;
-    const prevTrack = pb.queue[pb.queueIndex - 1] ?? pb.track;
-    resetPlaybackTelemetry(prevTrack?.duration ?? 0, "resolving");
+    const prevTrack =
+      !pb.shuffleEnabled && pb.queueIndex > 0 && pb.positionSec <= 3
+        ? pb.queue[pb.queueIndex - 1]
+        : undefined;
     if (prevTrack) {
+      resetPlaybackTelemetry(prevTrack.duration ?? 0, "resolving");
       setPlayback((prev) => ({
         ...prev,
         track: prevTrack,
@@ -1275,6 +1290,14 @@ export default function App() {
         if (reqId !== playReqIdRef.current) return;
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not play previous track: ${msg}`);
+        void sanjeVibeApi
+          .getPlaybackState()
+          .then((snap) => {
+            if (reqId === playReqIdRef.current) applyPlaybackSnapshot(snap);
+          })
+          .catch(() => {
+            if (reqId === playReqIdRef.current) setPlayback(pb);
+          });
       });
   }, [applyPlaybackSnapshot]);
 

@@ -172,7 +172,7 @@ pub async fn download_progressive_with_headers(
         user_agent,
         origin,
         buf,
-        cancel,
+        cancel.clone(),
         metrics,
         start_offset,
         byte_budget,
@@ -180,6 +180,7 @@ pub async fn download_progressive_with_headers(
     .await;
     match &res {
         Ok(_) => guard.disarm(),
+        Err(_) if byte_budget.is_some() && cancel.is_cancelled() => guard.disarm(),
         Err(e) => guard.fail_and_disarm(&e.to_string()),
     }
     res
