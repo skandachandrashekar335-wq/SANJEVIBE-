@@ -53,6 +53,8 @@ export function reorderQueueItems<T>(items: readonly T[], fromIndex: number, toI
   return next;
 }
 
+const LIBRARY_COLLATOR = new Intl.Collator();
+
 /**
  * Filter and sort library tracks for the inline "Search in Your Library" bar.
  */
@@ -74,20 +76,24 @@ export function filterAndSortLibraryTracks<T extends LibraryTrackLike>(
     );
   });
 
-  const sorted = [...filtered];
   if (sort === "az") {
-    sorted.sort((a, b) => a.song.title.localeCompare(b.song.title));
+    filtered.sort((a, b) => LIBRARY_COLLATOR.compare(a.song.title, b.song.title));
   } else if (sort === "artist") {
-    sorted.sort((a, b) => {
-      const cmp = a.song.artist.localeCompare(b.song.artist);
-      return cmp !== 0 ? cmp : a.song.title.localeCompare(b.song.title);
+    filtered.sort((a, b) => {
+      const cmp = LIBRARY_COLLATOR.compare(a.song.artist, b.song.artist);
+      return cmp !== 0 ? cmp : LIBRARY_COLLATOR.compare(a.song.title, b.song.title);
     });
   } else {
-    const ts = (t: T) =>
-      t.lastPlayedAt ?? (t.lastPlayed ? Date.parse(t.lastPlayed) || 0 : 0);
-    sorted.sort((a, b) => ts(b) - ts(a));
+    const timestamps = new Map<T, number>();
+    for (const t of filtered) {
+      timestamps.set(
+        t,
+        t.lastPlayedAt ?? (t.lastPlayed ? Date.parse(t.lastPlayed) || 0 : 0)
+      );
+    }
+    filtered.sort((a, b) => (timestamps.get(b) ?? 0) - (timestamps.get(a) ?? 0));
   }
-  return sorted;
+  return filtered;
 }
 
 /**
@@ -104,15 +110,20 @@ export function filterAndSortPlaylists<T extends PlaylistLike>(
     : [...playlists];
 
   if (sort === "az" || sort === "artist") {
-    filtered.sort((a, b) => a.name.localeCompare(b.name));
+    filtered.sort((a, b) => LIBRARY_COLLATOR.compare(a.name, b.name));
   } else {
-    const ts = (p: T) =>
-      typeof p.createdAt === "number"
-        ? p.createdAt
-        : p.createdAt
-        ? Date.parse(p.createdAt) || p.id
-        : p.id;
-    filtered.sort((a, b) => ts(b) - ts(a));
+    const timestamps = new Map<T, number>();
+    for (const p of filtered) {
+      timestamps.set(
+        p,
+        typeof p.createdAt === "number"
+          ? p.createdAt
+          : p.createdAt
+          ? Date.parse(p.createdAt) || p.id
+          : p.id
+      );
+    }
+    filtered.sort((a, b) => (timestamps.get(b) ?? 0) - (timestamps.get(a) ?? 0));
   }
   return filtered;
 }

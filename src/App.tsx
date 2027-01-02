@@ -60,11 +60,11 @@ import {
 } from "./lib/playback-store";
 import { mergeTastePreferences } from "./lib/taste-sync";
 import {
+  getDownloadSnapshot,
   publishDownloadProgress,
   removeDownloadFromStore,
   setDownloadRecords,
   upsertDownloadRecord,
-  useDownloadStore,
 } from "./lib/downloads-store";
 import {
   isTauriRuntime,
@@ -223,7 +223,6 @@ export default function App() {
   const [authDiagnostics, setAuthDiagnostics] =
     useState<AuthDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const downloadStore = useDownloadStore();
 
   // Auto-dismiss floating toast after 3 seconds
   useEffect(() => {
@@ -866,16 +865,26 @@ export default function App() {
     [libraryTracks]
   );
 
-  const selectedPlaylist =
-    playlists.find((p) => p.id === selectedPlaylistId) ?? null;
+  const librarySongById = useMemo(() => {
+    const map = new Map<string, Song>();
+    for (const item of libraryTracks) {
+      map.set(item.song.id, item.song);
+    }
+    return map;
+  }, [libraryTracks]);
+
+  const selectedPlaylist = useMemo(
+    () => playlists.find((p) => p.id === selectedPlaylistId) ?? null,
+    [playlists, selectedPlaylistId]
+  );
   const playlistSongs: Song[] = useMemo(
     () =>
       selectedPlaylist
         ? selectedPlaylist.trackIds
-            .map((id) => libraryTracks.find((t) => t.song.id === id)?.song)
+            .map((id) => librarySongById.get(id))
             .filter((s): s is Song => Boolean(s))
         : [],
-    [selectedPlaylist, libraryTracks]
+    [selectedPlaylist, librarySongById]
   );
 
   const handleSelectTab = useCallback((tab: NavTab) => {
@@ -1070,7 +1079,7 @@ export default function App() {
 
   const handleDownloadOffline = useCallback(
     (song: Song) => {
-      if (downloadStore.downloadedIds.has(song.id)) {
+      if (getDownloadSnapshot().downloadedIds.has(song.id)) {
         handleRemoveDownload(song.id);
         return;
       }
@@ -1086,12 +1095,13 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [downloadStore.downloadedIds, handleRemoveDownload, refreshLibrary]
+    [handleRemoveDownload, refreshLibrary]
   );
 
   const handleDownloadCollection = useCallback(
     (songs: Song[]) => {
-      const pending = songs.filter((s) => !downloadStore.downloadedIds.has(s.id));
+      const { downloadedIds } = getDownloadSnapshot();
+      const pending = songs.filter((s) => !downloadedIds.has(s.id));
       if (pending.length === 0) {
         setStatusMessage("All tracks in this collection are already available offline.");
         return;
@@ -1110,7 +1120,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [downloadStore.downloadedIds, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleDislike = useCallback(
@@ -2175,7 +2185,7 @@ export default function App() {
                 lastTasteSyncAt={lastTasteSyncAt}
                 autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
                 trackCount={libraryTracks.length}
-                downloadCount={downloadStore.records.length || downloads.length}
+                downloadCount={getDownloadSnapshot().records.length || downloads.length}
                 playlistCount={playlists.length}
                 onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
                 onSaveBrandPageId={handleSaveBrandPageId}

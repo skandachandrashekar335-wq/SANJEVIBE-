@@ -117,6 +117,10 @@ export function useDownloadEntry(videoId: string | null | undefined): DownloadEn
   );
 }
 
+export function getDownloadSnapshot(): DownloadsSnapshot {
+  return state;
+}
+
 export function useDownloadStore(): DownloadsSnapshot {
   return useSyncExternalStore(
     subscribe,

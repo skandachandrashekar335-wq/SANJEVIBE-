@@ -878,14 +878,14 @@ async fn download_collection(
             },
         );
     }
+    let app_cb = app.clone();
+    let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
+    });
     for s in songs {
-        let app_cb = app.clone();
-        let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
-            let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
-        });
         if let Ok(rec) = state
             .core
-            .download_track_with_progress(&s, Some(on_event))
+            .download_track_with_progress(&s, Some(Arc::clone(&on_event)))
             .await
         {
             completed.push(rec);
@@ -1568,7 +1568,8 @@ pub fn run() {
             // A locked Android WebView can stall event delivery. Never make
             // end-of-track processing wait on UI IPC. Keep one pending value
             // per stream so progress cannot overwrite track changes.
-            let (state_tx, mut states) = tokio::sync::watch::channel(None::<PlaybackStateEvent>);
+            let (state_tx, mut states) =
+                tokio::sync::watch::channel(None::<Arc<PlaybackStateEvent>>);
             let (progress_tx, mut progress) =
                 tokio::sync::watch::channel(None::<sanjevibe_core::models::PlaybackTelemetryEvent>);
             let ui = app.handle().clone();
@@ -1586,7 +1587,7 @@ pub fn run() {
                                     // BEFORE WebView emit so a locked/stalled WebView cannot delay
                                     // wake-lock renewal or media notification transitions.
                                     media_controls::sync_snapshot(&app, &snap, false);
-                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
+                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &*snap);
                                 }).await;
                             }
                         }
@@ -1637,7 +1638,7 @@ pub fn run() {
                         }
                     }
                     if let Some(snap) = tick_core.step_coarse_only().await {
-                        state_tx.send_replace(Some(snap));
+                        state_tx.send_replace(Some(Arc::new(snap)));
                     } else {
                         let now_phase = tick_core.coordinator.phase();
                         let now_active =
