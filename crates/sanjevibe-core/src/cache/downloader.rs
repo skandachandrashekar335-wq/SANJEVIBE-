@@ -211,6 +211,11 @@ async fn download_progressive_inner(
     }
 
     let mut offset = start_offset;
+    let known_total = buf.total_bytes();
+    if known_total > 0 && offset >= known_total {
+        buf.mark_complete();
+        return Ok(offset);
+    }
     let first_end = if offset == 0 {
         let cap = byte_budget
             .or_else(|| {
@@ -308,6 +313,10 @@ async fn download_progressive_inner(
                 byte_budget,
             )
             .await;
+        }
+        Err(CoreError::Http { status: 416, .. }) if start_offset > 0 => {
+            buf.mark_complete();
+            return Ok(offset);
         }
         Err(e) => return Err(e),
     };
@@ -774,6 +783,14 @@ async fn stream_initial_range_to_part(
     to: u64,
     cancel: &CancelToken,
 ) -> Result<RangeReply> {
+    if let Some(t) = total {
+        if t > MAX_AUDIO_FILE_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+            )));
+        }
+        buf.set_total(t);
+    }
     if let Some(cl) = resp.content_length() {
         if cl as usize > MAX_RANGE_MEM_BYTES {
             return Err(CoreError::InvalidState(format!(

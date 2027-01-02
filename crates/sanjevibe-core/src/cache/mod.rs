@@ -308,13 +308,22 @@ impl CacheManager {
                 // so two writers can never touch the same `.part` file concurrently.
                 entry.promoted.store(true, Ordering::Release);
                 entry.writer_cancel.cancel();
-                while !entry.writer_done.load(Ordering::Acquire) {
+                let handoff_deadline =
+                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+                let mut handoff_clean = entry.writer_done.load(Ordering::Acquire);
+                while !handoff_clean {
                     let notified = entry.writer_done_notify.notified();
                     if entry.writer_done.load(Ordering::Acquire) {
+                        handoff_clean = true;
                         break;
                     }
                     tokio::select! {
-                        _ = notified => {}
+                        _ = notified => {
+                            handoff_clean = entry.writer_done.load(Ordering::Acquire);
+                        }
+                        _ = tokio::time::sleep_until(handoff_deadline) => {
+                            break;
+                        }
                         _ = cancel.cancelled() => {
                             return Err(CoreError::InvalidState("playback cancelled".into()));
                         }
@@ -323,7 +332,7 @@ impl CacheManager {
                 if cancel.is_cancelled() {
                     return Err(CoreError::InvalidState("playback cancelled".into()));
                 }
-                if existing_buf.is_complete() && entry.audio_path.exists() {
+                if handoff_clean && existing_buf.is_complete() && entry.audio_path.exists() {
                     if let Some(ref m) = metrics {
                         m.record_trace(LatencyTrace {
                             generation,
@@ -345,7 +354,36 @@ impl CacheManager {
                     });
                 }
                 let start_off = existing_buf.bytes_written();
-                if !existing_buf.is_failed() && !entry.stream.url.is_empty() {
+                let known_total = existing_buf.total_bytes();
+                if handoff_clean
+                    && !existing_buf.is_failed()
+                    && known_total > 0
+                    && start_off >= known_total
+                {
+                    existing_buf.mark_complete();
+                    if existing_buf.is_complete() && entry.audio_path.exists() {
+                        if let Some(ref m) = metrics {
+                            m.record_trace(LatencyTrace {
+                                generation,
+                                request_id,
+                                is_cold: false,
+                                cache_hit: true,
+                                prefetch_hit: true,
+                                progressive: false,
+                                coord_ack_ms,
+                                total_ms: timer.total_ms(),
+                                ..Default::default()
+                            });
+                        }
+                        return Ok(PreparedAudio {
+                            song_id: song.id.clone(),
+                            audio_path: entry.audio_path,
+                            analysis: load_analysis_stub(),
+                            progressive: None,
+                        });
+                    }
+                }
+                if handoff_clean && !existing_buf.is_failed() && !entry.stream.url.is_empty() {
                     // Swap any older/cancelled token from prefetch with the active track's fresh token.
                     existing_buf.set_cancel(cancel.clone());
                     let http_bg = self.http.clone();
@@ -821,6 +859,23 @@ impl CacheManager {
                 Ok(true)
             }
             PrefetchPolicy::BoundedPrebuffer { budget_bytes } => {
+                struct OuterAbortCancelGuard(CancelToken);
+                impl Drop for OuterAbortCancelGuard {
+                    fn drop(&mut self) {
+                        self.0.cancel();
+                    }
+                }
+                struct WriterDoneGuard {
+                    done: Arc<std::sync::atomic::AtomicBool>,
+                    notify: Arc<tokio::sync::Notify>,
+                }
+                impl Drop for WriterDoneGuard {
+                    fn drop(&mut self) {
+                        self.done.store(true, Ordering::Release);
+                        self.notify.notify_waiters();
+                    }
+                }
+
                 let part = unique_part_path(&stream_dest, 0, prefetch_id);
                 let writer_cancel = cancel.clone();
                 let buf = ProgressiveBuffer::new(part, stream_dest.clone(), writer_cancel.clone());
@@ -845,20 +900,44 @@ impl CacheManager {
                     metrics.as_deref(),
                 )
                 .await;
-                let res = download_progressive_with_headers(
-                    &self.http,
-                    &stream.url,
-                    stream.user_agent,
-                    stream.origin,
-                    buf.clone(),
-                    writer_cancel.clone(),
-                    metrics.as_deref(),
-                    0,
-                    Some(budget_bytes),
-                )
-                .await;
-                writer_done.store(true, Ordering::Release);
-                writer_done_notify.notify_waiters();
+
+                // Spawn the writer in an un-aborted inner task so `AbortHandle::abort()` on the
+                // outer coordinator slot triggers `OuterAbortCancelGuard` -> `writer_cancel.cancel()`,
+                // letting the inner task close its `File` cleanly and ALWAYS signal `WriterDoneGuard`.
+                let _outer_guard = OuterAbortCancelGuard(writer_cancel.clone());
+                let http_w = self.http.clone();
+                let url_w = stream.url.clone();
+                let ua_w = stream.user_agent;
+                let origin_w = stream.origin;
+                let buf_w = buf.clone();
+                let cancel_w = writer_cancel.clone();
+                let metrics_w = metrics.clone();
+                let done_w = writer_done.clone();
+                let notify_w = writer_done_notify.clone();
+                let join = tokio::spawn(async move {
+                    let _done_guard = WriterDoneGuard {
+                        done: done_w,
+                        notify: notify_w,
+                    };
+                    download_progressive_with_headers(
+                        &http_w,
+                        &url_w,
+                        ua_w,
+                        origin_w,
+                        buf_w,
+                        cancel_w,
+                        metrics_w.as_deref(),
+                        0,
+                        Some(budget_bytes),
+                    )
+                    .await
+                });
+                let res = match join.await {
+                    Ok(r) => r,
+                    Err(e) => Err(CoreError::InvalidState(format!(
+                        "prefetch writer task ended unexpectedly: {e}"
+                    ))),
+                };
                 match res {
                     Ok(bytes) => {
                         let mut guard = self.prefetch_slot.lock().await;
@@ -1852,5 +1931,244 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn coordinator_abort_before_first_byte_and_after_32kib_hands_off_cleanly() {
+        use crate::playback_coordinator::PlaybackCoordinator;
+
+        // Case A: Abort after 64 KiB committed while server pauses mid-chunk-0
+        let dir = TempDir::new().unwrap();
+        let payload: Vec<u8> = (0..(350 * 1024)).map(|i| (i % 233) as u8).collect();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (base_url, rec) =
+            spawn_controlled_media_server(payload.clone(), Some(64 * 1024), Some(gate.clone()))
+                .await;
+
+        let innertube = Arc::new(InnerTubeClient::new().unwrap());
+        innertube
+            .set_api_base_url_for_tests(Some(format!("{base_url}/youtubei/v1")))
+            .await;
+        let cache = Arc::new(
+            CacheManager::with_http(
+                dir.path(),
+                DEFAULT_CACHE_LIMIT_BYTES,
+                innertube.http_client().clone(),
+            )
+            .unwrap(),
+        );
+        let metrics = Arc::new(PlaybackMetrics::default());
+        let coord = PlaybackCoordinator::new(metrics.clone());
+        let song = test_song("coord_abort_32k");
+
+        let (gen1, tok1) = coord.begin_selection(Some("seed".into()));
+        let pf_task = tokio::spawn({
+            let cache = cache.clone();
+            let song = song.clone();
+            let it = innertube.clone();
+            let m = metrics.clone();
+            async move {
+                cache
+                    .prefetch_next_bounded(
+                        &song,
+                        &it,
+                        "guest",
+                        PrefetchPolicy::BoundedPrebuffer {
+                            budget_bytes: PREFETCH_BUDGET_BYTES,
+                        },
+                        tok1,
+                        Some(m),
+                    )
+                    .await
+            }
+        });
+        coord.replace_prefetch_abort(gen1, pf_task.abort_handle());
+
+        // Wait until >= 32 KiB is flushed to `.part`
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let committed = {
+                let slot = cache.prefetch_slot.lock().await;
+                slot.as_ref()
+                    .and_then(|e| e.buffer.as_ref())
+                    .map_or(0, |b| b.bytes_written())
+            };
+            if committed >= 32 * 1024 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Production `begin_selection()` triggers `prev_token.cancel()` + `AbortHandle::abort()`!
+        let (gen2, tok2) = coord.begin_selection(Some(song.id.clone()));
+        let prep = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cache.prepare_audio_progressive(
+                &song,
+                &innertube,
+                &HashSet::new(),
+                "guest",
+                gen2,
+                1,
+                0.5,
+                tok2,
+                Some(metrics.clone()),
+            ),
+        )
+        .await
+        .expect("promoted playback must not hang after AbortHandle::abort()")
+        .expect("promoted playback must succeed");
+
+        gate.notify_waiters();
+        let _ = pf_task.await;
+        let pb = prep.progressive.unwrap();
+        pb.wait_for_bytes(u64::MAX).await.unwrap();
+        assert_eq!(std::fs::read(&prep.audio_path).unwrap(), payload);
+        assert_eq!(rec.player_calls.load(Ordering::Relaxed), 1);
+
+        // Case B: Abort before first byte (0 KiB committed)
+        let (base_url_b, _rec_b) = spawn_controlled_media_server(payload.clone(), None, None).await;
+        innertube
+            .set_api_base_url_for_tests(Some(format!("{base_url_b}/youtubei/v1")))
+            .await;
+        let song_zero = test_song("coord_abort_0b");
+        let (gen3, tok3) = coord.begin_selection(Some("seed2".into()));
+        let pf_zero = tokio::spawn({
+            let cache = cache.clone();
+            let song = song_zero.clone();
+            let it = innertube.clone();
+            let m = metrics.clone();
+            async move {
+                cache
+                    .prefetch_next_bounded(
+                        &song,
+                        &it,
+                        "guest",
+                        PrefetchPolicy::BoundedPrebuffer {
+                            budget_bytes: PREFETCH_BUDGET_BYTES,
+                        },
+                        tok3,
+                        Some(m),
+                    )
+                    .await
+            }
+        });
+        coord.replace_prefetch_abort(gen3, pf_zero.abort_handle());
+        // Wait just until prefetch_slot is populated (may be 0 bytes written), then abort immediately!
+        for _ in 0..200 {
+            if cache
+                .prefetch_slot
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|e| e.song_id == song_zero.id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let (gen4, tok4) = coord.begin_selection(Some(song_zero.id.clone()));
+        let prep_zero = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cache.prepare_audio_progressive(
+                &song_zero,
+                &innertube,
+                &HashSet::new(),
+                "guest",
+                gen4,
+                1,
+                0.5,
+                tok4,
+                Some(metrics.clone()),
+            ),
+        )
+        .await
+        .expect("0-byte abort promotion must not hang")
+        .expect("0-byte abort promotion must succeed");
+        let _ = pf_zero.await;
+        prep_zero
+            .progressive
+            .unwrap()
+            .wait_for_bytes(u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&prep_zero.audio_path).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn coordinator_abort_100x_concurrent_stress_never_hangs_or_corrupts() {
+        use crate::playback_coordinator::PlaybackCoordinator;
+
+        let dir = TempDir::new().unwrap();
+        let payload: Vec<u8> = (0..(220 * 1024)).map(|i| (i % 197) as u8).collect();
+        let (base_url, _rec) = spawn_controlled_media_server(payload.clone(), None, None).await;
+
+        let innertube = Arc::new(InnerTubeClient::new().unwrap());
+        innertube
+            .set_api_base_url_for_tests(Some(format!("{base_url}/youtubei/v1")))
+            .await;
+        let cache = Arc::new(
+            CacheManager::with_http(
+                dir.path(),
+                DEFAULT_CACHE_LIMIT_BYTES,
+                innertube.http_client().clone(),
+            )
+            .unwrap(),
+        );
+        let metrics = Arc::new(PlaybackMetrics::default());
+        let coord = PlaybackCoordinator::new(metrics.clone());
+
+        for i in 0..100u64 {
+            let song = test_song(&format!("stress_{i:03}"));
+            let (gen_pf, tok_pf) = coord.begin_selection(Some(format!("seed_{i}")));
+            let pf_task = tokio::spawn({
+                let cache = cache.clone();
+                let song = song.clone();
+                let it = innertube.clone();
+                let m = metrics.clone();
+                async move {
+                    cache
+                        .prefetch_next_bounded(
+                            &song,
+                            &it,
+                            "guest",
+                            PrefetchPolicy::BoundedPrebuffer {
+                                budget_bytes: PREFETCH_BUDGET_BYTES,
+                            },
+                            tok_pf,
+                            Some(m),
+                        )
+                        .await
+                }
+            });
+            coord.replace_prefetch_abort(gen_pf, pf_task.abort_handle());
+            if i % 3 != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis((i % 7) + 1)).await;
+            }
+            let (gen_play, tok_play) = coord.begin_selection(Some(song.id.clone()));
+            let prep = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                cache.prepare_audio_progressive(
+                    &song,
+                    &innertube,
+                    &HashSet::new(),
+                    "guest",
+                    gen_play,
+                    i + 1,
+                    0.5,
+                    tok_play,
+                    Some(metrics.clone()),
+                ),
+            )
+            .await
+            .expect("100x coordinator abort promotion must never hang")
+            .expect("100x coordinator abort promotion must succeed");
+            let _ = pf_task.await;
+            if let Some(pb) = prep.progressive {
+                pb.wait_for_bytes(u64::MAX).await.unwrap();
+            }
+            assert_eq!(std::fs::read(&prep.audio_path).unwrap(), payload);
+        }
     }
 }

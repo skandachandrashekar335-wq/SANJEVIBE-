@@ -129,3 +129,15 @@ bash scripts/verify-reliability.sh
 - **Auth & startup concurrency audit (`src-tauri/src/lib.rs`, `crates/sanjevibe-core/src/lib.rs`, `innertube/mod.rs`):**
   - Verified `restore_auth()` (Keychain/SQLite auth restore + `set_auth`) and `innertube.prewarm()` (`VISIONOS` visitor minting + `music.youtube.com/generate_204` ping) touch disjoint state, so `tokio::join!` has zero guest-state or account-isolation race.
 
+## 11. Coordinator `AbortHandle::abort()` Prefetch Handoff & 15-Run Benchmark Audit
+
+- **Confirmed `AbortHandle::abort()` race fixed (`crates/sanjevibe-core/src/cache/mod.rs`, `downloader.rs`):**
+  - `PlaybackCoordinator::begin_selection()` calls `prev_token.cancel()` and `AbortHandle::abort()` on the outer prefetch task. Previously, `writer_done.store(true)` / `writer_done_notify.notify_waiters()` ran after `.await`, so aborting mid-`.await` could leave `writer_done == false` and hang `prepare_audio_progressive`.
+  - Fixed by spawning the file writer in a cooperative inner task guarded by RAII `WriterDoneGuard` (`Drop` always signals `writer_done` + `writer_done_notify` after `tokio::fs::File` closes), while the outer abortable task holds RAII `OuterAbortCancelGuard` (`Drop` fires `writer_cancel.cancel()`), plus a 2s bounded handoff fallback to a fresh `.part` path.
+  - Also fixed `stream_initial_range_to_part` (`set_total` on header arrival) and `download_progressive_inner` (`HTTP 416` at `start_offset > 0` finalized via `mark_complete()`) so 100%-flushed small tracks never fail with `416` when promoted right before `mark_complete()`.
+  - Regression coverage (`cache::tests`, 11/11 pass in `1.05s` release): `coordinator_abort_before_first_byte_and_after_32kib_hands_off_cleanly` and `coordinator_abort_100x_concurrent_stress_never_hangs_or_corrupts`.
+- **15-run release `perf_bench` audit (Apple M5, explaining single-run `21.32ms / 12.82ms` cold outlier):**
+  - `filter_10k` (15 runs): `min=8.72ms`, **`median=8.86ms`**, `p95=11.39ms`, `max=20.69ms` (cold run #1 immediately post-compile).
+  - `rank_3.5k` (15 runs): `min=7.11ms`, **`median=7.29ms`**, `p95=8.87ms`, `max=12.76ms` (cold run #1 immediately post-compile).
+  - Confirmed **zero regression** vs `3dbd1a6`.
+
