@@ -200,7 +200,13 @@ impl CacheManager {
         metrics: Option<Arc<PlaybackMetrics>>,
     ) -> Result<PreparedAudio> {
         let mut timer = StageTimer::new();
-        let _ = self.db.upsert_song(song);
+        {
+            let db_bg = self.db.clone();
+            let song_bg = song.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = db_bg.upsert_song(&song_bg);
+            });
+        }
 
         let load_analysis_stub = || {
             let analysis_path = self.lru.analysis_path(&song.id);
@@ -245,7 +251,11 @@ impl CacheManager {
 
         // Tier 1: Completed local LRU audio cache
         if let Some(existing) = self.lru.existing_audio_path(&song.id) {
-            self.lru.touch(&song.id);
+            let lru_bg = self.lru.clone();
+            let sid_bg = song.id.clone();
+            tokio::task::spawn_blocking(move || {
+                lru_bg.touch(&sid_bg);
+            });
             if let Some(ref m) = metrics {
                 m.cache_hits.fetch_add(1, Ordering::Relaxed);
                 m.record_trace(LatencyTrace {
@@ -760,6 +770,19 @@ impl CacheManager {
             PrefetchPolicy::BoundedPrebuffer { budget_bytes } => {
                 let part = unique_part_path(&stream_dest, 0, 0);
                 let buf = ProgressiveBuffer::new(part, stream_dest.clone(), cancel.clone());
+                self.replace_prefetch(
+                    PrefetchEntry {
+                        song_id: song.id.clone(),
+                        account_scope: account_scope.to_string(),
+                        stream: stream.clone(),
+                        buffer: Some(buf.clone()),
+                        bytes_fetched: 0,
+                        audio_path: stream_dest.clone(),
+                        created_at: std::time::Instant::now(),
+                    },
+                    metrics.as_deref(),
+                )
+                .await;
                 let bytes = match download_progressive_with_headers(
                     &self.http,
                     &stream.url,
@@ -779,22 +802,19 @@ impl CacheManager {
                             m.prefetch_misses.fetch_add(1, Ordering::Relaxed);
                         }
                         buf.mark_failed("prefetch failed".into());
+                        let mut guard = self.prefetch_slot.lock().await;
+                        if guard.as_ref().is_some_and(|e| e.song_id == song.id) {
+                            *guard = None;
+                        }
                         return Ok(false);
                     }
                 };
-                self.replace_prefetch(
-                    PrefetchEntry {
-                        song_id: song.id.clone(),
-                        account_scope: account_scope.to_string(),
-                        stream,
-                        buffer: Some(buf),
-                        bytes_fetched: bytes,
-                        audio_path: stream_dest,
-                        created_at: std::time::Instant::now(),
-                    },
-                    metrics.as_deref(),
-                )
-                .await;
+                let mut guard = self.prefetch_slot.lock().await;
+                if let Some(entry) = guard.as_mut() {
+                    if entry.song_id == song.id {
+                        entry.bytes_fetched = bytes;
+                    }
+                }
                 Ok(true)
             }
             PrefetchPolicy::Disabled => Ok(false),

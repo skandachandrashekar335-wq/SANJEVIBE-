@@ -184,7 +184,16 @@ impl InnerTubeClient {
     /// `VISIONOS` `visitorData` token so cold first-play avoids 2–5s of handshake overhead.
     pub async fn prewarm(&self) {
         let t0 = Instant::now();
-        let _ = self.mint_visitor_id(&VISIONOS).await;
+        let ytmusic_ping = async {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                self.http
+                    .head("https://music.youtube.com/generate_204")
+                    .send(),
+            )
+            .await;
+        };
+        let (_, _) = tokio::join!(self.mint_visitor_id(&VISIONOS), ytmusic_ping);
         tracing::info!(
             "innertube prewarm completed in {} ms (visionos_visitor_ready={})",
             t0.elapsed().as_millis(),

@@ -380,11 +380,10 @@ export default function App() {
       if (pList.length > 0) setPresets(pList);
       setAuthState(auth);
       setAuthDiagnostics(diag);
-      await refreshAudioState();
     } catch {
       // Non-fatal during initial mount
     }
-  }, [refreshAudioState]);
+  }, []);
 
   const refreshTasteSelection = useCallback(async (forceSync = false) => {
     if (!isTauriRuntime()) return;
@@ -653,6 +652,7 @@ export default function App() {
       }
       if (!isVinylMode) {
         void refreshLibrary();
+        void refreshAudioState();
         // Fast local hero preview first, then live InnerTube full-Home taste sync in background
         void refreshTasteSelection(false).then(() => refreshTasteSelection(true));
       }
@@ -1214,8 +1214,24 @@ export default function App() {
 
   const handleNext = useCallback(() => {
     const reqId = ++playReqIdRef.current;
-    const nextTrack = playback.manualQueue[0] ?? playback.queue[playback.queueIndex + 1];
+    const pb = playbackRef.current;
+    const nextTrack = pb.manualQueue[0] ?? pb.queue[pb.queueIndex + 1];
     resetPlaybackTelemetry(nextTrack?.duration ?? 0, "resolving");
+    if (nextTrack) {
+      setPlayback((prev) => ({
+        ...prev,
+        track: nextTrack,
+        artworkUrl: upgradeArtworkUrl(nextTrack.thumbnail, nextTrack.id, 1200),
+        isLoading: true,
+        isPlaying: false,
+        isMixing: false,
+        positionSec: 0,
+        bufferRatio: 0,
+        phase: "resolving",
+        durationSec: nextTrack.duration ?? 0,
+        error: null,
+      }));
+    }
     void sanjeVibeApi
       .nextTrack()
       .then((snap) => {
@@ -1227,12 +1243,28 @@ export default function App() {
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not skip track: ${msg}`);
       });
-  }, [applyPlaybackSnapshot, playback.manualQueue, playback.queue, playback.queueIndex]);
+  }, [applyPlaybackSnapshot]);
 
   const handlePrevious = useCallback(() => {
     const reqId = ++playReqIdRef.current;
-    const prevTrack = playback.queue[playback.queueIndex - 1] ?? playback.track;
+    const pb = playbackRef.current;
+    const prevTrack = pb.queue[pb.queueIndex - 1] ?? pb.track;
     resetPlaybackTelemetry(prevTrack?.duration ?? 0, "resolving");
+    if (prevTrack) {
+      setPlayback((prev) => ({
+        ...prev,
+        track: prevTrack,
+        artworkUrl: upgradeArtworkUrl(prevTrack.thumbnail, prevTrack.id, 1200),
+        isLoading: true,
+        isPlaying: false,
+        isMixing: false,
+        positionSec: 0,
+        bufferRatio: 0,
+        phase: "resolving",
+        durationSec: prevTrack.duration ?? 0,
+        error: null,
+      }));
+    }
     void sanjeVibeApi
       .previousTrack()
       .then((snap) => {
@@ -1244,7 +1276,7 @@ export default function App() {
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not play previous track: ${msg}`);
       });
-  }, [applyPlaybackSnapshot, playback.queue, playback.queueIndex, playback.track]);
+  }, [applyPlaybackSnapshot]);
 
   const handleVolumeChange = useCallback(
     (vol: number) =>

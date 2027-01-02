@@ -1545,9 +1545,11 @@ pub fn run() {
 
             let restore_core = core.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = restore_core.restore_auth().await;
-                // Background DNS/TLS/VISIONOS visitorData pre-warm so cold first-play starts fast
-                restore_core.innertube.prewarm().await;
+                // Parallelize keychain/SQLite auth restore with VISIONOS + YT Music DNS/TLS prewarm.
+                let (_, _) = tokio::join!(
+                    restore_core.restore_auth(),
+                    restore_core.innertube.prewarm()
+                );
             });
 
             // Initialize OS MediaControls (macOS F7/F8/F9 & Control Center / Windows SMTC) on main thread

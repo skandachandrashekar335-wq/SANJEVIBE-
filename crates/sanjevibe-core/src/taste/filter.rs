@@ -320,13 +320,11 @@ fn strip_brackets_into(src: &str, open: char, close: char, out: &mut String) {
     out.clear();
     out.reserve(src.len());
     let mut depth = 0usize;
-    let mut buf_start = 0usize;
     let mut buf = String::new();
     for ch in src.chars() {
         if ch == open {
             depth += 1;
             buf.clear();
-            buf_start = out.len();
         } else if ch == close && depth > 0 {
             depth -= 1;
             let inner = buf.as_str();
@@ -351,7 +349,6 @@ fn strip_brackets_into(src: &str, open: char, close: char, out: &mut String) {
             .iter()
             .any(|k| inner.contains(k));
             if !is_noise {
-                out.truncate(buf_start);
                 out.push(open);
                 out.push_str(inner);
                 out.push(close);

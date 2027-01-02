@@ -88,3 +88,31 @@ fast find --resources -- ./target/release/build/sanjevibe-core/3bb850f98c0dd564/
 fast find -- node --experimental-strip-types --test src/lib/*.test.ts
 bash scripts/verify-reliability.sh
 ```
+
+## 8. Playback Latency & Startup Optimization Pass
+
+### Stream & Cache Hot-Path Improvements
+- **Incremental chunk-0 streaming (`crates/sanjevibe-core/src/cache/downloader.rs`):** Added `stream_initial_range_to_part` (`RangeReply::StreamedPartial`) for `from == 0` so chunk 0 flushes to `.part` and publishes `buf.record_written` every `32 KiB` (`SINGLE_GET_FLUSH_INTERVAL`) instead of buffering the entire `256 KiB` chunk in RAM before Symphonia can read byte 0.
+- **Early `prefetch_slot` publication (`crates/sanjevibe-core/src/cache/mod.rs`):** `prefetch_next_bounded` now publishes `PrefetchEntry` (resolved `StreamInfo` + live `ProgressiveBuffer`) into `prefetch_slot` immediately after `resolve_stream_excluding_with_cancel`, before downloading the `256 KiB` prebuffer. Skipping mid-prefetch promotes the in-flight buffer instead of repeating `/player` and restarting from byte 0.
+- **Non-blocking cache metadata (`crates/sanjevibe-core/src/cache/mod.rs`, `lru.rs`):** Moved `db.upsert_song` and `lru.touch` off the `prepare_audio_progressive` critical path into `tokio::task::spawn_blocking`, avoiding synchronous SQLite `Mutex<Connection>` and extra `stat`/write-open syscalls on Tier 0/1 cache hits.
+- **Parallel startup prewarm (`crates/sanjevibe-core/src/innertube/mod.rs`, `src-tauri/src/lib.rs`):** Parallelized `restore_auth()` and `innertube.prewarm()` (`tokio::join!`) and added a concurrent `HEAD https://music.youtube.com/generate_204` ping alongside `VISIONOS` visitor minting so both `www.youtube.com` and `music.youtube.com` DNS/TLS pools are warm before first play/search.
+
+### Startup & UI Responsiveness Improvements
+- **Isolated download-store subscriptions (`src/components/SearchBrowseView.tsx`, `src/components/SettingsView.tsx`):** Moved `useDownloadStore()` out of the `SearchBrowseView` root into a memoized `DownloadsModeView` child (rendered only when `mode === "downloads"`), and subscribed `SettingsView` directly to `useDownloadStore()` so `downloadCount` stays live without re-rendering `App`.
+- **Memoized library filtering (`src/components/SearchBrowseView.tsx`):** Wrapped `likedSongs`, `downloadedIds`, `filteredTracks`, `filteredPlaylists`, and `filteredSongs` in `useMemo`.
+- **Leaner startup & optimistic skip (`src/App.tsx`):** Deferred `refreshAudioState()` (4 DSP/mixer IPCs) out of `refreshLibrary()` so track/playlist/download mutations no longer re-fetch DSP config, and added optimistic `setPlayback` track/artwork/loading updates to `handleNext` and `handlePrevious` using `playbackRef.current`.
+
+### Release Verification After Final Edits
+- `bash scripts/verify-reliability.sh`: **ALL CHECKS PASSED** (`173` core lib tests, `15` `perf_latency` tests, `12` `recommendation_eval` tests, `6` `regression_shield` tests, `10` desktop tests, `cargo fmt --check`, strict `clippy`, `npm run build`, `33` frontend tests, `npm audit`, Python release-classifier self-tests, `git diff --check`).
+- Release `real_pcm_callback_drains_100_consecutive_natural_eof_transitions`: `finished=50 swapped=50 cb_n=50 p50=4.03ms p95=4.99ms max=5.01ms` (`3.25s`, vs `p50=4.38ms` baseline).
+- Release `progressive_streaming_starts_before_full_body_finishes`: `ok` in `1.02s`.
+- Release `single_seed_empty_queue_autoplay_discovers_and_advances_100_transitions`: `ok` in `26.35s`.
+
+## 9. Independent Review of `89d073f` & `5ec3283` + Benchmark Command Investigation
+
+- **Commit `89d073f` review:** Regex word-boundary matching, `first_artist_fast`, `cosine_similarity_tags`, and MMR slice scans were verified equivalent, with **one edge-case bug fixed**: `strip_brackets_into` in `taste/filter.rs` truncated `out` on outer `')'` in nested brackets like `"Song (Live (2024))"`; removing `buf_start`/`out.truncate` restored exact parity with the prior implementation.
+- **Commit `5ec3283` review:** Two UI reactivity regressions were caught and fixed:
+  1. `SettingsView.tsx` now subscribes to `useDownloadStore()` directly so `downloadCount` updates live after removing `useDownloadStore()` from `App.tsx`.
+  2. `PlayerBar.tsx` keeps `seekDrag` state so `PlayerTopProgressBar` tracks scrubbing live while still isolating 12.5 Hz `usePlaybackTelemetry()` re-renders inside `PlayerTopProgressBar` and `PlayerScrubber`.
+- **Previous `fast check` exit code `1` cause:** `fast check -- node --experimental-strip-types --test src/lib/*.test.ts` exited `1` because `fast check` re-runs the command stored from the preceding `fast find` automatically and rejects passing another command after `--` (printing: `check compares your edit with the last fast find, which already knows the command. Give a command only with a limit, such as --max-memory 512MiB.`).
+

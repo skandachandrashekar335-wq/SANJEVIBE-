@@ -244,8 +244,45 @@ async fn download_progressive_inner(
     )
     .await;
 
-    let (first_bytes, total_opt) = match first_res {
-        Ok(RangeReply::Partial(bytes, total)) => (bytes, total),
+    let (offset_after_first, total_opt, mut file) = match first_res {
+        Ok(RangeReply::Partial(bytes, total)) => {
+            if offset.saturating_add(bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
+                return Err(CoreError::InvalidState(format!(
+                    "audio stream exceeds max size cap ({MAX_AUDIO_FILE_BYTES})"
+                )));
+            }
+            if let Some(t) = total {
+                if t > MAX_AUDIO_FILE_BYTES {
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
+                buf.set_total(t);
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(start_offset == 0)
+                .open(buf.part_path())
+                .await?;
+            file.seek(SeekFrom::Start(offset)).await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+            let next_off = offset.saturating_add(bytes.len() as u64);
+            buf.record_written(next_off);
+            (next_off, total, file)
+        }
+        Ok(RangeReply::StreamedPartial(written, total, file)) => {
+            if let Some(t) = total {
+                if t > MAX_AUDIO_FILE_BYTES {
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
+                buf.set_total(t);
+            }
+            (offset.saturating_add(written), total, file)
+        }
         Ok(RangeReply::Full(resp)) => {
             return stream_body(resp, chunk_t0, buf, cancel, byte_budget).await
         }
@@ -274,34 +311,11 @@ async fn download_progressive_inner(
         Err(e) => return Err(e),
     };
 
-    if offset.saturating_add(first_bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
-        return Err(CoreError::InvalidState(format!(
-            "audio stream exceeds max size cap ({MAX_AUDIO_FILE_BYTES})"
-        )));
-    }
-    if let Some(t) = total_opt {
-        if t > MAX_AUDIO_FILE_BYTES {
-            return Err(CoreError::InvalidState(format!(
-                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
-            )));
-        }
-        buf.set_total(t);
-    }
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(start_offset == 0)
-        .open(buf.part_path())
-        .await?;
-    file.seek(SeekFrom::Start(offset)).await?;
-    file.write_all(&first_bytes).await?;
-    file.flush().await?;
-    offset = offset.saturating_add(first_bytes.len() as u64);
-    buf.record_written(offset);
+    let first_len = offset_after_first.saturating_sub(offset);
+    offset = offset_after_first;
 
     let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
-    let measured_bps = first_bytes.len() as f64 / elapsed_s;
+    let measured_bps = first_len as f64 / elapsed_s;
 
     if let Some(m) = metrics {
         m.record_throughput_bps(measured_bps);
@@ -318,7 +332,7 @@ async fn download_progressive_inner(
         None => {
             // Only finalize chunk 0 when the server returned a genuinely short response;
             // never finalize a full 256 KiB slice just because Content-Range total was "*".
-            if start_offset == 0 && (first_bytes.len() as u64) < requested_first_len {
+            if start_offset == 0 && first_len < requested_first_len {
                 file.sync_all().await?;
                 drop(file);
                 buf.mark_complete();
@@ -414,6 +428,9 @@ async fn download_progressive_inner(
                 if total == 0 && got < target_chunk {
                     break;
                 }
+            }
+            Ok(RangeReply::StreamedPartial(..)) => {
+                unreachable!("streamed partial is only returned for chunk 0")
             }
             Err(CoreError::Http { status: 416, .. }) if total == 0 && offset > 0 => {
                 break;
@@ -576,6 +593,7 @@ async fn stream_body(
 #[derive(Debug)]
 enum RangeReply {
     Partial(Vec<u8>, Option<u64>),
+    StreamedPartial(u64, Option<u64>, tokio::fs::File),
     Full(reqwest::Response),
 }
 
@@ -701,6 +719,14 @@ async fn fetch_range_once_cancel(
                         }
                     }
                     let total = cr.and_then(parse_content_range_total);
+                    if from == 0 {
+                        if let Some((buf, start)) = timing {
+                            return stream_initial_range_to_part(
+                                resp, buf, start, total, from, to, cancel,
+                            )
+                            .await;
+                        }
+                    }
                     let bytes = tokio::select! {
                         b = read_timed(resp, MAX_RANGE_MEM_BYTES,timing) => b?,
                         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
@@ -736,6 +762,70 @@ async fn fetch_range_once_cancel(
         }
     }
     Err(last_err.unwrap_or_else(|| CoreError::InvalidState("range request failed".into())))
+}
+
+async fn stream_initial_range_to_part(
+    mut resp: reqwest::Response,
+    buf: &ProgressiveBuffer,
+    start: Instant,
+    total: Option<u64>,
+    from: u64,
+    to: u64,
+    cancel: &CancelToken,
+) -> Result<RangeReply> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_RANGE_MEM_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "response exceeded size limit ({cl} > {MAX_RANGE_MEM_BYTES})"
+            )));
+        }
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(buf.part_path())
+        .await?;
+    let mut written: u64 = 0;
+    let mut unflushed: u64 = 0;
+    loop {
+        let next = tokio::select! {
+            c = resp.chunk() => c?,
+            _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if written == 0 {
+            buf.record_first_byte_ms(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if written.saturating_add(chunk.len() as u64) > MAX_RANGE_MEM_BYTES as u64 {
+            return Err(CoreError::InvalidState(format!(
+                "response body exceeded size limit ({MAX_RANGE_MEM_BYTES})"
+            )));
+        }
+        file.write_all(&chunk).await?;
+        written = written.saturating_add(chunk.len() as u64);
+        unflushed = unflushed.saturating_add(chunk.len() as u64);
+        if unflushed >= SINGLE_GET_FLUSH_INTERVAL {
+            file.flush().await?;
+            buf.record_written(written);
+            unflushed = 0;
+        }
+    }
+    if written == 0 {
+        return Err(CoreError::InvalidState(format!(
+            "empty range response for {from}-{to}"
+        )));
+    }
+    if unflushed > 0 {
+        file.flush().await?;
+        buf.record_written(written);
+    }
+    Ok(RangeReply::StreamedPartial(written, total, file))
 }
 
 /// Progressively downloads a YouTube HLS audio stream (`itag 234`/`233` ADTS AAC segments),
