@@ -665,13 +665,20 @@ pub fn compute_adaptive_snapshot(events: &[TasteEvent], now_epoch: i64) -> Adapt
 /// sparse cluster tags and the listener's active session / long-term preference vectors.
 pub fn cosine_similarity_song(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> (f64, f64) {
     let tags = extract_track_clusters(song);
+    cosine_similarity_tags(&tags, snapshot)
+}
+
+pub(crate) fn cosine_similarity_tags(
+    tags: &[String],
+    snapshot: &AdaptiveTasteSnapshot,
+) -> (f64, f64) {
     if tags.is_empty() {
         return (0.0, 0.0);
     }
     let cand_norm = (tags.len() as f64).sqrt();
     let mut lt_dot = 0.0f64;
     let mut sess_dot = 0.0f64;
-    for tag in &tags {
+    for tag in tags {
         if let Some(&v) = snapshot.cluster_scores.get(tag) {
             if v > 0.0 {
                 lt_dot += v;
@@ -810,7 +817,7 @@ pub fn score_song_affinity(song: &Song, snapshot: &AdaptiveTasteSnapshot) -> f64
     if let Some(t_boost) = snapshot.transition_boosts.get(&song.id) {
         score += t_boost;
     }
-    let (lt_cos, sess_cos) = cosine_similarity_song(song, snapshot);
+    let (lt_cos, sess_cos) = cosine_similarity_tags(&clusters, snapshot);
     score += lt_cos * 1.4 + sess_cos * 2.1;
     if snapshot.recently_skipped_ids.contains(&song.id) {
         score -= 3.0;

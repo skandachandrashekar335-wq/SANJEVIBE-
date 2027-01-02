@@ -7,7 +7,8 @@
 use crate::models::Song;
 use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
 use crate::taste::filter::{
-    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk_with_prefs, is_unwanted_remix,
+    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk_with_prefs,
+    is_unwanted_remix, write_canonical_track_key,
 };
 use crate::taste::{detect_track_language, is_song_excluded, split_artists, TrackLanguage};
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,7 @@ pub fn fuse_dual_graph_mix(
         RecommendationMode::AdaptiveTasteMix => 0.65,
         RecommendationMode::ExactYoutubeOrder => 0.0,
     };
+    let mut key_buf = String::with_capacity(64);
     let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if snapshot.hard_blocked_ids.contains(&s.id)
@@ -224,25 +226,26 @@ pub fn fuse_dual_graph_mix(
                 diag.junk_filtered += 1;
                 continue;
             }
-            let canon = canonical_track_key(&s);
-            if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&canon) {
+            write_canonical_track_key(&s, &mut key_buf);
+            if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&key_buf) {
                 continue;
             }
-            let hits = source_hits.get(&canon).copied().unwrap_or(1);
+            let hits = source_hits.get(&key_buf).copied().unwrap_or(1);
             let agreement = match hits {
                 0 | 1 => 0.0,
                 2 => 0.35,
                 _ => 0.65,
             };
             let rrf_bonus = if hits >= 2 {
-                (rrf_scores.get(&canon).copied().unwrap_or(0.0) * 12.0).min(0.50)
+                (rrf_scores.get(&key_buf).copied().unwrap_or(0.0) * 12.0).min(0.50)
             } else {
                 0.0
             };
-            if !seen_ids.insert(s.id.clone()) || !seen_keys.insert(canon) {
+            if !seen_ids.insert(s.id.clone()) || seen_keys.contains(&key_buf) {
                 diag.deduped += 1;
                 continue;
             }
+            seen_keys.insert(key_buf.clone());
 
             let cand_lang = detect_track_language(&s.title, &s.artist);
             let is_cross_lang = seed_lang != TrackLanguage::Unknown
@@ -317,19 +320,6 @@ pub fn fuse_dual_graph_mix(
         }
 
         let best_score = main_pool[0].0;
-        let window_artists: HashSet<&str> = recent_artists
-            .iter()
-            .rev()
-            .take(3)
-            .map(String::as_str)
-            .filter(|a| !a.is_empty())
-            .collect();
-        let window_movies: HashSet<&str> = recent_movies
-            .iter()
-            .rev()
-            .take(2)
-            .filter_map(|m| m.as_deref())
-            .collect();
 
         // Lightweight Maximal Marginal Relevance (MMR) selection over top candidate slice:
         // balances relevance score against artist, movie/album, and language redundancy.
@@ -344,7 +334,12 @@ pub fn fuse_dual_graph_mix(
         let mut best_mmr_val = f64::NEG_INFINITY;
         for (i, (sc, s)) in main_pool.iter().take(search_limit).enumerate() {
             let a = primary_artist_key(s);
-            let is_repeat_artist = !a.is_empty() && window_artists.contains(a.as_str());
+            let is_repeat_artist = !a.is_empty()
+                && recent_artists
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|wa| !wa.is_empty() && wa == &a);
             let score_floor = if is_repeat_artist {
                 best_score - 2.5
             } else {
@@ -364,7 +359,14 @@ pub fn fuse_dual_graph_mix(
             if is_repeat_artist {
                 max_sim = max_sim.max(0.85);
             }
-            if mv.as_deref().is_some_and(|m| window_movies.contains(m)) {
+            if mv.as_deref().is_some_and(|m| {
+                recent_movies
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .flatten()
+                    .any(|wm| wm == m)
+            }) {
                 max_sim = max_sim.max(0.90);
             }
             // Genuine MMR trade-off: exploration_ratio = 0.0 is pure relevance (lambda = 1.0),
