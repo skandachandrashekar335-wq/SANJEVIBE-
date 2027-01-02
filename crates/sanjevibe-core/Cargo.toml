@@ -6,7 +6,7 @@ license.workspace = true
 description = "Pure Rust shared audio, DSP, InnerTube, cache, lyrics, and analysis core for SanjeVibe"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.15"
 opus-decoder = "0.1.1"
