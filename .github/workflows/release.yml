@@ -2,6 +2,7 @@ name: Release (4-Platform Public Pipeline)
 
 on:
   push:
+    branches: [release/endgame]
     tags:
       # Strict SemVer stable tags only; pre-release tags (*-alpha*, *-beta*, *-rc*) NEVER trigger stable publish.
       - "v[0-9]*.[0-9]*.[0-9]*"
@@ -37,7 +38,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || (github.ref == 'refs/heads/release/endgame' && 'v2.0.0') || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -46,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.cls.outputs.tag }}
+      source: ${{ steps.cls.outputs.source }}
       base_version: ${{ steps.cls.outputs.base_version }}
       channel: ${{ steps.cls.outputs.channel }}
       mode: ${{ steps.cls.outputs.mode }}
@@ -57,7 +59,7 @@ jobs:
       - name: Check out target tag/ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.sha }}
           fetch-depth: 0
       - name: Check out release classifier from current workflow commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -69,7 +71,7 @@ jobs:
         id: cls
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REL_TAG: ${{ inputs.tag || github.ref_name }}
+          REL_TAG: ${{ inputs.tag || (github.ref == 'refs/heads/release/endgame' && 'v2.0.0') || github.ref_name }}
           REL_MODE: ${{ inputs.mode || 'auto' }}
           REL_EVENT: ${{ github.event_name }}
           REL_EXPECTED_COMMIT: ${{ inputs.expected_commit || '' }}
@@ -80,6 +82,14 @@ jobs:
           python3 release-tools/scripts/test_release_classifier.py
           CHECKOUT_SHA="$(git rev-parse HEAD)"
           TAG_SHA="$(git rev-list -n 1 "refs/tags/${REL_TAG}" 2>/dev/null || echo "$CHECKOUT_SHA")"
+          if [[ "$GITHUB_REF" == refs/heads/release/endgame && "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$CHECKOUT_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+            if git show-ref --verify --quiet "refs/tags/$REL_TAG"; then
+              echo "::error::Endgame tag already exists"
+              exit 1
+            fi
+          fi
+          echo "source=$CHECKOUT_SHA" >> "$GITHUB_OUTPUT"
           EXISTING_ASSETS="[]"
           if [ "$REL_MODE" != "verify_only" ]; then
             if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${REL_TAG}" >/tmp/sv-rel.json 2>/dev/null; then
@@ -106,7 +116,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -141,7 +151,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -168,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -258,7 +268,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -324,7 +334,7 @@ jobs:
     with:
       tag: ${{ needs.classify.outputs.tag }}
       version_code: ${{ fromJSON(needs.classify.outputs.version_code) }}
-      ref: ${{ needs.classify.outputs.tag }}
+      ref: ${{ needs.classify.outputs.source }}
 
   release-ios:
     name: Build iOS (unsigned .ipa — experimental)
@@ -334,7 +344,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -417,7 +427,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
@@ -480,7 +490,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.classify.outputs.tag }}
+          ref: ${{ needs.classify.outputs.source }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
@@ -503,10 +513,12 @@ jobs:
             exit 1
           fi
           cd release-assets
+          mkdir -p ../endgame
           for asset in SanjeVibe-v${RELEASE_TAG#v}-android.apk SanjeVibe_${RELEASE_TAG#v}_aarch64.dmg SanjeVibe_${RELEASE_TAG#v}_x64-setup.exe SanjeVibe_${RELEASE_TAG#v}_x64_en-US.msi SanjeVibe-v${RELEASE_TAG#v}-ios-unsigned.ipa altstore.json; do
             test -s "$asset" || { echo "::error::Missing $asset"; exit 1; }
+            cp "$asset" ../endgame/
           done
-          rm -f SHA256SUMS.txt
+          cd ../endgame
           find . -maxdepth 1 -type f ! -name "SHA256SUMS.txt" -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
       - name: Publish Stable GitHub Release (never overwrites existing assets)
@@ -515,6 +527,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.classify.outputs.tag }}
+          target_commitish: ${{ needs.classify.outputs.source }}
           name: "SanjeVibe — Endgame"
           draft: false
           prerelease: false
@@ -522,7 +535,7 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           overwrite_files: false
-          files: release-assets/*
+          files: endgame/*
           body: |
             > **Unofficial, independent, open-source client (GPL-3.0).** Not affiliated with YouTube, Google, Spotify, or Apple. See [DISCLAIMER.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/DISCLAIMER.md) and [PRIVACY.md](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/blob/main/PRIVACY.md).
 
