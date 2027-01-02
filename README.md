@@ -18,16 +18,16 @@ Choose one package from the [latest stable release](https://github.com/skandacha
 
 | Device | Download | Compatibility and signing |
 | --- | --- | --- |
-| Android | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | ARM64 and ARMv7 · signed |
-| macOS | [Disk image](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | Apple Silicon · ad-hoc signature · no notarization |
-| Windows | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | x64 · unsigned |
-| iOS | [IPA](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) · [AltStore source](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | Experimental · requires signing · Google Sign-In disabled |
+| Android | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe-v2.0.0-android.apk) | ARM64 and ARMv7 · signed |
+| macOS | [Disk image](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe_2.0.0_aarch64.dmg) | Apple Silicon · ad-hoc signature · no notarization |
+| Windows | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe_2.0.0_x64-setup.exe) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe_2.0.0_x64_en-US.msi) | x64 · unsigned |
+| iOS | [IPA](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe-v2.0.0-ios-unsigned.ipa) · [AltStore source](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/altstore.json) | Experimental · requires signing · Google Sign-In disabled |
 
 GitHub’s **Source code** archives contain the project files. For normal installation, use the table above.
 
 ### Verify your download
 
-Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) from the same release. The examples use Endgame filenames. Substitute your downloaded filename if it differs. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
+Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SHA256SUMS.txt) from the same release. The examples use Endgame filenames. Substitute your downloaded filename if it differs. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
 
 ```sh
 # macOS
