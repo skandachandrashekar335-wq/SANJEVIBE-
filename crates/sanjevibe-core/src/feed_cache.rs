@@ -52,7 +52,10 @@ impl FeedEpochGuard {
             return false;
         }
         if let Some(scope) = incoming_scope.map(str::trim).filter(|s| !s.is_empty()) {
-            if !self.active_scope.is_empty() && incoming_epoch == self.latest_epoch && scope != self.active_scope {
+            if !self.active_scope.is_empty()
+                && incoming_epoch == self.latest_epoch
+                && scope != self.active_scope
+            {
                 return false;
             }
             self.active_scope = scope.to_string();

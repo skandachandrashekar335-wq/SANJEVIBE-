@@ -80,16 +80,24 @@ impl AudioModeProcessor {
             .set_coeffs(BiquadCoeffs::peaking(self.sample_rate, 2200.0, 0.65, 4.5));
 
         // BassMode: 60-120 Hz warmth & sub punch
-        self.bass_low_shelf
-            .set_coeffs(BiquadCoeffs::low_shelf(self.sample_rate, 110.0, FRAC_1_SQRT_2, 6.0));
+        self.bass_low_shelf.set_coeffs(BiquadCoeffs::low_shelf(
+            self.sample_rate,
+            110.0,
+            FRAC_1_SQRT_2,
+            6.0,
+        ));
         self.bass_sub_peak
             .set_coeffs(BiquadCoeffs::peaking(self.sample_rate, 70.0, 1.2, 2.5));
 
         // Spatial: gentle side decorrelation & shimmer
         self.spatial_side_allpass
             .set_coeffs(BiquadCoeffs::all_pass(self.sample_rate, 520.0, 0.7));
-        self.spatial_side_air
-            .set_coeffs(BiquadCoeffs::high_shelf(self.sample_rate, 7500.0, FRAC_1_SQRT_2, 1.8));
+        self.spatial_side_air.set_coeffs(BiquadCoeffs::high_shelf(
+            self.sample_rate,
+            7500.0,
+            FRAC_1_SQRT_2,
+            1.8,
+        ));
         self.eng_side_allpass
             .set_coeffs(BiquadCoeffs::all_pass(self.sample_rate, 520.0, 0.7));
 
@@ -105,8 +113,11 @@ impl AudioModeProcessor {
         let hpf_hz = sanitize_finite(p.vocal_hpf_hz, 0.0).clamp(0.0, 220.0);
         self.eng_hpf_enabled = hpf_hz >= 20.0;
         if self.eng_hpf_enabled {
-            self.eng_rumble_hpf
-                .set_coeffs(BiquadCoeffs::high_pass(self.sample_rate, hpf_hz, FRAC_1_SQRT_2));
+            self.eng_rumble_hpf.set_coeffs(BiquadCoeffs::high_pass(
+                self.sample_rate,
+                hpf_hz,
+                FRAC_1_SQRT_2,
+            ));
         }
 
         let bass_db = sanitize_finite(p.bass_shelf_db, 0.0).clamp(-12.0, 12.0);
@@ -123,8 +134,12 @@ impl AudioModeProcessor {
         let vocal_db = sanitize_finite(p.vocal_presence_db, 0.0).clamp(-12.0, 12.0);
         self.eng_vocal_enabled = vocal_db.abs() > 0.05;
         if self.eng_vocal_enabled {
-            self.eng_vocal_presence
-                .set_coeffs(BiquadCoeffs::peaking(self.sample_rate, 2200.0, 0.7, vocal_db));
+            self.eng_vocal_presence.set_coeffs(BiquadCoeffs::peaking(
+                self.sample_rate,
+                2200.0,
+                0.7,
+                vocal_db,
+            ));
         }
 
         let air_db = sanitize_finite(p.spatial_air_db, 0.0).clamp(-12.0, 12.0);
@@ -315,7 +330,11 @@ impl AudioModeProcessor {
 
 #[inline(always)]
 fn sanitize_finite(v: f64, fallback: f64) -> f64 {
-    if v.is_finite() { v } else { fallback }
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
 }
 
 /// Smooth soft-knee saturating limiter above `threshold` up to ceiling `1.0`.
@@ -373,7 +392,10 @@ mod tests {
             }
         }
         let gain_db = 10.0 * (mid_out_sq / mid_in_sq).log10();
-        assert!(gain_db > 3.5 && gain_db < 5.5, "expected +4.5dB vocal presence, got {gain_db} dB");
+        assert!(
+            gain_db > 3.5 && gain_db < 5.5,
+            "expected +4.5dB vocal presence, got {gain_db} dB"
+        );
     }
 
     #[test]
@@ -394,14 +416,20 @@ mod tests {
             }
         }
         let gain_db = 10.0 * (out_sq / in_sq).log10();
-        assert!(gain_db > 5.0, "expected strong 80Hz bass boost, got {gain_db} dB");
+        assert!(
+            gain_db > 5.0,
+            "expected strong 80Hz bass boost, got {gain_db} dB"
+        );
 
         // Hot input at 0.9 amplitude must stay strictly bounded < 1.0 by soft-clip limiter
         proc.reset();
         for i in 0..2048 {
             let x = 0.9 * (2.0 * PI * 80.0 * i as f64 / sr).sin();
             let (ol, or) = proc.process_stereo(x, x);
-            assert!(ol.abs() <= 1.0 && or.abs() <= 1.0, "clipped past 1.0: {ol}, {or}");
+            assert!(
+                ol.abs() <= 1.0 && or.abs() <= 1.0,
+                "clipped past 1.0: {ol}, {or}"
+            );
         }
     }
 
@@ -459,6 +487,9 @@ mod tests {
             }
         }
         let ratio = (side_out / side_in).sqrt();
-        assert!(ratio > 1.25, "expected stereo widening > 1.25x, got {ratio}");
+        assert!(
+            ratio > 1.25,
+            "expected stereo widening > 1.25x, got {ratio}"
+        );
     }
 }

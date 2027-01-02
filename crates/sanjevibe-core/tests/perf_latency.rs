@@ -78,12 +78,20 @@ async fn search_lru_cache_hits_skip_duplicate_http_roundtrip() {
         .set_api_base_url_for_tests(Some(format!("http://{addr}/youtubei/v1")))
         .await;
 
-    let first = core.innertube.search("fast song", SearchFilter::All, None).await.unwrap();
+    let first = core
+        .innertube
+        .search("fast song", SearchFilter::All, None)
+        .await
+        .unwrap();
     assert!(!first.items.is_empty());
     let hits_after_first = hits.load(Ordering::SeqCst);
 
     let t0 = Instant::now();
-    let second = core.innertube.search("FAST SONG", SearchFilter::All, None).await.unwrap();
+    let second = core
+        .innertube
+        .search("FAST SONG", SearchFilter::All, None)
+        .await
+        .unwrap();
     assert_eq!(first.items.len(), second.items.len());
     assert!(t0.elapsed().as_millis() < 50);
     assert_eq!(hits.load(Ordering::SeqCst), hits_after_first);
@@ -101,7 +109,17 @@ async fn slow_up_next_mix_adds_zero_blocking_delay_to_play_song() {
         duration: 180,
     };
     let t0 = Instant::now();
-    let snap = core.play_song(song).await.expect("play_song returns immediately");
-    assert!(t0.elapsed().as_millis() < 500, "play_song blocked for {:?}", t0.elapsed());
-    assert_eq!(snap.track.as_ref().map(|t| t.id.as_str()), Some("fast_play_1"));
+    let snap = core
+        .play_song(song)
+        .await
+        .expect("play_song returns immediately");
+    assert!(
+        t0.elapsed().as_millis() < 500,
+        "play_song blocked for {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        snap.track.as_ref().map(|t| t.id.as_str()),
+        Some("fast_play_1")
+    );
 }

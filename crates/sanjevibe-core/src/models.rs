@@ -568,6 +568,61 @@ pub enum RepeatMode {
     One,
 }
 
+/// Explicit playback lifecycle state owned by `PlaybackCoordinator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum PlaybackPhase {
+    #[default]
+    Idle = 0,
+    Resolving = 1,
+    Connecting = 2,
+    Buffering = 3,
+    Playing = 4,
+    Paused = 5,
+    Seeking = 6,
+    Transitioning = 7,
+    Recovering = 8,
+    Failed = 9,
+}
+
+impl PlaybackPhase {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Resolving,
+            2 => Self::Connecting,
+            3 => Self::Buffering,
+            4 => Self::Playing,
+            5 => Self::Paused,
+            6 => Self::Seeking,
+            7 => Self::Transitioning,
+            8 => Self::Recovering,
+            9 => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Compact telemetry event emitted at ~10–15 Hz only during active playback or mixing,
+/// avoiding full queue serialization across Tauri IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackTelemetryEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub core_epoch: String,
+    pub generation: u64,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub rms_amplitude: f32,
+    pub beat_pulse: f32,
+    pub is_playing: bool,
+    pub is_mixing: bool,
+    pub buffer_ratio: f32,
+    pub phase: PlaybackPhase,
+}
+
 /// Real-time playback state event streamed from Rust core to main UI & External Vinyl Display.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -611,6 +666,18 @@ pub struct PlaybackStateEvent {
     pub mix_subtitle: Option<String>,
     #[serde(default)]
     pub mix_source_label: Option<String>,
+    #[serde(default)]
+    pub phase: PlaybackPhase,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub core_epoch: String,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub buffer_ratio: f32,
+    #[serde(default)]
+    pub underruns: u64,
     pub error: Option<String>,
 }
 
@@ -647,6 +714,12 @@ impl Default for PlaybackStateEvent {
             mix_title: None,
             mix_subtitle: None,
             mix_source_label: None,
+            phase: PlaybackPhase::Idle,
+            seq: 0,
+            core_epoch: String::new(),
+            generation: 0,
+            buffer_ratio: 0.0,
+            underruns: 0,
             error: None,
         }
     }

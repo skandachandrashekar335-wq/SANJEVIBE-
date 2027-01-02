@@ -9,10 +9,12 @@ import {
   Disc3,
   Heart,
   ListMusic,
+  Loader2,
   Pause,
   Play,
   Repeat,
   Repeat1,
+  RotateCcw,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -21,8 +23,9 @@ import {
   ThumbsDown,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArtworkImage } from "../ArtworkImage";
+import { deriveTransportUiState } from "../../lib/playback-change";
 import { usePlaybackTelemetry } from "../../lib/playback-store";
 import {
   isTauriRuntime,
@@ -36,9 +39,12 @@ import { formatTime } from "./types";
 interface MobileNowPlayingProps {
   playback: PlaybackStateEvent;
   isLiked: boolean;
+  errorDismissed?: boolean;
   onNotify?: (message: string) => void;
   onClose: () => void;
   onTogglePlay: () => void;
+  onRetryPlayback?: () => void;
+  onDismissPlaybackError?: () => void;
   onNext: () => void;
   onPrevious: () => void;
   onSeek: (sec: number) => void;
@@ -50,12 +56,17 @@ interface MobileNowPlayingProps {
   onOpenMixer: () => void;
 }
 
+const TAP_DEDUP_MS = 150;
+
 export function MobileNowPlaying({
   playback,
   isLiked,
+  errorDismissed = false,
   onNotify,
   onClose,
   onTogglePlay,
+  onRetryPlayback,
+  onDismissPlaybackError,
   onNext,
   onPrevious,
   onSeek,
@@ -67,9 +78,32 @@ export function MobileNowPlaying({
   onOpenMixer,
 }: MobileNowPlayingProps) {
   const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
   const track = playback.track;
   const [showLyrics, setShowLyrics] = useState(false);
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [seekDrag, setSeekDrag] = useState<number | null>(null);
+  const seekDragRef = useRef<number | null>(null);
+  const pointer = useRef<number | null>(null);
+  const suppressNextChange = useRef(false);
+  const lastTapRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
+
+  const runDeduped = useCallback((key: string, fn: () => void) => {
+    const now = performance.now();
+    if (lastTapRef.current.key === key && now - lastTapRef.current.at < TAP_DEDUP_MS) {
+      return;
+    }
+    lastTapRef.current = { key, at: now };
+    fn();
+  }, []);
+
+  // Clear stale lyrics & active drag state whenever the track changes.
+  useEffect(() => {
+    setLyrics([]);
+    pointer.current = null;
+    setSeekDrag(null);
+    seekDragRef.current = null;
+  }, [track?.id]);
 
   useEffect(() => {
     if (!track || !showLyrics || !isTauriRuntime()) return;
@@ -87,8 +121,42 @@ export function MobileNowPlaying({
     };
   }, [track?.id, showLyrics]);
 
-  const dur = telemetry.durationSec || playback.durationSec || track?.duration || 0;
-  const pos = Math.min(dur || 0, telemetry.positionSec);
+  const commitSeek = useCallback(() => {
+    const val = seekDragRef.current;
+    if (val === null) return;
+    seekDragRef.current = null;
+    setSeekDrag(null);
+    onSeek(val);
+  }, [onSeek]);
+
+  const dur = ui.durationSec;
+  const pos = seekDrag !== null ? Math.min(dur > 0 ? dur : 0, Math.max(0, seekDrag)) : ui.positionSec;
+  const previewSeek = (el: HTMLInputElement, clientX: number) => {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const value = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * dur;
+    seekDragRef.current = value;
+    setSeekDrag(value);
+  };
+  const cancelSeek = () => {
+    pointer.current = null;
+    seekDragRef.current = null;
+    setSeekDrag(null);
+  };
+  useEffect(() => {
+    const reset = () => { if (document.hidden) cancelSeek(); };
+    document.addEventListener("visibilitychange", reset);
+    return () => document.removeEventListener("visibilitychange", reset);
+  }, []);
+  const showErrorBanner = Boolean(playback.error) && !errorDismissed;
+
+  const handlePrimaryTransport = useCallback(() => {
+    if (ui.isFailed && onRetryPlayback) {
+      runDeduped("retry", onRetryPlayback);
+      return;
+    }
+    runDeduped("play", onTogglePlay);
+  }, [ui.isFailed, onRetryPlayback, onTogglePlay, runDeduped]);
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#0B0F14] px-5 pb-[calc(20px+env(safe-area-inset-bottom,0px))] pt-[calc(12px+env(safe-area-inset-top,0px))]">
@@ -106,11 +174,19 @@ export function MobileNowPlaying({
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8896AA]">
             Now Playing
           </p>
-          {playback.bpm && (
+          {ui.statusLabel ? (
+            <p
+              className={`text-[11px] font-medium ${
+                ui.isFailed ? "text-[#FCA5A5]" : "text-[#3B82F6]"
+              }`}
+            >
+              {ui.statusLabel}
+            </p>
+          ) : playback.bpm ? (
             <p className="text-[11px] tabular-nums text-[#3B82F6]">
               {Math.round(playback.bpm)} BPM
             </p>
-          )}
+          ) : null}
         </div>
         <button
           type="button"
@@ -121,6 +197,35 @@ export function MobileNowPlaying({
           <Disc3 className="h-5 w-5" />
         </button>
       </div>
+
+      {/* Inline error / retry / dismiss banner (visible above z-50 overlay) */}
+      {showErrorBanner && (
+        <div className="mt-3 flex items-center gap-2 rounded-[10px] border border-[#EF4444]/40 bg-[#1A1014] px-3 py-2 text-[12px] text-[#FCA5A5]">
+          <span className="min-w-0 flex-1 truncate">
+            {playback.error}
+          </span>
+          {onRetryPlayback && (
+            <button
+              type="button"
+              onClick={() => runDeduped("retry-banner", onRetryPlayback)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#EF4444]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FECACA]"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Retry
+            </button>
+          )}
+          {onDismissPlaybackError && (
+            <button
+              type="button"
+              onClick={onDismissPlaybackError}
+              aria-label="Dismiss error"
+              className="shrink-0 p-1 text-[#FCA5A5]/80 hover:text-[#FECACA]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Artwork / Lyrics */}
       <div className="my-5 flex min-h-0 flex-1 items-center justify-center overflow-hidden">
@@ -254,10 +359,42 @@ export function MobileNowPlaying({
           type="range"
           min={0}
           max={Math.max(1, dur)}
-          step={0.5}
+          step={0.1}
           value={pos}
-          onChange={(e) => onSeek(Number(e.target.value))}
-          className="sv-slider w-full"
+          disabled={!(dur > 0)}
+          onPointerDown={(e) => {
+            if (!e.isPrimary || e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            pointer.current = e.pointerId;
+            previewSeek(e.currentTarget, e.clientX);
+          }}
+          onPointerMove={(e) => {
+            if (pointer.current === e.pointerId) previewSeek(e.currentTarget, e.clientX);
+          }}
+          onPointerUp={(e) => {
+            if (pointer.current !== e.pointerId) return;
+            previewSeek(e.currentTarget, e.clientX);
+            suppressNextChange.current = true;
+            commitSeek();
+            pointer.current = null;
+          }}
+          onPointerCancel={cancelSeek}
+          onLostPointerCapture={(e) => {
+            if (pointer.current === e.pointerId) cancelSeek();
+          }}
+          onChange={(e) => {
+            if (suppressNextChange.current) {
+              suppressNextChange.current = false;
+              return;
+            }
+            if (pointer.current === null && seekDragRef.current === null) {
+              onSeek(Number(e.currentTarget.value));
+            }
+          }}
+          onBlur={cancelSeek}
+          className="sv-slider sv-mobile-seek w-full"
+          style={{ background: "linear-gradient(to right, #269fd6 " + (dur > 0 ? 100 * pos / dur : 0) + "%, #202633 0) center / 100% 4px no-repeat" }}
           aria-label="Seek position"
         />
         <div className="mt-1.5 flex justify-between text-[12px] tabular-nums text-[#8896AA]">
@@ -280,7 +417,7 @@ export function MobileNowPlaying({
         </button>
         <button
           type="button"
-          onClick={onPrevious}
+          onClick={() => runDeduped("prev", onPrevious)}
           aria-label="Previous"
           className="flex h-12 w-12 items-center justify-center rounded-full text-[#F4F6F9]"
         >
@@ -288,11 +425,27 @@ export function MobileNowPlaying({
         </button>
         <button
           type="button"
-          onClick={onTogglePlay}
-          aria-label={playback.isPlaying ? "Pause" : "Play"}
-          className="flex h-16 w-16 items-center justify-center rounded-full bg-[#F4F6F9] text-[#0B0F14] shadow-lg active:scale-95"
+          onClick={handlePrimaryTransport}
+          aria-label={
+            ui.isFailed
+              ? "Retry playback"
+              : ui.isBusy
+              ? ui.statusLabel ?? "Loading"
+              : ui.displayPlaying
+              ? "Pause"
+              : "Play"
+          }
+          className={`flex h-16 w-16 items-center justify-center rounded-full shadow-lg active:scale-95 ${
+            ui.isFailed
+              ? "bg-[#EF4444] text-[#F4F6F9]"
+              : "bg-[#F4F6F9] text-[#0B0F14]"
+          }`}
         >
-          {playback.isPlaying ? (
+          {ui.isFailed ? (
+            <RotateCcw className="h-7 w-7" />
+          ) : ui.isBusy ? (
+            <Loader2 className="h-7 w-7 animate-spin" />
+          ) : ui.displayPlaying ? (
             <Pause className="h-7 w-7 fill-current" />
           ) : (
             <Play className="ml-1 h-7 w-7 fill-current" />
@@ -300,7 +453,7 @@ export function MobileNowPlaying({
         </button>
         <button
           type="button"
-          onClick={onNext}
+          onClick={() => runDeduped("next", onNext)}
           aria-label="Next"
           className="flex h-12 w-12 items-center justify-center rounded-full text-[#F4F6F9]"
         >
@@ -587,8 +740,17 @@ export function MobileVinylSheet({
   onTogglePlay,
 }: MobileVinylSheetProps) {
   const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
   const track = playback.track;
   const scale = 1 + Math.min(0.05, telemetry.beatPulse * 0.045);
+  const lastTapRef = useRef(0);
+
+  const handleTap = () => {
+    const now = performance.now();
+    if (now - lastTapRef.current < TAP_DEDUP_MS) return;
+    lastTapRef.current = now;
+    onTogglePlay();
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-[#07080B] px-6 pb-[calc(28px+env(safe-area-inset-bottom,0px))] pt-[calc(14px+env(safe-area-inset-top,0px))]">
@@ -609,14 +771,22 @@ export function MobileVinylSheet({
       {/* Spinning vinyl disc */}
       <button
         type="button"
-        onClick={onTogglePlay}
-        aria-label={playback.isPlaying ? "Pause" : "Play"}
+        onClick={handleTap}
+        aria-label={
+          ui.isFailed
+            ? "Playback failed"
+            : ui.isBusy
+            ? ui.statusLabel ?? "Loading"
+            : ui.displayPlaying
+            ? "Pause"
+            : "Play"
+        }
         style={{ transform: `scale(${scale})` }}
         className="relative flex aspect-square w-[78vw] max-w-[320px] items-center justify-center rounded-full border border-white/[0.12] bg-[radial-gradient(circle_at_center,#1b222c_0%,#0b0f14_48%,#131922_52%,#07080b_70%,#192334_100%)] shadow-2xl transition-transform duration-100"
       >
         <div
           className={`flex h-full w-full items-center justify-center rounded-full ${
-            playback.isPlaying ? "animate-[spin_10s_linear_infinite]" : ""
+            ui.displayPlaying ? "animate-[spin_10s_linear_infinite]" : ""
           }`}
         >
           <div className="h-[44%] w-[44%] overflow-hidden rounded-full border-4 border-[#0B0F14] bg-[#161E29]">
@@ -639,11 +809,19 @@ export function MobileVinylSheet({
         <p className="mt-1 truncate text-[14px] text-[#94A3B8]">
           {track?.artist ?? "Tap Play to start"}
         </p>
-        {playback.bpm && (
+        {ui.statusLabel ? (
+          <p
+            className={`mt-2 text-[12px] font-medium ${
+              ui.isFailed ? "text-[#FCA5A5]" : "text-[#3B82F6]"
+            }`}
+          >
+            {ui.statusLabel}
+          </p>
+        ) : playback.bpm ? (
           <p className="mt-2 text-[12px] font-mono tabular-nums text-[#3B82F6]">
             {Math.round(playback.bpm)} BPM
           </p>
-        )}
+        ) : null}
       </div>
     </div>
   );

@@ -6,7 +6,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.8.2"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-3.0"
 
@@ -14,3 +14,8 @@ license = "GPL-3.0"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep local multi-target caches smaller. Use CARGO_INCREMENTAL=1 when iterating.
+[profile.dev]
+debug = 1
+incremental = false

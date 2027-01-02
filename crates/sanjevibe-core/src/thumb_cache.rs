@@ -98,9 +98,11 @@ pub fn build_svthumb_url(
     tier: ArtworkTier,
 ) -> Option<String> {
     let clean_url = raw_url.map(str::trim).filter(|s| !s.is_empty());
-    let clean_vid = video_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let clean_vid = video_id.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
     if let Some(u) = clean_url {
         if !is_allowed_artwork_url(u) && clean_vid.is_none() {
             return None;
@@ -150,7 +152,10 @@ pub fn parse_svthumb_query(query: &str) -> (ArtworkTier, Option<String>, Option<
                 };
             }
             "u" if !v.is_empty() => raw_url = Some(v.into_owned()),
-            "v" if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
+            "v" if !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
                 video_id = Some(v.into_owned());
             }
             _ => {}
@@ -226,7 +231,18 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             if matches!(
                 marker,
-                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+                0xC0 | 0xC1
+                    | 0xC2
+                    | 0xC3
+                    | 0xC5
+                    | 0xC6
+                    | 0xC7
+                    | 0xC9
+                    | 0xCA
+                    | 0xCB
+                    | 0xCD
+                    | 0xCE
+                    | 0xCF
             ) && seg_len >= 7
             {
                 let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
@@ -241,7 +257,15 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 fn cache_key_hex(tier: ArtworkTier, raw_url: Option<&str>, video_id: Option<&str>) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(format!("{}:{}:{}", tier.target_px(), raw_url.unwrap_or(""), video_id.unwrap_or("")).as_bytes());
+    hasher.update(
+        format!(
+            "{}:{}:{}",
+            tier.target_px(),
+            raw_url.unwrap_or(""),
+            video_id.unwrap_or("")
+        )
+        .as_bytes(),
+    );
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -301,7 +325,45 @@ pub struct ThumbCache {
     limit_bytes: u64,
     http: reqwest::Client,
     index: Mutex<ThumbIndex>,
-    inflight: Mutex<HashMap<String, Arc<Notify>>>,
+    inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+}
+
+struct ThumbInflightGuard {
+    map: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    key: String,
+    notify: Arc<Notify>,
+    done: bool,
+}
+
+impl ThumbInflightGuard {
+    async fn finish(mut self) {
+        self.done = true;
+        self.map.lock().await.remove(&self.key);
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for ThumbInflightGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut map) = self.map.try_lock() {
+                map.remove(&self.key);
+                self.notify.notify_waiters();
+            } else {
+                let map = self.map.clone();
+                let key = self.key.clone();
+                let notify = self.notify.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        map.lock().await.remove(&key);
+                        notify.notify_waiters();
+                    });
+                } else {
+                    notify.notify_waiters();
+                }
+            }
+        }
+    }
 }
 
 impl ThumbCache {
@@ -347,7 +409,13 @@ impl ThumbCache {
                 index.seq += 1;
                 let seq = index.seq;
                 index.total_bytes = index.total_bytes.saturating_add(len);
-                index.entries.insert(key, IndexEntry { byte_len: len, last_seq: seq });
+                index.entries.insert(
+                    key,
+                    IndexEntry {
+                        byte_len: len,
+                        last_seq: seq,
+                    },
+                );
             }
         }
         Self::evict_index(&dir, &mut index, limit_bytes);
@@ -357,7 +425,7 @@ impl ThumbCache {
             limit_bytes,
             http,
             index: Mutex::new(index),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -402,17 +470,33 @@ impl ThumbCache {
                 },
             );
         }
-        Some(CachedThumb { bytes, content_type })
+        Some(CachedThumb {
+            bytes,
+            content_type,
+        })
     }
 
     /// Stores validated bytes atomically on disk and enforces the LRU byte ceiling.
-    pub async fn put_bytes(&self, key: &str, bytes: &[u8]) -> Result<()> {
+    pub async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        let (_, res) = self.put_bytes_inner(key, bytes).await;
+        res
+    }
+
+    async fn put_bytes_inner(&self, key: &str, bytes: Vec<u8>) -> (Vec<u8>, Result<()>) {
         let path = self.file_path(key);
-        let owned = bytes.to_vec();
-        let len = owned.len() as u64;
-        tokio::task::spawn_blocking(move || atomic_write_file(&path, &owned))
-            .await
-            .map_err(|e| CoreError::InvalidState(e.to_string()))??;
+        let len = bytes.len() as u64;
+        let (owned, write_res) = match tokio::task::spawn_blocking(move || {
+            let r = atomic_write_file(&path, &bytes);
+            (bytes, r)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return (Vec::new(), Err(CoreError::InvalidState(e.to_string()))),
+        };
+        if let Err(err) = write_res {
+            return (owned, Err(err));
+        }
         let mut idx = self.index.lock().await;
         if let Some(prev) = idx.entries.remove(key) {
             idx.total_bytes = idx.total_bytes.saturating_sub(prev.byte_len);
@@ -428,7 +512,7 @@ impl ThumbCache {
             },
         );
         Self::evict_index(&self.dir, &mut idx, self.limit_bytes);
-        Ok(())
+        (owned, Ok(()))
     }
 
     pub async fn stats(&self) -> (usize, u64) {
@@ -446,36 +530,46 @@ impl ThumbCache {
     ) -> Result<CachedThumb> {
         if let Some(u) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
             if !is_allowed_artwork_url(u) && video_id.is_none() {
-                return Err(CoreError::NotFound("artwork URL rejected by allowlist".into()));
+                return Err(CoreError::NotFound(
+                    "artwork URL rejected by allowlist".into(),
+                ));
             }
         }
-        let key = cache_key_hex(tier, raw_url.filter(|u| is_allowed_artwork_url(u)), video_id);
+        let key = cache_key_hex(
+            tier,
+            raw_url.filter(|u| is_allowed_artwork_url(u)),
+            video_id,
+        );
         if let Some(hit) = self.read_cached(&key).await {
             return Ok(hit);
         }
 
         // Deduplicate concurrent fetches for the exact same tier+url+videoId.
-        let waiter = {
+        let lead_notify = {
             let mut map = self.inflight.lock().await;
             if let Some(existing) = map.get(&key) {
-                Some(existing.clone())
-            } else {
-                map.insert(key.clone(), Arc::new(Notify::new()));
-                None
+                let notified = existing.clone().notified_owned();
+                drop(map);
+                notified.await;
+                return self
+                    .read_cached(&key)
+                    .await
+                    .ok_or_else(|| CoreError::NotFound("thumbnail fetch failed".into()));
             }
+            let notify = Arc::new(Notify::new());
+            map.insert(key.clone(), notify.clone());
+            notify
         };
-        if let Some(n) = waiter {
-            n.notified().await;
-            return self
-                .read_cached(&key)
-                .await
-                .ok_or_else(|| CoreError::NotFound("thumbnail fetch failed".into()));
-        }
-
-        let res = self.fetch_fallback_chain(&key, raw_url, video_id, tier).await;
-        if let Some(n) = self.inflight.lock().await.remove(&key) {
-            n.notify_waiters();
-        }
+        let guard = ThumbInflightGuard {
+            map: self.inflight.clone(),
+            key: key.clone(),
+            notify: lead_notify,
+            done: false,
+        };
+        let res = self
+            .fetch_fallback_chain(&key, raw_url, video_id, tier)
+            .await;
+        guard.finish().await;
         res
     }
 
@@ -530,24 +624,34 @@ impl ThumbCache {
                     continue;
                 }
             }
-            let _ = self.put_bytes(key, &buf).await;
+            let (buf, _) = self.put_bytes_inner(key, buf).await;
             return Ok(CachedThumb {
                 bytes: buf,
                 content_type,
             });
         }
-        Err(CoreError::NotFound("no valid artwork candidate available".into()))
+        Err(CoreError::NotFound(
+            "no valid artwork candidate available".into(),
+        ))
     }
 }
 
 /// Runs a headless cross-platform `ThumbCache` smoke check (used by `--self-check`).
 pub fn run_thumb_cache_self_check(base_dir: &Path) -> Result<()> {
-    assert!(!is_allowed_artwork_url("http://i.ytimg.com/vi/abc/hqdefault.jpg"));
+    assert!(!is_allowed_artwork_url(
+        "http://i.ytimg.com/vi/abc/hqdefault.jpg"
+    ));
     assert!(!is_allowed_artwork_url("file:///etc/passwd"));
     assert!(!is_allowed_artwork_url("https://127.0.0.1/x.jpg"));
-    assert!(!is_allowed_artwork_url("https://evil.example/lh3.googleusercontent.com/x.jpg"));
-    assert!(is_allowed_artwork_url("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"));
-    assert!(is_allowed_artwork_url("https://i.ytimg.com/vi/abc/sddefault.jpg"));
+    assert!(!is_allowed_artwork_url(
+        "https://evil.example/lh3.googleusercontent.com/x.jpg"
+    ));
+    assert!(is_allowed_artwork_url(
+        "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+    ));
+    assert!(is_allowed_artwork_url(
+        "https://i.ytimg.com/vi/abc/sddefault.jpg"
+    ));
 
     let dir = base_dir.join("thumb_self_check");
     let _ = fs::remove_dir_all(&dir);
@@ -559,13 +663,27 @@ pub fn run_thumb_cache_self_check(base_dir: &Path) -> Result<()> {
     atomic_write_file(&p1, &payload)?;
     atomic_write_file(&p1, &payload)?; // Verify overwrite safety (critical on Windows NTFS)
     atomic_write_file(&p2, &payload)?;
-    idx.entries.insert("a".into(), IndexEntry { byte_len: payload.len() as u64, last_seq: 1 });
-    idx.entries.insert("b".into(), IndexEntry { byte_len: payload.len() as u64, last_seq: 2 });
+    idx.entries.insert(
+        "a".into(),
+        IndexEntry {
+            byte_len: payload.len() as u64,
+            last_seq: 1,
+        },
+    );
+    idx.entries.insert(
+        "b".into(),
+        IndexEntry {
+            byte_len: payload.len() as u64,
+            last_seq: 2,
+        },
+    );
     idx.total_bytes = (payload.len() * 2) as u64;
     ThumbCache::evict_index(&dir, &mut idx, payload.len() as u64);
     if p1.exists() || !p2.exists() {
         let _ = fs::remove_dir_all(&dir);
-        return Err(CoreError::InvalidState("thumb_cache LRU eviction check failed".into()));
+        return Err(CoreError::InvalidState(
+            "thumb_cache LRU eviction check failed".into(),
+        ));
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -577,19 +695,35 @@ mod tests {
 
     #[test]
     fn allowlist_blocks_ssrf_and_permits_verified_yt_google_hosts() {
-        assert!(is_allowed_artwork_url("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"));
+        assert!(is_allowed_artwork_url(
+            "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"
+        ));
         assert!(is_allowed_artwork_url("https://yt3.ggpht.com/xyz=s544"));
-        assert!(is_allowed_artwork_url("https://i.ytimg.com/vi/LT9kzvUfvsk/maxresdefault.jpg"));
+        assert!(is_allowed_artwork_url(
+            "https://i.ytimg.com/vi/LT9kzvUfvsk/maxresdefault.jpg"
+        ));
 
-        assert!(!is_allowed_artwork_url("http://lh3.googleusercontent.com/abc"));
+        assert!(!is_allowed_artwork_url(
+            "http://lh3.googleusercontent.com/abc"
+        ));
         assert!(!is_allowed_artwork_url("file:///etc/passwd"));
         assert!(!is_allowed_artwork_url("https://127.0.0.1/img.jpg"));
-        assert!(!is_allowed_artwork_url("https://169.254.169.254/latest/meta-data"));
+        assert!(!is_allowed_artwork_url(
+            "https://169.254.169.254/latest/meta-data"
+        ));
         assert!(!is_allowed_artwork_url("https://localhost/img.jpg"));
-        assert!(!is_allowed_artwork_url("https://user:pass@i.ytimg.com/vi/a/b.jpg"));
-        assert!(!is_allowed_artwork_url("https://i.ytimg.com:8443/vi/a/b.jpg"));
-        assert!(!is_allowed_artwork_url("https://evil.com/i.ytimg.com/a.jpg"));
-        assert!(!is_allowed_artwork_url("https://notgoogleusercontent.com/a.jpg"));
+        assert!(!is_allowed_artwork_url(
+            "https://user:pass@i.ytimg.com/vi/a/b.jpg"
+        ));
+        assert!(!is_allowed_artwork_url(
+            "https://i.ytimg.com:8443/vi/a/b.jpg"
+        ));
+        assert!(!is_allowed_artwork_url(
+            "https://evil.com/i.ytimg.com/a.jpg"
+        ));
+        assert!(!is_allowed_artwork_url(
+            "https://notgoogleusercontent.com/a.jpg"
+        ));
     }
 
     #[test]
@@ -636,12 +770,12 @@ mod tests {
         let mut c = b"\xFF\xD8\xFF\xE0".to_vec();
         c.resize(16, 3);
 
-        cache.put_bytes("k_a", &a).await.unwrap();
-        cache.put_bytes("k_a", &a).await.unwrap(); // Atomic overwrite
-        cache.put_bytes("k_b", &b).await.unwrap();
+        cache.put_bytes("k_a", a.clone()).await.unwrap();
+        cache.put_bytes("k_a", a).await.unwrap(); // Atomic overwrite
+        cache.put_bytes("k_b", b).await.unwrap();
         // Touch k_a so k_b becomes the LRU victim when k_c arrives.
         assert!(cache.read_cached("k_a").await.is_some());
-        cache.put_bytes("k_c", &c).await.unwrap();
+        cache.put_bytes("k_c", c).await.unwrap();
 
         let (count, total) = cache.stats().await;
         assert!(total <= 40);
@@ -654,8 +788,11 @@ mod tests {
     #[tokio::test]
     async fn concurrent_requests_reject_disallowed_urls_gracefully() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cache = Arc::new(ThumbCache::new(dir.path().to_path_buf(), MAX_THUMB_CACHE_BYTES).unwrap());
-        let res = cache.get_or_fetch(Some("https://127.0.0.1/bad.jpg"), None, ArtworkTier::Md).await;
+        let cache =
+            Arc::new(ThumbCache::new(dir.path().to_path_buf(), MAX_THUMB_CACHE_BYTES).unwrap());
+        let res = cache
+            .get_or_fetch(Some("https://127.0.0.1/bad.jpg"), None, ArtworkTier::Md)
+            .await;
         assert!(res.is_err());
         assert!(run_thumb_cache_self_check(dir.path()).is_ok());
     }

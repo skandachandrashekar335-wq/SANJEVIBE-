@@ -96,23 +96,25 @@ pub fn parse_songs(json: &Value) -> Vec<Song> {
 
 pub fn parse_shelves(json: &Value) -> Vec<Shelf> {
     let mut out = Vec::new();
-    walk_keys(json, &["musicCarouselShelfRenderer"], &[], &mut |_, shelf| {
-        let title = shelf
-            .get("header")
-            .and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"))
-            .and_then(|h| runs_text(h.get("title")))
-            .unwrap_or_default();
-        if title.is_empty() {
-            return;
-        }
-        let songs = shelf
-            .get("contents")
-            .map(parse_songs)
-            .unwrap_or_default();
-        if !songs.is_empty() {
-            out.push(Shelf { title, songs });
-        }
-    });
+    walk_keys(
+        json,
+        &["musicCarouselShelfRenderer"],
+        &[],
+        &mut |_, shelf| {
+            let title = shelf
+                .get("header")
+                .and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"))
+                .and_then(|h| runs_text(h.get("title")))
+                .unwrap_or_default();
+            if title.is_empty() {
+                return;
+            }
+            let songs = shelf.get("contents").map(parse_songs).unwrap_or_default();
+            if !songs.is_empty() {
+                out.push(Shelf { title, songs });
+            }
+        },
+    );
     out
 }
 
@@ -239,7 +241,10 @@ pub fn parse_browse_page(json: &Value) -> BrowsePage {
 
 pub fn parse_item(r: &Value) -> Option<BrowseItem> {
     if r.get("buttonText").is_some() {
-        if let Some(nav) = r.get("clickCommand").or_else(|| r.get("navigationEndpoint")) {
+        if let Some(nav) = r
+            .get("clickCommand")
+            .or_else(|| r.get("navigationEndpoint"))
+        {
             if let Some(browse) = nav.get("browseEndpoint") {
                 if let Some(id) = browse.get("browseId").and_then(|v| v.as_str()) {
                     let title = runs_text(r.get("buttonText")).unwrap_or_default();
@@ -313,18 +318,19 @@ pub fn parse_item(r: &Value) -> Option<BrowseItem> {
 
 pub fn parse_song(r: &Value) -> Option<Song> {
     let id = extract_video_id(r)?;
-    let (title_opt, mut byline_runs) = if let Some(flex) = r.get("flexColumns").and_then(|v| v.as_array()) {
-        let t = flex_runs(flex, 0).into_iter().next();
-        let b = flex_runs(flex, 1);
-        (t, b)
-    } else {
-        let t = runs_text(r.get("title"));
-        let byline = r
-            .get("longBylineText")
-            .or_else(|| r.get("shortBylineText"))
-            .or_else(|| r.get("subtitle"));
-        (t, runs_texts(byline))
-    };
+    let (title_opt, mut byline_runs) =
+        if let Some(flex) = r.get("flexColumns").and_then(|v| v.as_array()) {
+            let t = flex_runs(flex, 0).into_iter().next();
+            let b = flex_runs(flex, 1);
+            (t, b)
+        } else {
+            let t = runs_text(r.get("title"));
+            let byline = r
+                .get("longBylineText")
+                .or_else(|| r.get("shortBylineText"))
+                .or_else(|| r.get("subtitle"));
+            (t, runs_texts(byline))
+        };
 
     if let Some(first) = byline_runs.first() {
         if KIND_LABELS.contains(&first.trim()) {
@@ -419,8 +425,20 @@ pub fn parse_hls_manifest_url(json: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn is_symphonia_supported_mime(mime: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if !m.starts_with("audio/") {
+        return false;
+    }
+    if m.contains("ac-3") || m.contains("ec-3") || m.contains("eac3") || m.contains("ac3") {
+        return false;
+    }
+    true
+}
+
 /// Parses playable adaptive audio formats from a `/youtubei/v1/player` JSON response.
-/// Ranks Symphonia-friendly AAC/MP4 formats (`itag` 140/141/139) ahead of Opus/WebM formats.
+/// Supports AAC/MP4, WebM/Opus, Ogg/Opus/Vorbis, FLAC, MP3, ALAC, and PCM (filters out
+/// proprietary Dolby `ac-3`/`ec-3`). Ranks AAC/MP4 (`itag` 140/141/139) ahead of Opus/WebM.
 pub fn parse_stream_candidates(json: &Value) -> Vec<StreamCandidate> {
     let status = json
         .get("playabilityStatus")
@@ -453,7 +471,7 @@ pub fn parse_stream_candidates(json: &Value) -> Vec<StreamCandidate> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if !mime.starts_with("audio/") {
+        if !is_symphonia_supported_mime(&mime) {
             continue;
         }
         // Skip auto-dubbed secondary tracks
@@ -590,15 +608,18 @@ pub fn is_separator_run(s: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if matches!(trimmed, "," | "•" | "·" | "&" | "|" | "/" | "-" | "–" | "—" | ":" | ";") {
+    if matches!(
+        trimmed,
+        "," | "•" | "·" | "&" | "|" | "/" | "-" | "–" | "—" | ":" | ";"
+    ) {
         return true;
     }
     if trimmed.eq_ignore_ascii_case("and") {
         return true;
     }
-    trimmed
-        .chars()
-        .all(|c| c.is_whitespace() || matches!(c, ',' | '•' | '·' | '&' | '|' | '/' | '-' | ';' | ':'))
+    trimmed.chars().all(|c| {
+        c.is_whitespace() || matches!(c, ',' | '•' | '·' | '&' | '|' | '/' | '-' | ';' | ':')
+    })
 }
 
 /// Cleans InnerTube subtitle runs by removing separator-only runs, trimming stray boundary
@@ -780,7 +801,11 @@ fn best_thumb(val: Option<&Value>) -> Option<String> {
     let arr = val?.as_array()?;
     let mut best: Option<(u64, &str)> = None;
     for (idx, item) in arr.iter().enumerate() {
-        let Some(url) = item.get("url").and_then(|u| u.as_str()).filter(|u| !u.trim().is_empty()) else {
+        let Some(url) = item
+            .get("url")
+            .and_then(|u| u.as_str())
+            .filter(|u| !u.trim().is_empty())
+        else {
             continue;
         };
         let width = item
@@ -950,7 +975,11 @@ fn parse_compact_video(r: &Value) -> Option<Song> {
 fn parse_lockup_view_model(r: &Value) -> Option<Song> {
     let id = r.get("contentId").and_then(Value::as_str)?.trim();
     // Filter out playlist/mix lockups (`RD...`, `PL...`, `OLAK...`) so only 11-char video IDs enter queues
-    if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if id.len() != 11
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return None;
     }
     let title = r
@@ -1002,7 +1031,9 @@ pub fn parse_clock_duration(text: &str) -> Option<u32> {
 }
 
 fn percent_decode_simple(s: &str) -> String {
-    s.replace("%3D", "=").replace("%2B", "+").replace("%2F", "/")
+    s.replace("%3D", "=")
+        .replace("%2B", "+")
+        .replace("%2F", "/")
 }
 
 #[cfg(test)]
@@ -1160,7 +1191,40 @@ mod tests {
         let cands = parse_stream_candidates(&player);
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].itag, 140);
+        assert_eq!(cands[1].itag, 251);
         assert_eq!(cands[0].duration_secs, Some(210));
+    }
+
+    #[test]
+    fn filters_out_unsupported_dolby_and_accepts_opus_webm() {
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "itag": 251, "url": "https://example.com/opus", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000 },
+                    { "itag": 249, "url": "https://example.com/webm", "mimeType": "audio/webm; codecs=\"vorbis\"", "bitrate": 64000 },
+                    { "itag": 328, "url": "https://example.com/ec3", "mimeType": "audio/mp4; codecs=\"ec-3\"", "bitrate": 384000 },
+                    { "itag": 325, "url": "https://example.com/ac3", "mimeType": "audio/mp4; codecs=\"ac-3\"", "bitrate": 384000 }
+                ]
+            }
+        });
+        let cands_mixed = parse_stream_candidates(&player);
+        assert_eq!(cands_mixed.len(), 2); // Opus + Vorbis accepted; Dolby ec-3/ac-3 filtered out
+        assert!(cands_mixed.iter().all(|c| c.itag != 328 && c.itag != 325));
+
+        let supported = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "itag": 901, "url": "https://example.com/ogg", "mimeType": "audio/ogg; codecs=\"vorbis\"", "bitrate": 192000 },
+                    { "itag": 902, "url": "https://example.com/flac", "mimeType": "audio/flac", "bitrate": 900000 },
+                    { "itag": 140, "url": "https://example.com/aac", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000 }
+                ]
+            }
+        });
+        let cands = parse_stream_candidates(&supported);
+        assert_eq!(cands.len(), 3);
+        assert_eq!(cands[0].itag, 140);
     }
 
     #[test]

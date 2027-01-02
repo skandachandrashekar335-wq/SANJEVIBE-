@@ -345,6 +345,7 @@ export interface TastePreferences {
   autoFollowSessionLanguage: boolean;
   homeRecommendationMode?: RecommendationMode;
   radioRecommendationMode?: RecommendationMode;
+  explorationRatio?: number;
 }
 
 export interface TasteProfile {
@@ -374,6 +375,84 @@ export interface FeaturedSelection {
   lastSyncedAt: string | null;
 }
 
+export type PlaybackPhase =
+  | "idle"
+  | "resolving"
+  | "connecting"
+  | "buffering"
+  | "playing"
+  | "paused"
+  | "seeking"
+  | "transitioning"
+  | "recovering"
+  | "failed";
+
+export interface PlaybackTelemetryEvent {
+  generation: number;
+  seq?: number;
+  coreEpoch?: string;
+  positionSec: number;
+  durationSec: number;
+  rmsAmplitude: number;
+  beatPulse: number;
+  isPlaying: boolean;
+  isMixing: boolean;
+  bufferRatio: number;
+  phase: PlaybackPhase;
+}
+
+export interface LatencyTrace {
+  generation: number;
+  requestId: number;
+  isCold: boolean;
+  cacheHit: boolean;
+  prefetchHit: boolean;
+  progressive: boolean;
+  coordAckMs: number;
+  resolveMs: number;
+  firstByteMs: number;
+  initialBufferMs: number;
+  decoderOpenMs: number;
+  firstSampleMs: number;
+  firstOutputCallbackMs?: number;
+  stabilizedMs?: number;
+  cancelRequestedMs?: number;
+  cancelDispatchedMs?: number;
+  cancelCompletedMs?: number;
+  cancelCompleteMs?: number;
+  failureReason?: string;
+  decoderOpenRecorded?: boolean;
+  firstSampleRecorded?: boolean;
+  totalMs: number;
+}
+
+export interface LatencyPercentiles {
+  count: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  maxMs: number;
+}
+
+export interface PerfSnapshot {
+  networkRequests: number;
+  cancelledRequests: number;
+  cacheHits: number;
+  cacheMisses: number;
+  prefetchHits: number;
+  prefetchMisses: number;
+  prefetchWastedBytes: number;
+  underruns: number;
+  recoveryAttempts: number;
+  failedLoads: number;
+  startupToFirstSample: LatencyPercentiles;
+  coldSwitch: LatencyPercentiles;
+  cachedSwitch: LatencyPercentiles;
+  prefetchedSwitch: LatencyPercentiles;
+  coordAck: LatencyPercentiles;
+  recentTraces: LatencyTrace[];
+}
+
 export interface PlaybackStateEvent {
   track: Song | null;
   artworkUrl: string | null;
@@ -401,6 +480,12 @@ export interface PlaybackStateEvent {
   mixTitle?: string | null;
   mixSubtitle?: string | null;
   mixSourceLabel?: string | null;
+  phase?: PlaybackPhase;
+  generation?: number;
+  seq?: number;
+  coreEpoch?: string;
+  bufferRatio?: number;
+  underruns?: number;
   error: string | null;
 }
 
@@ -502,11 +587,14 @@ export const sanjeVibeApi = {
   removeUpNextAt: (contextIndex: number) =>
     call<PlaybackStateEvent>("remove_up_next_at", { contextIndex }),
   togglePlayPause: () => call<PlaybackStateEvent>("toggle_play_pause"),
+  setPlaying: (playing: boolean) => call<PlaybackStateEvent>("set_playing", { playing }),
+  stopPlayback: () => call<PlaybackStateEvent>("stop_playback"),
   seekTo: (seconds: number) => call<PlaybackStateEvent>("seek_to", { seconds }),
   nextTrack: () => call<PlaybackStateEvent>("next_track"),
   previousTrack: () => call<PlaybackStateEvent>("previous_track"),
   setVolume: (volume: number) => call<PlaybackStateEvent>("set_volume", { volume }),
   getPlaybackState: () => call<PlaybackStateEvent>("get_playback_state"),
+  getPerfSnapshot: () => call<PerfSnapshot>("get_perf_snapshot"),
 
   // Real-Time DSP & Custom Mixer
   setAudioMode: (mode: AudioMode) =>
@@ -638,6 +726,17 @@ export const sanjeVibeApi = {
       return () => {};
     }
     return listen<PlaybackStateEvent>(PLAYBACK_EVENT_NAME, (event) => {
+      handler(event.payload);
+    });
+  },
+
+  onPlaybackTelemetry: async (
+    handler: (telemetry: PlaybackTelemetryEvent) => void
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<PlaybackTelemetryEvent>("sanjevibe://playback-telemetry", (event) => {
       handler(event.payload);
     });
   },

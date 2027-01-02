@@ -45,7 +45,8 @@ impl LibraryDb {
                     std::path::PathBuf::from(format!("{}{}", p.to_string_lossy(), suffix))
                 };
                 if target.exists() {
-                    let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+                    let _ =
+                        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
                 }
             }
         }
@@ -184,6 +185,21 @@ impl LibraryDb {
 
             CREATE INDEX IF NOT EXISTS idx_taste_transitions_prev
                 ON taste_transitions(prev_video_id, count DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_liked
+                ON tracks(liked, liked_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_last_played
+                ON tracks(last_played DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_disliked
+                ON tracks(disliked) WHERE disliked = 1;
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_local_file
+                ON tracks(local_file) WHERE local_file IS NOT NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_taste_events_video_time
+                ON taste_events(video_id, created_at_epoch DESC);
             ",
         )?;
         Ok(())
@@ -276,11 +292,12 @@ impl LibraryDb {
         if songs.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
         let mut newly_liked = 0usize;
         for song in songs {
-            let already_liked: bool = conn
+            let already_liked: bool = tx
                 .query_row(
                     "SELECT liked FROM tracks WHERE video_id = ?1",
                     params![song.id],
@@ -288,7 +305,7 @@ impl LibraryDb {
                 )
                 .optional()?
                 .unwrap_or(false);
-            conn.execute(
+            tx.execute(
                 "
                 INSERT INTO tracks (video_id, title, artist, thumbnail, duration, liked, liked_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
@@ -306,70 +323,65 @@ impl LibraryDb {
                 newly_liked += 1;
             }
         }
+        tx.commit()?;
         Ok(newly_liked)
     }
 
-    /// Persists authenticated YT Music listening-history entries into the local library so
-    /// "Recently played" reflects the real account. Input is newest-first (as YouTube returns
-    /// it), so the first entry gets the freshest `last_played` and later entries step back in
-    /// time; a track only increments `play_count` once per `dedupe_hours` window (repeated syncs
-    /// must not inflate play counts).
+    /// Persists authenticated YT Music listening-history entries in one batched transaction.
     pub fn record_remote_history(&self, songs: &[Song], dedupe_hours: i64) -> Result<usize> {
         if songs.is_empty() {
             return Ok(0);
         }
         let now = Utc::now();
         let mut counted = 0usize;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for (idx, song) in songs.iter().enumerate() {
             let played_at = (now - chrono::Duration::seconds(idx as i64)).to_rfc3339();
-            {
-                let conn = self.conn.lock().unwrap();
-                let previous: Option<String> = conn
-                    .query_row(
-                        "SELECT last_played FROM tracks WHERE video_id = ?1",
-                        params![song.id],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .optional()?
-                    .flatten();
-                conn.execute(
-                    "
-                    INSERT INTO tracks (video_id, title, artist, thumbnail, duration, last_played)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(video_id) DO UPDATE SET
-                        title = excluded.title,
-                        artist = excluded.artist,
-                        thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
-                        duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
-                        last_played = excluded.last_played
-                    ",
-                    params![
-                        song.id,
-                        song.title,
-                        song.artist,
-                        song.thumbnail,
-                        song.duration,
-                        played_at
-                    ],
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT last_played FROM tracks WHERE video_id = ?1",
+                    params![song.id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            tx.execute(
+                "
+                INSERT INTO tracks (video_id, title, artist, thumbnail, duration, last_played)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    thumbnail = COALESCE(excluded.thumbnail, tracks.thumbnail),
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                    last_played = excluded.last_played
+                ",
+                params![
+                    song.id,
+                    song.title,
+                    song.artist,
+                    song.thumbnail,
+                    song.duration,
+                    played_at
+                ],
+            )?;
+            let stale = match previous.as_deref() {
+                None => true,
+                Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+                    .map(|dt| now.signed_duration_since(dt).num_hours() >= dedupe_hours.max(0))
+                    .unwrap_or(true),
+            };
+            if stale {
+                tx.execute(
+                    "UPDATE tracks SET play_count = play_count + 1,
+                        listened_seconds = listened_seconds + ?1 WHERE video_id = ?2",
+                    params![song.duration as f64, song.id],
                 )?;
-                let stale = match previous.as_deref() {
-                    None => true,
-                    Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
-                        .map(|dt| {
-                            now.signed_duration_since(dt).num_hours() >= dedupe_hours.max(0)
-                        })
-                        .unwrap_or(true),
-                };
-                if stale {
-                    conn.execute(
-                        "UPDATE tracks SET play_count = play_count + 1,
-                            listened_seconds = listened_seconds + ?1 WHERE video_id = ?2",
-                        params![song.duration as f64, song.id],
-                    )?;
-                    counted += 1;
-                }
+                counted += 1;
             }
         }
+        tx.commit()?;
         Ok(counted)
     }
 
@@ -421,6 +433,91 @@ impl LibraryDb {
             "SELECT video_id, title, artist, thumbnail, duration, liked, liked_at, play_count, skip_count, last_played, disliked, listened_seconds, local_file FROM tracks ORDER BY COALESCE(last_played, '') DESC, liked_at DESC",
         )?;
         let rows = stmt.query_map([], map_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Bounded recent history query avoiding full-table scans during AutoPlay & Home ranking.
+    pub fn list_recent_played_songs(&self, limit: usize) -> Result<Vec<Song>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT video_id, title, artist, thumbnail, duration FROM tracks
+             WHERE disliked = 0 AND (liked = 1 OR play_count > 0 OR last_played IS NOT NULL)
+             ORDER BY COALESCE(last_played, liked_at, '') DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(Song {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                thumbnail: r.get(3)?,
+                duration: r.get::<_, i64>(4)?.max(0) as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Targeted indexed query returning only disliked track IDs.
+    pub fn list_disliked_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT video_id FROM tracks WHERE disliked = 1")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Looks up songs by ID without loading the entire `tracks` table.
+    pub fn get_songs_by_ids(&self, ids: &[String]) -> Result<Vec<Song>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT video_id, title, artist, thumbnail, duration FROM tracks WHERE video_id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(song) = stmt
+                .query_row(params![id], |r| {
+                    Ok(Song {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        artist: r.get(2)?,
+                        thumbnail: r.get(3)?,
+                        duration: r.get::<_, i64>(4)?.max(0) as u32,
+                    })
+                })
+                .optional()?
+            {
+                out.push(song);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `EXPLAIN QUERY PLAN` for verification tests (indexes active, no accidental full scans).
+    #[cfg(any(test, debug_assertions))]
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>> {
+        let trimmed = sql.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if !upper.starts_with("SELECT ") || trimmed.contains(';') {
+            return Err(CoreError::InvalidState(
+                "explain_query_plan only accepts a single SELECT statement".into(),
+            ));
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {trimmed}"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -544,8 +641,9 @@ impl LibraryDb {
 
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id, name, created_at, track_ids_json FROM playlists ORDER BY id ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at, track_ids_json FROM playlists ORDER BY id ASC",
+        )?;
         let rows = stmt.query_map([], |r| {
             let id: i64 = r.get(0)?;
             let name: String = r.get(1)?;
@@ -585,8 +683,7 @@ impl LibraryDb {
 
     pub fn list_mixer_presets(&self) -> Result<Vec<MixerConfig>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT config_json FROM mixer_presets ORDER BY name ASC")?;
+        let mut stmt = conn.prepare("SELECT config_json FROM mixer_presets ORDER BY name ASC")?;
         let rows = stmt.query_map([], |r| {
             let json: String = r.get(0)?;
             Ok(json)
@@ -704,7 +801,10 @@ impl LibraryDb {
                 "Built-in Studio Presets cannot be deleted.".into(),
             ));
         }
-        conn.execute("DELETE FROM studio_presets WHERE id = ?1 AND is_builtin = 0", params![id])?;
+        conn.execute(
+            "DELETE FROM studio_presets WHERE id = ?1 AND is_builtin = 0",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -758,7 +858,9 @@ impl LibraryDb {
     pub fn load_auth_state(&self) -> Result<LocalAuthState> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
-            .query_row("SELECT state_json FROM auth_state WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT state_json FROM auth_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .optional()?;
         match json {
             Some(j) => Ok(serde_json::from_str(&j)?),
@@ -827,8 +929,26 @@ impl LibraryDb {
     /// Inserts an adaptive taste event, increments artist/track/genre weights,
     /// and prunes history to the latest `MAX_TASTE_EVENTS` (500) rows.
     pub fn record_taste_event(&self, event: &TasteEvent) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        self.write_events(std::slice::from_ref(event), false)
+    }
+
+    /// Seed at most once, even if an interactive like or another refresh won the race.
+    pub(crate) fn seed_empty_taste(&self, events: &[TasteEvent]) -> Result<()> {
+        self.write_events(events, true)
+    }
+
+    fn write_events(&self, events: &[TasteEvent], require_empty: bool) -> Result<()> {
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction()?;
+        if require_empty
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM taste_events)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(());
+        }
+        for event in events {
+            conn.execute(
             "INSERT INTO taste_events (video_id, title, artist, genre_tag, signal, weight, created_at_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -841,18 +961,18 @@ impl LibraryDb {
                 event.created_at_epoch,
             ],
         )?;
-        conn.execute(
-            "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
+            conn.execute(
+                "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
              VALUES ('track', ?1, ?2, ?3)
              ON CONFLICT(entity_type, entity_key) DO UPDATE SET
                score = score + excluded.score,
                updated_at_epoch = excluded.updated_at_epoch",
-            params![event.video_id, event.weight, event.created_at_epoch],
-        )?;
-        for artist in split_artists(&event.artist) {
-            let key = artist.trim().to_lowercase();
-            if key.len() >= 2 {
-                conn.execute(
+                params![event.video_id, event.weight, event.created_at_epoch],
+            )?;
+            for artist in split_artists(&event.artist) {
+                let key = artist.trim().to_lowercase();
+                if key.len() >= 2 {
+                    conn.execute(
                     "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
                      VALUES ('artist', ?1, ?2, ?3)
                      ON CONFLICT(entity_type, entity_key) DO UPDATE SET
@@ -860,12 +980,12 @@ impl LibraryDb {
                        updated_at_epoch = excluded.updated_at_epoch",
                     params![key, event.weight, event.created_at_epoch],
                 )?;
+                }
             }
-        }
-        if let Some(ref g) = event.genre_tag {
-            let key = g.trim().to_lowercase();
-            if !key.is_empty() {
-                conn.execute(
+            if let Some(ref g) = event.genre_tag {
+                let key = g.trim().to_lowercase();
+                if !key.is_empty() {
+                    conn.execute(
                     "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
                      VALUES ('genre', ?1, ?2, ?3)
                      ON CONFLICT(entity_type, entity_key) DO UPDATE SET
@@ -873,6 +993,7 @@ impl LibraryDb {
                        updated_at_epoch = excluded.updated_at_epoch",
                     params![key, event.weight, event.created_at_epoch],
                 )?;
+                }
             }
         }
         conn.execute(
@@ -887,6 +1008,7 @@ impl LibraryDb {
             )",
             params![MAX_TASTE_WEIGHTS as i64],
         )?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -1008,18 +1130,20 @@ impl LibraryDb {
                 ))
             })?
             .filter_map(|r| r.ok())
-            .filter_map(|(video_id, title, artist, genre_tag, sig_str, weight, created_at_epoch)| {
-                let signal = TasteSignalKind::from_db_str(&sig_str)?;
-                Some(TasteEvent {
-                    video_id,
-                    title,
-                    artist,
-                    genre_tag,
-                    signal,
-                    weight,
-                    created_at_epoch,
-                })
-            })
+            .filter_map(
+                |(video_id, title, artist, genre_tag, sig_str, weight, created_at_epoch)| {
+                    let signal = TasteSignalKind::from_db_str(&sig_str)?;
+                    Some(TasteEvent {
+                        video_id,
+                        title,
+                        artist,
+                        genre_tag,
+                        signal,
+                        weight,
+                        created_at_epoch,
+                    })
+                },
+            )
             .collect();
         Ok(rows)
     }
@@ -1062,7 +1186,11 @@ impl LibraryDb {
     pub fn load_taste_profile(&self) -> Result<Option<TasteProfile>> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
-            .query_row("SELECT profile_json FROM taste_profile WHERE id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT profile_json FROM taste_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()?;
         match json {
             Some(j) => Ok(Some(serde_json::from_str(&j)?)),
@@ -1166,7 +1294,10 @@ impl LibraryDb {
             )
             .optional()?
             .flatten();
-        conn.execute("DELETE FROM downloads WHERE video_id = ?1", params![video_id])?;
+        conn.execute(
+            "DELETE FROM downloads WHERE video_id = ?1",
+            params![video_id],
+        )?;
         conn.execute(
             "UPDATE tracks SET local_file = NULL WHERE video_id = ?1",
             params![video_id],
@@ -1276,49 +1407,61 @@ impl LibraryDb {
             let existing = self.get_track(&rec.song.id)?;
             self.upsert_song(&rec.song)?;
 
-            let (new_liked, new_liked_at, new_plays, new_skips, new_last, new_disliked, new_listened, has_local) =
-                match existing {
-                    Some(ex) => {
-                        let liked = ex.liked || rec.liked;
-                        let liked_at = if ex.liked {
-                            ex.liked_at
-                        } else if rec.liked {
-                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
-                        } else {
-                            None
-                        };
-                        let last_played = match (ex.last_played, rec.last_played.clone()) {
-                            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
-                        (
-                            liked,
-                            liked_at,
-                            ex.play_count.max(rec.play_count),
-                            ex.skip_count.max(rec.skip_count),
-                            last_played,
-                            ex.disliked || rec.disliked,
-                            ex.listened_seconds.max(rec.listened_seconds),
-                            ex.local_path.is_some(),
-                        )
-                    }
-                    None => (
-                        rec.liked,
-                        if rec.liked {
-                            rec.liked_at.clone().or_else(|| Some(Utc::now().to_rfc3339()))
-                        } else {
-                            None
-                        },
-                        rec.play_count,
-                        rec.skip_count,
-                        rec.last_played.clone(),
-                        rec.disliked,
-                        rec.listened_seconds,
-                        false,
-                    ),
-                };
+            let (
+                new_liked,
+                new_liked_at,
+                new_plays,
+                new_skips,
+                new_last,
+                new_disliked,
+                new_listened,
+                has_local,
+            ) = match existing {
+                Some(ex) => {
+                    let liked = ex.liked || rec.liked;
+                    let liked_at = if ex.liked {
+                        ex.liked_at
+                    } else if rec.liked {
+                        rec.liked_at
+                            .clone()
+                            .or_else(|| Some(Utc::now().to_rfc3339()))
+                    } else {
+                        None
+                    };
+                    let last_played = match (ex.last_played, rec.last_played.clone()) {
+                        (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    (
+                        liked,
+                        liked_at,
+                        ex.play_count.max(rec.play_count),
+                        ex.skip_count.max(rec.skip_count),
+                        last_played,
+                        ex.disliked || rec.disliked,
+                        ex.listened_seconds.max(rec.listened_seconds),
+                        ex.local_path.is_some(),
+                    )
+                }
+                None => (
+                    rec.liked,
+                    if rec.liked {
+                        rec.liked_at
+                            .clone()
+                            .or_else(|| Some(Utc::now().to_rfc3339()))
+                    } else {
+                        None
+                    },
+                    rec.play_count,
+                    rec.skip_count,
+                    rec.last_played.clone(),
+                    rec.disliked,
+                    rec.listened_seconds,
+                    false,
+                ),
+            };
 
             {
                 let conn = self.conn.lock().unwrap();
@@ -1371,28 +1514,30 @@ impl LibraryDb {
         }
         for sp in backup.studio_presets.iter().take(MAX_BACKUP_PRESETS) {
             if !sp.is_builtin {
-                let clean_eng = crate::settings_schema::sanitize_engineer_params(&crate::models::EngineerParams {
-                    eq_bands: sp.eq_bands,
-                    eq_q: sp.eq_q,
-                    preamp_db: sp.preamp_db,
-                    gain_db: sp.gain_db,
-                    stereo_width: sp.stereo_width,
-                    balance: sp.balance,
-                    bass_shelf_db: sp.bass_shelf_db,
-                    vocal_presence_db: sp.vocal_presence_db,
-                    vocal_hpf_hz: sp.vocal_hpf_hz,
-                    spatial_air_db: sp.spatial_air_db,
-                    tape_drive: sp.tape_drive,
-                    comp_threshold_db: sp.comp_threshold_db,
-                    comp_ratio: sp.comp_ratio,
-                    comp_attack_ms: sp.comp_attack_ms,
-                    comp_release_ms: sp.comp_release_ms,
-                    limiter_ceiling_db: sp.limiter_ceiling_db,
-                    crossfade_sec: sp.crossfade_sec,
-                    bass_swap_hz: sp.bass_swap_hz,
-                    automix_enabled: sp.automix_enabled,
-                    mode: sp.mode,
-                });
+                let clean_eng = crate::settings_schema::sanitize_engineer_params(
+                    &crate::models::EngineerParams {
+                        eq_bands: sp.eq_bands,
+                        eq_q: sp.eq_q,
+                        preamp_db: sp.preamp_db,
+                        gain_db: sp.gain_db,
+                        stereo_width: sp.stereo_width,
+                        balance: sp.balance,
+                        bass_shelf_db: sp.bass_shelf_db,
+                        vocal_presence_db: sp.vocal_presence_db,
+                        vocal_hpf_hz: sp.vocal_hpf_hz,
+                        spatial_air_db: sp.spatial_air_db,
+                        tape_drive: sp.tape_drive,
+                        comp_threshold_db: sp.comp_threshold_db,
+                        comp_ratio: sp.comp_ratio,
+                        comp_attack_ms: sp.comp_attack_ms,
+                        comp_release_ms: sp.comp_release_ms,
+                        limiter_ceiling_db: sp.limiter_ceiling_db,
+                        crossfade_sec: sp.crossfade_sec,
+                        bass_swap_hz: sp.bass_swap_hz,
+                        automix_enabled: sp.automix_enabled,
+                        mode: sp.mode,
+                    },
+                );
                 let mut clean_sp = sp.clone();
                 clean_sp.eq_bands = clean_eng.eq_bands;
                 clean_sp.eq_q = clean_eng.eq_q;
@@ -1797,7 +1942,9 @@ mod tests {
         assert_eq!(playlists[0].track_ids, vec!["trackB", "trackA"]);
 
         let presets = db2.list_mixer_presets().unwrap();
-        assert!(presets.iter().any(|p| p.preset_name == "My Studio EQ" && (p.bands[2].gain_db - 4.5).abs() < 1e-6));
+        assert!(presets
+            .iter()
+            .any(|p| p.preset_name == "My Studio EQ" && (p.bands[2].gain_db - 4.5).abs() < 1e-6));
     }
 
     #[test]
@@ -1874,22 +2021,28 @@ mod tests {
         let second = song("ytLiked2", "Glass Hour", "Vela", 199);
 
         // First authenticated sync surfaces the remote favorite in the local Library.
-        assert_eq!(db.mark_remote_liked(std::slice::from_ref(&liked)).unwrap(), 1);
+        assert_eq!(
+            db.mark_remote_liked(std::slice::from_ref(&liked)).unwrap(),
+            1
+        );
         let rec = db.get_track("ytLiked1").unwrap().expect("row");
         assert!(rec.liked);
         let original_liked_at = rec.liked_at.clone();
         assert!(original_liked_at.is_some());
 
         // Re-sync: no double count, original liked_at preserved (stable Favorites ordering).
-        assert_eq!(db.mark_remote_liked(&[liked.clone(), second.clone()]).unwrap(), 1);
+        assert_eq!(
+            db.mark_remote_liked(&[liked.clone(), second.clone()])
+                .unwrap(),
+            1
+        );
         let rec = db.get_track("ytLiked1").unwrap().expect("row");
         assert_eq!(rec.liked_at, original_liked_at);
-        assert!(
-            db.list_liked()
-                .unwrap()
-                .iter()
-                .any(|t| t.song.id == "ytLiked2")
-        );
+        assert!(db
+            .list_liked()
+            .unwrap()
+            .iter()
+            .any(|t| t.song.id == "ytLiked2"));
 
         // A locally unliked track must not be resurrected by an empty remote response.
         db.toggle_like(&liked).unwrap();
@@ -1922,14 +2075,58 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_seed_cannot_duplicate_feedback_or_overwrite_local_events() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let event = TasteEvent::new(
+            &song("one", "First", "Artist A", 180),
+            TasteSignalKind::Like,
+            None,
+            100,
+        );
+        db.record_taste_event(&event).unwrap();
+        db.seed_empty_taste(&[event]).unwrap();
+        assert_eq!(db.list_taste_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_seed_rolls_back_tracks_and_weights() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_second BEFORE INSERT ON taste_events WHEN NEW.video_id='two' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        let events = ["one", "two"].map(|id| {
+            TasteEvent::new(
+                &song(id, "Test", "Artist A", 180),
+                TasteSignalKind::Like,
+                None,
+                100,
+            )
+        });
+        assert!(db.seed_empty_taste(&events).is_err());
+        assert!(db.list_taste_events(10).unwrap().is_empty());
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM taste_weights", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn taste_events_persist_update_weights_and_cap_retention() {
         let db = LibraryDb::open_in_memory().expect("open db");
         let s = song("trk1", "Airplane", "Artist Z", 190);
         let now = 1_760_000_000i64;
         db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::Like, None, now))
             .unwrap();
-        db.record_taste_event(&TasteEvent::new(&s, TasteSignalKind::QueueAdd, None, now + 1))
-            .unwrap();
+        db.record_taste_event(&TasteEvent::new(
+            &s,
+            TasteSignalKind::QueueAdd,
+            None,
+            now + 1,
+        ))
+        .unwrap();
 
         let events = db.list_taste_events(10).unwrap();
         assert_eq!(events.len(), 2);

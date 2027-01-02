@@ -88,7 +88,9 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn parse_callback_query(request_line: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
+fn parse_callback_query(
+    request_line: &str,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
     if method != "GET" {
@@ -231,7 +233,8 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
                         );
                         continue;
                     }
-                    let Some((maybe_code, maybe_state, maybe_err)) = parse_callback_query(first_line)
+                    let Some((maybe_code, maybe_state, maybe_err)) =
+                        parse_callback_query(first_line)
                     else {
                         respond_html(
                             &mut stream,
@@ -329,7 +332,9 @@ pub async fn run_desktop_google_oauth() -> Result<String, String> {
             .chars()
             .take(160)
             .collect();
-        return Err(format!("Google token exchange failed: {err} {desc}").trim().to_string());
+        return Err(format!("Google token exchange failed: {err} {desc}")
+            .trim()
+            .to_string());
     }
     parsed
         .id_token
@@ -354,9 +359,13 @@ mod tests {
         assert_eq!(code.as_deref(), Some("4/abc123"));
         assert_eq!(state.as_deref(), Some("xyz789"));
         assert!(err.is_none());
-        assert!(!is_callback_request_line("POST /callback?code=1&state=2 HTTP/1.1"));
+        assert!(!is_callback_request_line(
+            "POST /callback?code=1&state=2 HTTP/1.1"
+        ));
         assert!(!is_callback_request_line("GET /other?x=/callback HTTP/1.1"));
-        assert!(is_callback_request_line("GET /callback?code=1&state=2 HTTP/1.1"));
+        assert!(is_callback_request_line(
+            "GET /callback?code=1&state=2 HTTP/1.1"
+        ));
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc", "abcd"));

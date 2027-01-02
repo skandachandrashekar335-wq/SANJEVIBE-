@@ -33,7 +33,11 @@ pub fn enrich_metadata(song: &Song) -> SongMetadata {
     let is_retro = is_retro_or_classic_text(&hay);
     let artwork_hd = {
         let u = song.artwork_url(1200);
-        if u.is_empty() { None } else { Some(u) }
+        if u.is_empty() {
+            None
+        } else {
+            Some(u)
+        }
     };
 
     SongMetadata {

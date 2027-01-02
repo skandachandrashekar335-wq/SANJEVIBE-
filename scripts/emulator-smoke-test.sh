@@ -10,6 +10,8 @@ fi
 
 echo "Installing ${APK} on API ${API_LEVEL} emulator..."
 adb install -r "${APK}"
+echo "=== Installed Package Version ==="
+adb shell dumpsys package com.sanjevibe.app | grep -E "versionCode|versionName" || true
 adb logcat -c
 
 dump_evidence() {
@@ -51,7 +53,7 @@ test -n "${PID3}"
 # 4. Capture & validate evidence
 dump_evidence
 trap - EXIT
-if grep -qE "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|panicked at" "crash-api-${API_LEVEL}.log" "filtered-api-${API_LEVEL}.log"; then
-  echo "::error::Crash or Rust panic detected in Android emulator logcat!"
+if grep -qE "FATAL EXCEPTION|UnsatisfiedLinkError|SIGABRT|SIGSEGV|FORTIFY|panicked at" "crash-api-${API_LEVEL}.log" "filtered-api-${API_LEVEL}.log"; then
+  echo "::error::Crash, FORTIFY abort, or Rust panic detected in Android emulator logcat!"
   exit 1
 fi

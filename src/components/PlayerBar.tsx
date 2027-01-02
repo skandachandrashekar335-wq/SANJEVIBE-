@@ -18,16 +18,92 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { memo } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useDownloadEntry } from "../lib/downloads-store";
+import { deriveTransportUiState } from "../lib/playback-change";
 import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
   formatTime,
   type PlaybackStateEvent,
+  type PlaybackTelemetryEvent,
   type RepeatMode,
   type Song,
 } from "../lib/sanjevibe-api";
+
+const EMPTY_TELEMETRY: PlaybackTelemetryEvent = {
+  generation: 0,
+  seq: 0,
+  phase: "idle",
+  positionSec: 0,
+  durationSec: 0,
+  bufferRatio: 0,
+  rmsAmplitude: 0,
+  beatPulse: 0,
+  isPlaying: false,
+  isMixing: false,
+};
 import { ArtworkImage } from "./ArtworkImage";
+
+const PlayerTopProgressBar = memo(function PlayerTopProgressBar({
+  playback,
+  seekDrag,
+}: {
+  playback: PlaybackStateEvent;
+  seekDrag: number | null;
+}) {
+  const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
+  const maxDur = ui.durationSec > 0 ? ui.durationSec : 1;
+  const displayPos = seekDrag !== null ? seekDrag : ui.positionSec;
+  const pct = Math.min(100, Math.max(0, (displayPos / maxDur) * 100));
+  return (
+    <div className="pointer-events-none absolute top-0 right-0 left-0 h-[2px] bg-[#191E28]">
+      <div
+        className="h-full bg-[#269FD6] transition-[width] duration-150"
+        style={{ width: `${pct}%` }}
+      />
+    </div>
+  );
+});
+
+const PlayerScrubber = memo(function PlayerScrubber({
+  playback,
+  seekDrag,
+  onSeekChange,
+  onCommitSeek,
+}: {
+  playback: PlaybackStateEvent;
+  seekDrag: number | null;
+  onSeekChange: (val: number) => void;
+  onCommitSeek: () => void;
+}) {
+  const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
+  const maxDur = ui.durationSec > 0 ? ui.durationSec : 1;
+  const displayPos = seekDrag !== null ? seekDrag : ui.positionSec;
+
+  return (
+    <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[#626B79]">
+      <span className="w-9 text-right">{formatTime(displayPos)}</span>
+      <input
+        type="range"
+        min={0}
+        max={maxDur}
+        step={0.1}
+        value={Math.min(displayPos, maxDur)}
+        onChange={(e) => onSeekChange(Number(e.target.value))}
+        onPointerUp={onCommitSeek}
+        onMouseUp={onCommitSeek}
+        onTouchEnd={onCommitSeek}
+        onKeyUp={onCommitSeek}
+        onBlur={onCommitSeek}
+        aria-label="Seek position"
+        className="sv-slider h-1 flex-1"
+      />
+      <span className="w-9">{formatTime(ui.durationSec)}</span>
+    </div>
+  );
+});
 
 interface PlayerBarProps {
   playback: PlaybackStateEvent;
@@ -35,6 +111,7 @@ interface PlayerBarProps {
   lyricsOpen: boolean;
   queueOpen: boolean;
   onTogglePlay: () => void;
+  onRetryPlayback?: () => void;
   onNext: () => void;
   onPrevious: () => void;
   onSeek: (sec: number) => void;
@@ -49,12 +126,16 @@ interface PlayerBarProps {
   onOpenExternalDisplay: () => void;
 }
 
+const TAP_DEDUP_MS = 150;
+const VOLUME_THROTTLE_MS = 40;
+
 export const PlayerBar = memo(function PlayerBar({
   playback,
   isLiked,
   lyricsOpen,
   queueOpen,
   onTogglePlay,
+  onRetryPlayback,
   onNext,
   onPrevious,
   onSeek,
@@ -68,31 +149,110 @@ export const PlayerBar = memo(function PlayerBar({
   onToggleQueue,
   onOpenExternalDisplay,
 }: PlayerBarProps) {
-  const telemetry = usePlaybackTelemetry();
   const dl = useDownloadEntry(playback.track?.id);
+  const ui = deriveTransportUiState(playback, EMPTY_TELEMETRY);
   const repeatMode = playback.repeatMode ?? "off";
   const shuffleOn = Boolean(playback.shuffleEnabled);
   const autoplayOn = playback.autoplaySimilarSongs ?? true;
   const nextRepeat: RepeatMode =
     repeatMode === "off" ? "all" : repeatMode === "all" ? "one" : "off";
-  const { track, isLoading, volume } = playback;
-  const isPlaying = telemetry.isPlaying || playback.isPlaying;
-  const isMixing = telemetry.isMixing || playback.isMixing;
-  const durationSec =
-    telemetry.durationSec > 0 ? telemetry.durationSec : playback.durationSec;
-  const positionSec = telemetry.positionSec;
-  const maxDur = durationSec > 0 ? durationSec : 1;
-  const pct = Math.min(100, Math.max(0, (positionSec / maxDur) * 100));
+  const { track, volume } = playback;
+
+  // Local seek drag state so scrubbing updates both progress bars without 12.5 Hz telemetry re-renders.
+  const [seekDrag, setSeekDrag] = useState<number | null>(null);
+  const seekDragRef = useRef<number | null>(null);
+  useEffect(() => {
+    setSeekDrag(null);
+    seekDragRef.current = null;
+  }, [track?.id]);
+
+  const handleSeekChange = useCallback((val: number) => {
+    seekDragRef.current = val;
+    setSeekDrag(val);
+  }, []);
+
+  const commitSeek = useCallback(() => {
+    const val = seekDragRef.current;
+    if (val === null) return;
+    seekDragRef.current = null;
+    setSeekDrag(null);
+    onSeek(val);
+  }, [onSeek]);
+
+  // Local volume drag state throttled to ~40 ms with trailing flush.
+  const [volDrag, setVolDrag] = useState<number | null>(null);
+  const volTimerRef = useRef<number | null>(null);
+  const volPendingRef = useRef<number | null>(null);
+  const volLastSentRef = useRef(0);
+  const onVolumeChangeRef = useRef(onVolumeChange);
+  onVolumeChangeRef.current = onVolumeChange;
+
+  const flushVolume = useCallback(() => {
+    if (volTimerRef.current !== null) {
+      window.clearTimeout(volTimerRef.current);
+      volTimerRef.current = null;
+    }
+    if (volPendingRef.current !== null) {
+      const val = volPendingRef.current;
+      volPendingRef.current = null;
+      volLastSentRef.current = performance.now();
+      onVolumeChangeRef.current(val);
+    }
+  }, []);
+
+  const handleVolumeSlider = useCallback(
+    (nextVol: number) => {
+      setVolDrag(nextVol);
+      volPendingRef.current = nextVol;
+      const elapsed = performance.now() - volLastSentRef.current;
+      if (elapsed >= VOLUME_THROTTLE_MS) {
+        flushVolume();
+      } else if (volTimerRef.current === null) {
+        volTimerRef.current = window.setTimeout(
+          flushVolume,
+          VOLUME_THROTTLE_MS - elapsed
+        );
+      }
+    },
+    [flushVolume]
+  );
+
+  const finishVolumeDrag = useCallback(() => {
+    flushVolume();
+    setVolDrag(null);
+  }, [flushVolume]);
+
+  useEffect(() => {
+    return () => {
+      flushVolume();
+    };
+  }, [flushVolume]);
+
+  const displayVolume = volDrag !== null ? volDrag : volume;
+
+  // Light tap deduplication so rapid double-taps do not self-cancel transport actions.
+  const lastTapRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
+  const runDeduped = useCallback((key: string, fn: () => void) => {
+    const now = performance.now();
+    if (lastTapRef.current.key === key && now - lastTapRef.current.at < TAP_DEDUP_MS) {
+      return;
+    }
+    lastTapRef.current = { key, at: now };
+    fn();
+  }, []);
+
+  const handlePrimaryTransport = useCallback(() => {
+    if (ui.isFailed && onRetryPlayback) {
+      runDeduped("retry", onRetryPlayback);
+      return;
+    }
+    runDeduped("play", onTogglePlay);
+  }, [ui.isFailed, onRetryPlayback, onTogglePlay, runDeduped]);
 
   return (
     <footer className="relative flex h-20 shrink-0 items-center justify-between gap-4 border-t border-[#272D38] bg-[#0C0E13] px-5">
       {/* Subtle hairline top progress indicator */}
-      <div className="pointer-events-none absolute top-0 right-0 left-0 h-[2px] bg-[#191E28]">
-        <div
-          className="h-full bg-[#269FD6] transition-[width] duration-150"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
+      <PlayerTopProgressBar playback={playback} seekDrag={seekDrag} />
 
       {/* Track metadata */}
       <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -119,7 +279,7 @@ export const PlayerBar = memo(function PlayerBar({
             <span className="truncate text-[13.5px] font-medium text-[#F1F2F5]">
               {track ? track.title : "Nothing playing"}
             </span>
-            {isMixing && (
+            {ui.isMixing && (
               <span className="rounded bg-[#FF3D87]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#FF3D87]">
                 Mix
               </span>
@@ -127,6 +287,17 @@ export const PlayerBar = memo(function PlayerBar({
             {playback.autoplayFinding && (
               <span className="shrink-0 rounded bg-[#269FD6]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#269FD6]">
                 Finding similar track…
+              </span>
+            )}
+            {!ui.isMixing && ui.statusLabel && (
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  ui.isFailed
+                    ? "bg-[#EF4444]/15 text-[#FCA5A5]"
+                    : "bg-[#269FD6]/15 text-[#269FD6]"
+                }`}
+              >
+                {ui.statusLabel}
               </span>
             )}
           </div>
@@ -209,7 +380,7 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
           <button
             type="button"
-            onClick={onPrevious}
+            onClick={() => runDeduped("prev", onPrevious)}
             aria-label="Previous track"
             className="rounded-full p-1.5 text-[#9299A6] transition-colors hover:text-[#F1F2F5]"
           >
@@ -217,13 +388,27 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
           <button
             type="button"
-            onClick={onTogglePlay}
-            aria-label={isPlaying ? "Pause" : "Play"}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-[#269FD6] text-[#07080B] transition-colors hover:bg-[#3AB2E8]"
+            onClick={handlePrimaryTransport}
+            aria-label={
+              ui.isFailed
+                ? "Retry playback"
+                : ui.isBusy
+                ? ui.statusLabel ?? "Loading"
+                : ui.displayPlaying
+                ? "Pause"
+                : "Play"
+            }
+            className={`flex h-9 w-9 items-center justify-center rounded-full text-[#07080B] transition-colors ${
+              ui.isFailed
+                ? "bg-[#EF4444] hover:bg-[#F87171]"
+                : "bg-[#269FD6] hover:bg-[#3AB2E8]"
+            }`}
           >
-            {isLoading ? (
+            {ui.isFailed ? (
+              <RotateCcw className="h-4 w-4" />
+            ) : ui.isBusy ? (
               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#07080B] border-t-transparent" />
-            ) : isPlaying ? (
+            ) : ui.displayPlaying ? (
               <Pause className="h-4 w-4 fill-current" />
             ) : (
               <Play className="ml-0.5 h-4 w-4 fill-current" />
@@ -231,7 +416,7 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
           <button
             type="button"
-            onClick={onNext}
+            onClick={() => runDeduped("next", onNext)}
             aria-label="Next track"
             className="rounded-full p-1.5 text-[#9299A6] transition-colors hover:text-[#F1F2F5]"
           >
@@ -256,20 +441,12 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
         </div>
 
-        <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[#626B79]">
-          <span className="w-9 text-right">{formatTime(positionSec)}</span>
-          <input
-            type="range"
-            min={0}
-            max={maxDur}
-            step={0.1}
-            value={Math.min(positionSec, maxDur)}
-            onChange={(e) => onSeek(Number(e.target.value))}
-            aria-label="Seek position"
-            className="sv-slider h-1 flex-1"
-          />
-          <span className="w-9">{formatTime(durationSec)}</span>
-        </div>
+        <PlayerScrubber
+          playback={playback}
+          seekDrag={seekDrag}
+          onSeekChange={handleSeekChange}
+          onCommitSeek={commitSeek}
+        />
       </div>
 
       {/* Output & utility controls */}
@@ -335,11 +512,11 @@ export const PlayerBar = memo(function PlayerBar({
         <div className="ml-1 flex items-center gap-2">
           <button
             type="button"
-            onClick={() => onVolumeChange(volume > 0 ? 0 : 0.85)}
-            aria-label={volume === 0 ? "Unmute" : "Mute"}
+            onClick={() => onVolumeChange(displayVolume > 0 ? 0 : 0.85)}
+            aria-label={displayVolume === 0 ? "Unmute" : "Mute"}
             className="text-[#9299A6] hover:text-[#F1F2F5]"
           >
-            {volume === 0 ? (
+            {displayVolume === 0 ? (
               <VolumeX className="h-4 w-4" />
             ) : (
               <Volume2 className="h-4 w-4" />
@@ -350,12 +527,17 @@ export const PlayerBar = memo(function PlayerBar({
             min={0}
             max={1.25}
             step={0.01}
-            value={volume}
-            onChange={(e) => onVolumeChange(Number(e.target.value))}
+            value={displayVolume}
+            onChange={(e) => handleVolumeSlider(Number(e.target.value))}
+            onPointerUp={finishVolumeDrag}
+            onMouseUp={finishVolumeDrag}
+            onTouchEnd={finishVolumeDrag}
+            onKeyUp={finishVolumeDrag}
+            onBlur={finishVolumeDrag}
             aria-label="Master volume"
             className="sv-slider w-20"
           />
-          {Math.abs(volume - 1) > 0.01 && (
+          {Math.abs(displayVolume - 1) > 0.01 && (
             <button
               type="button"
               onClick={() => onVolumeChange(1)}

@@ -5,12 +5,14 @@ pub mod ranker;
 pub use adaptive::{
     apply_radio_parity_ranking, apply_transition_boosts, blended_recency_decay,
     build_adaptive_recent_shelf, build_reels_home_shelves, build_seed_events_from_remote,
-    compute_adaptive_snapshot, extract_track_clusters, merge_compact_taste, score_song_affinity,
-    AdaptiveTasteSnapshot, CompactTasteExport, RecommendationMode, TasteEvent, TasteSignalKind,
-    TimeBucket, MAX_TASTE_EVENTS, MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
+    compute_adaptive_snapshot, cosine_similarity_song, extract_track_clusters, merge_compact_taste,
+    score_song_affinity, AdaptiveTasteSnapshot, CompactTasteExport, PlaybackOutcome,
+    RecommendationMode, TasteEvent, TasteSignalKind, TimeBucket, MAX_TASTE_EVENTS,
+    MAX_TASTE_TRANSITIONS, MAX_TASTE_WEIGHTS,
 };
 pub use filter::{
     canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay, is_autoplay_junk,
+    is_autoplay_junk_with_prefs, is_unwanted_remix,
 };
 pub use ranker::{
     fuse_and_rank_autoplay, fuse_dual_graph_mix, is_multilanguage_profile, rerank_tier2_on_skip,
@@ -22,8 +24,12 @@ use crate::models::{
     PageRef, RefKind, Song, TasteProfile, TrackRecord,
 };
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::OnceLock;
 
 /// Detected primary language of a track from Unicode script ranges and artist/title tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,7 +81,7 @@ pub enum EraPreference {
 }
 
 /// Persistent user-configurable Taste & Autoplay preferences stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TastePreferences {
     pub preferred_languages: Vec<String>,
@@ -86,6 +92,8 @@ pub struct TastePreferences {
     pub home_recommendation_mode: RecommendationMode,
     #[serde(default = "default_radio_recommendation_mode")]
     pub radio_recommendation_mode: RecommendationMode,
+    #[serde(default = "default_exploration_ratio")]
+    pub exploration_ratio: f64,
 }
 
 fn default_home_recommendation_mode() -> RecommendationMode {
@@ -93,7 +101,11 @@ fn default_home_recommendation_mode() -> RecommendationMode {
 }
 
 fn default_radio_recommendation_mode() -> RecommendationMode {
-    RecommendationMode::ExactYoutubeOrder
+    RecommendationMode::AdaptiveTasteMix
+}
+
+fn default_exploration_ratio() -> f64 {
+    0.20
 }
 
 impl Default for TastePreferences {
@@ -104,15 +116,56 @@ impl Default for TastePreferences {
             lock_autoplay_language: true,
             auto_follow_session_language: true,
             home_recommendation_mode: RecommendationMode::AdaptiveTasteMix,
-            radio_recommendation_mode: RecommendationMode::ExactYoutubeOrder,
+            radio_recommendation_mode: default_radio_recommendation_mode(),
+            exploration_ratio: 0.20,
         }
     }
 }
 
+/// Case-sensitive word-boundary phrase check (callers pass lowercased strings).
+/// Prevents substring false positives like `"warm"` matching `"arm"` or `"alive"` matching `"live"`.
+pub(crate) fn has_word_phrase(hay: &str, phrase: &str) -> bool {
+    if phrase.is_empty() || phrase.len() > hay.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = hay[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + phrase.len();
+        let left_ok = hay[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = hay[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+        if offset >= hay.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn build_lang_regex(tokens: &[&str]) -> Regex {
+    let joined = tokens
+        .iter()
+        .map(|t| regex::escape(t))
+        .collect::<Vec<_>>()
+        .join("|");
+    Regex::new(&format!(
+        r"(?i)(?:^|[^[:alnum:]])(?:{joined})(?:$|[^[:alnum:]])"
+    ))
+    .expect("valid language token regex")
+}
+
 /// Detects track language deterministically from Unicode script ranges first, then artist/title tokens.
 pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
-    let combined = format!("{title} {artist}");
-    for ch in combined.chars() {
+    for ch in title.chars().chain(artist.chars()) {
         match ch as u32 {
             0x0B80..=0x0BFF => return TrackLanguage::Tamil,
             0x0C00..=0x0C7F => return TrackLanguage::Telugu,
@@ -122,50 +175,152 @@ pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
             _ => {}
         }
     }
-    let hay = combined.to_lowercase();
-    const TAMIL_TOKENS: &[&str] = &[
-        "tamil", "kollywood", "anirudh", "sai abhyankkar", "yuvan", "ilaiyaraaja",
-        "harris jayaraj", "g.v. prakash", "gv prakash", "santhosh narayanan",
-        "sid sriram", "dhanush", "a.r. rahman", "ar rahman", "shashaa tirupati",
-        "pradeep kumar", "leon james", "sean roldan", "vijay antony", "hiphop tamizha",
-        "oorum blood", "aasa kooda", "pavazha malli", "radhimaa", "katchi sera",
-        "jailer", "leo", "vikram", "kaithi", "master", "varisu", "vettaiyan",
-        "deva", "karthik", "chinmayi", "andrea jeremiah", "saindhavi",
-    ];
-    if TAMIL_TOKENS.iter().any(|t| hay.contains(t)) {
+    static TAMIL_RE: OnceLock<Regex> = OnceLock::new();
+    let tamil_re = TAMIL_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "tamil",
+            "kollywood",
+            "anirudh",
+            "sai abhyankkar",
+            "yuvan",
+            "ilaiyaraaja",
+            "harris jayaraj",
+            "g.v. prakash",
+            "gv prakash",
+            "santhosh narayanan",
+            "sid sriram",
+            "dhanush",
+            "a.r. rahman",
+            "ar rahman",
+            "shashaa tirupati",
+            "pradeep kumar",
+            "leon james",
+            "sean roldan",
+            "vijay antony",
+            "hiphop tamizha",
+            "oorum blood",
+            "aasa kooda",
+            "pavazha malli",
+            "radhimaa",
+            "katchi sera",
+            "jailer",
+            "leo",
+            "vikram",
+            "kaithi",
+            "master",
+            "varisu",
+            "vettaiyan",
+            "deva",
+            "karthik",
+            "chinmayi",
+            "andrea jeremiah",
+            "saindhavi",
+        ])
+    });
+    if tamil_re.is_match(title) || tamil_re.is_match(artist) {
         return TrackLanguage::Tamil;
     }
-    const HINDI_TOKENS: &[&str] = &[
-        "hindi", "bollywood", "arijit", "pritam", "kishore kumar", "lata mangeshkar",
-        "mohammed rafi", "mukesh", "kumar sanu", "udit narayan", "alka yagnik",
-        "sonu nigam", "shreya ghoshal", "sunidhi chauhan", "neha kakkar", "badshah",
-        "diljit", "jubin nautiyal", "atif aslam", "vishal-shekhar", "shankar-ehsaan-loy",
-        "amit trivedi", "r.d. burman", "rd burman", "qawwali", "mehfil", "ishq",
-        "tum hi ho", "khamoshiyan", "tujhe dekha", "pehla nasha", "lag ja gale",
-        "aashiqui", "pyaar", "dil hai", "tere naam", "zindagi", "mohabbat",
-    ];
-    if HINDI_TOKENS.iter().any(|t| hay.contains(t)) {
+
+    static HINDI_RE: OnceLock<Regex> = OnceLock::new();
+    let hindi_re = HINDI_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "hindi",
+            "bollywood",
+            "arijit",
+            "pritam",
+            "kishore kumar",
+            "lata mangeshkar",
+            "mohammed rafi",
+            "mukesh",
+            "kumar sanu",
+            "udit narayan",
+            "alka yagnik",
+            "sonu nigam",
+            "shreya ghoshal",
+            "sunidhi chauhan",
+            "neha kakkar",
+            "badshah",
+            "diljit",
+            "jubin nautiyal",
+            "atif aslam",
+            "vishal-shekhar",
+            "shankar-ehsaan-loy",
+            "amit trivedi",
+            "r.d. burman",
+            "rd burman",
+            "qawwali",
+            "mehfil",
+            "ishq",
+            "tum hi ho",
+            "khamoshiyan",
+            "tujhe dekha",
+            "pehla nasha",
+            "lag ja gale",
+            "aashiqui",
+            "pyaar",
+            "dil hai",
+            "tere naam",
+            "zindagi",
+            "mohabbat",
+        ])
+    });
+    if hindi_re.is_match(title) || hindi_re.is_match(artist) {
         return TrackLanguage::Hindi;
     }
-    const TELUGU_TOKENS: &[&str] = &[
-        "telugu", "tollywood", "devi sri prasad", "thaman", "keeravani", "arm",
-        "ram miriyala", "mangli", "pushpa", "rrr", "devara",
-    ];
-    if TELUGU_TOKENS.iter().any(|t| hay.contains(t)) {
+
+    static TELUGU_RE: OnceLock<Regex> = OnceLock::new();
+    let telugu_re = TELUGU_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "telugu",
+            "tollywood",
+            "devi sri prasad",
+            "thaman",
+            "keeravani",
+            "ram miriyala",
+            "mangli",
+            "pushpa",
+            "rrr",
+            "devara",
+        ])
+    });
+    if telugu_re.is_match(title) || telugu_re.is_match(artist) {
         return TrackLanguage::Telugu;
     }
-    const KANNADA_TOKENS: &[&str] = &[
-        "kannada", "sandalwood", "ravi basrur", "charan raj", "raghu dixit",
-        "sanjith hegde", "kgf", "kantara", "vijay prakash",
-    ];
-    if KANNADA_TOKENS.iter().any(|t| hay.contains(t)) {
+
+    static KANNADA_RE: OnceLock<Regex> = OnceLock::new();
+    let kannada_re = KANNADA_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "kannada",
+            "sandalwood",
+            "ravi basrur",
+            "charan raj",
+            "raghu dixit",
+            "sanjith hegde",
+            "kgf",
+            "kantara",
+            "vijay prakash",
+        ])
+    });
+    if kannada_re.is_match(title) || kannada_re.is_match(artist) {
         return TrackLanguage::Kannada;
     }
-    const MALAYALAM_TOKENS: &[&str] = &[
-        "malayalam", "mollywood", "sushin shyam", "jakes bejoy", "hesham abdul",
-        "vineeth sreenivasan", "k.s. chithra", "yesudas", "aavesham", "premam",
-    ];
-    if MALAYALAM_TOKENS.iter().any(|t| hay.contains(t)) {
+
+    static MALAYALAM_RE: OnceLock<Regex> = OnceLock::new();
+    let malayalam_re = MALAYALAM_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "malayalam",
+            "mollywood",
+            "sushin shyam",
+            "jakes bejoy",
+            "hesham abdul",
+            "vineeth sreenivasan",
+            "k.s. chithra",
+            "yesudas",
+            "aavesham",
+            "premam",
+        ])
+    });
+    if malayalam_re.is_match(title) || malayalam_re.is_match(artist) {
         return TrackLanguage::Malayalam;
     }
     TrackLanguage::Unknown
@@ -175,14 +330,57 @@ pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
 pub fn is_retro_or_classic_text(text: &str) -> bool {
     let hay = text.to_lowercase();
     const RETRO_TOKENS: &[&str] = &[
-        "90s", "90's", "80s", "80's", "70s", "70's", "60s", "60's",
-        "1990", "1991", "1992", "1993", "1994", "1995", "1996", "1997", "1998", "1999",
-        "1980", "1981", "1982", "1983", "1984", "1985", "1986", "1987", "1988", "1989",
-        "1970", "1975", "1960", "1965",
-        "retro", "oldies", "old hindi", "old romantic", "classic", "evergreen",
-        "golden era", "nostalgia", "vintage", "mehfil", "qawwali",
-        "kishore kumar", "lata mangeshkar", "mohammed rafi", "mukesh", "rd burman",
-        "r.d. burman", "purani yaadein", "purane geet",
+        "90s",
+        "90's",
+        "80s",
+        "80's",
+        "70s",
+        "70's",
+        "60s",
+        "60's",
+        "1990",
+        "1991",
+        "1992",
+        "1993",
+        "1994",
+        "1995",
+        "1996",
+        "1997",
+        "1998",
+        "1999",
+        "1980",
+        "1981",
+        "1982",
+        "1983",
+        "1984",
+        "1985",
+        "1986",
+        "1987",
+        "1988",
+        "1989",
+        "1970",
+        "1975",
+        "1960",
+        "1965",
+        "retro",
+        "oldies",
+        "old hindi",
+        "old romantic",
+        "classic",
+        "evergreen",
+        "golden era",
+        "nostalgia",
+        "vintage",
+        "mehfil",
+        "qawwali",
+        "kishore kumar",
+        "lata mangeshkar",
+        "mohammed rafi",
+        "mukesh",
+        "rd burman",
+        "r.d. burman",
+        "purani yaadein",
+        "purane geet",
     ];
     RETRO_TOKENS.iter().any(|t| hay.contains(t))
 }
@@ -262,13 +460,17 @@ pub fn filter_and_rank_autoplay_candidates(
         .to_lowercase();
 
     let mut seen = HashSet::new();
+    let mut seen_keys = HashSet::new();
     let mut scored: Vec<(f64, Song)> = Vec::new();
 
     for song in candidates {
+        let canon = canonical_track_key(&song);
         if current_queue_ids.contains(&song.id)
             || recent_played_ids.contains(&song.id)
+            || recent_played_ids.contains(&canon)
             || is_song_excluded(&song, excluded_track_ids, &excl_artists_lower)
             || !seen.insert(song.id.clone())
+            || !seen_keys.insert(canon)
         {
             continue;
         }
@@ -394,9 +596,7 @@ pub fn build_taste_profile(
 
         for artist in split_artists(&rec.song.artist) {
             let key = artist.to_lowercase();
-            let entry = artist_scores
-                .entry(key)
-                .or_insert_with(|| (artist, 0.0, 0));
+            let entry = artist_scores.entry(key).or_insert_with(|| (artist, 0.0, 0));
             entry.1 += weight;
             entry.2 = entry.2.saturating_add(rec.play_count.max(1));
         }
@@ -413,9 +613,7 @@ pub fn build_taste_profile(
         }
         for artist in split_artists(&song.artist) {
             let key = artist.to_lowercase();
-            let entry = artist_scores
-                .entry(key)
-                .or_insert_with(|| (artist, 0.0, 0));
+            let entry = artist_scores.entry(key).or_insert_with(|| (artist, 0.0, 0));
             entry.1 += 0.9 * recency;
             entry.2 = entry.2.saturating_add(1);
         }
@@ -501,9 +699,13 @@ pub fn resolve_featured_selection(
     if profile.session_valid && !top_artist_keys.is_empty() {
         for sec in home_sections {
             for item in &sec.items {
-                if let Some(sel) =
-                    match_home_item_to_taste(item, &top_artist_keys, &excl_tracks, &excl_artists, profile)
-                {
+                if let Some(sel) = match_home_item_to_taste(
+                    item,
+                    &top_artist_keys,
+                    &excl_tracks,
+                    &excl_artists,
+                    profile,
+                ) {
                     return sel;
                 }
             }
@@ -635,7 +837,10 @@ fn match_home_item_to_taste(
         }
         BrowseItem::Page { page } => {
             let hay = format!("{} {}", page.title, page.subtitle).to_lowercase();
-            if excl_artists.iter().any(|e| !e.is_empty() && hay.contains(e)) {
+            if excl_artists
+                .iter()
+                .any(|e| !e.is_empty() && hay.contains(e))
+            {
                 return None;
             }
             if top_artist_keys.iter().any(|k| hay.contains(k)) {
@@ -657,8 +862,40 @@ fn match_home_item_to_taste(
     }
 }
 
+fn split_ascii_ci<'a>(input: &'a str, marker: &str) -> Vec<&'a str> {
+    let bytes = input.as_bytes();
+    let mbytes = marker.as_bytes();
+    if mbytes.is_empty() || mbytes.len() > bytes.len() {
+        return vec![input];
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + mbytes.len() <= bytes.len() {
+        if bytes[i..i + mbytes.len()].eq_ignore_ascii_case(mbytes) {
+            out.push(&input[start..i]);
+            i += mbytes.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
 pub fn split_artists(raw: &str) -> Vec<String> {
-    raw.split([',', '•', '&', '|'])
+    const MARKERS: &[&str] = &[" feat. ", " feat ", " ft. ", " ft ", " x "];
+    let mut parts: Vec<&str> = raw.split([',', '•', '&', '|']).collect();
+    for marker in MARKERS {
+        let mut next = Vec::with_capacity(parts.len());
+        for p in parts {
+            next.extend(split_ascii_ci(p, marker));
+        }
+        parts = next;
+    }
+    parts
+        .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("and"))
         .collect()
@@ -733,7 +970,9 @@ pub fn build_personalized_home_sections(
         for item in &sec.items {
             if let BrowseItem::Page { page } = item {
                 let hay = format!("{} {}", page.title, page.subtitle).to_lowercase();
-                if !excl_artists.iter().any(|e| !e.is_empty() && hay.contains(e))
+                if !excl_artists
+                    .iter()
+                    .any(|e| !e.is_empty() && hay.contains(e))
                     && lib_seen.insert(format!("pl:{}", page.id))
                 {
                     lib_items.push(item.clone());
@@ -756,7 +995,9 @@ pub fn build_personalized_home_sections(
         let mut r_seen = HashSet::new();
         let items: Vec<BrowseItem> = songs
             .into_iter()
-            .filter(|s| !is_song_excluded(s, &excl_tracks, &excl_artists) && r_seen.insert(s.id.clone()))
+            .filter(|s| {
+                !is_song_excluded(s, &excl_tracks, &excl_artists) && r_seen.insert(s.id.clone())
+            })
             .take(8)
             .map(|song| BrowseItem::Song { song })
             .collect();
@@ -789,7 +1030,10 @@ pub fn build_personalized_home_sections(
                     }
                     BrowseItem::Page { page } => {
                         let hay = format!("{} {}", page.title, page.subtitle).to_lowercase();
-                        if excl_artists.iter().any(|e| !e.is_empty() && hay.contains(e)) {
+                        if excl_artists
+                            .iter()
+                            .any(|e| !e.is_empty() && hay.contains(e))
+                        {
                             continue;
                         }
                         let hits = top_artist_keys.iter().filter(|k| hay.contains(*k)).count();
@@ -827,18 +1071,21 @@ pub fn build_personalized_home_sections(
     }
 }
 
-fn is_song_excluded<S: AsRef<str>>(
+pub(crate) fn is_song_excluded<S: Borrow<str> + Eq + Hash>(
     song: &Song,
     excl_tracks: &HashSet<S>,
     excl_artists: &HashSet<String>,
 ) -> bool {
-    if excl_tracks.iter().any(|t| t.as_ref() == song.id) {
+    if excl_tracks.contains(song.id.as_str()) {
         return true;
     }
-    let artist_lower = song.artist.to_lowercase();
-    excl_artists
-        .iter()
-        .any(|ex| !ex.is_empty() && artist_lower.contains(ex))
+    if excl_artists.is_empty() {
+        return false;
+    }
+    split_artists(&song.artist).into_iter().any(|a| {
+        let norm = a.trim().to_lowercase();
+        !norm.is_empty() && excl_artists.contains(&norm)
+    })
 }
 
 /// Filters AutoPlay / infinite radio candidates so excluded tracks, excluded artists,
@@ -857,18 +1104,21 @@ pub fn filter_autoplay_candidates(
         .filter(|a| !a.is_empty())
         .collect();
     let mut seen = HashSet::new();
+    let mut seen_keys = HashSet::new();
     let mut out = Vec::new();
     for song in candidates {
         if out.len() >= limit {
             break;
         }
+        let canon = canonical_track_key(&song);
         if current_queue_ids.contains(&song.id)
             || recent_played_ids.contains(&song.id)
+            || recent_played_ids.contains(&canon)
             || is_song_excluded(&song, excluded_track_ids, &excl_artists_lower)
         {
             continue;
         }
-        if seen.insert(song.id.clone()) {
+        if seen.insert(song.id.clone()) && seen_keys.insert(canon) {
             out.push(song);
         }
     }
@@ -963,8 +1213,8 @@ pub fn build_personalized_explore(
                 continue;
             }
 
-            let matches_taste = !taste_artists.is_empty()
-                && taste_artists.iter().any(|a| hay.contains(a));
+            let matches_taste =
+                !taste_artists.is_empty() && taste_artists.iter().any(|a| hay.contains(a));
 
             if is_mood {
                 mood_items.push(item.clone());
@@ -1014,7 +1264,9 @@ pub fn build_personalized_explore(
             let items: Vec<BrowseItem> = sec
                 .items
                 .iter()
-                .filter(|it| !matches!(it, BrowseItem::Page { page } if page.kind == RefKind::Category))
+                .filter(
+                    |it| !matches!(it, BrowseItem::Page { page } if page.kind == RefKind::Category),
+                )
                 .cloned()
                 .collect();
             if !items.is_empty() {
@@ -1118,7 +1370,13 @@ mod tests {
     #[test]
     fn prefers_personalized_home_item_when_session_valid_and_taste_overlaps() {
         let now = Utc::now();
-        let local = vec![make_track("sai1", "Oorum Blood", "Sai Abhyankkar", 4, false)];
+        let local = vec![make_track(
+            "sai1",
+            "Oorum Blood",
+            "Sai Abhyankkar",
+            4,
+            false,
+        )];
         let profile = build_taste_profile(&local, &[], &[], true, now);
         let home = vec![BrowseSection {
             title: "Quick picks".into(),
@@ -1195,7 +1453,10 @@ mod tests {
         assert_eq!(ids, vec!["ta_mod_1", "ta_mod_2"]);
         let q = build_language_safe_fallback_query(&seed, &prefs);
         assert!(q.contains("tamil"), "fallback query must carry tamil: {q}");
-        assert!(q.contains("latest"), "fallback query must carry latest: {q}");
+        assert!(
+            q.contains("latest"),
+            "fallback query must carry latest: {q}"
+        );
     }
 
     #[test]
@@ -1279,8 +1540,8 @@ mod tests {
     #[test]
     fn takeout_watch_history_and_private_auth_file_roundtrip() {
         use crate::innertube::auth::{
-            clear_auth_from_private_file, load_auth_from_private_file,
-            parse_takeout_watch_history, save_auth_to_private_file,
+            clear_auth_from_private_file, load_auth_from_private_file, parse_takeout_watch_history,
+            save_auth_to_private_file,
         };
         use crate::models::LocalAuthState;
 
@@ -1393,7 +1654,13 @@ mod tests {
     #[test]
     fn explore_separates_category_tiles_and_ranks_by_taste() {
         let now = Utc::now();
-        let local = vec![make_track("sai1", "Oorum Blood", "Sai Abhyankkar", 4, false)];
+        let local = vec![make_track(
+            "sai1",
+            "Oorum Blood",
+            "Sai Abhyankkar",
+            4,
+            false,
+        )];
         let profile = build_taste_profile(&local, &[], &["Spam Artist".into()], true, now);
 
         let raw_explore = vec![
@@ -1525,5 +1792,80 @@ mod tests {
         );
         let ids: Vec<&str> = filtered.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["fresh1", "fresh2"]);
+    }
+
+    #[test]
+    fn word_boundary_language_detection_exact_artist_exclusion_and_split_artists() {
+        // Substring false positives must stay Unknown
+        for (title, artist) in [
+            ("Warm Nights", "Indie Band"),
+            ("Karma Police", "Radiohead"),
+            ("Alarm", "Anne-Marie"),
+            ("Charm", "Pop Artist"),
+            ("Arm in Arm", "Folk Band"),
+            ("Remastered Classic", "Rock Band"),
+            ("Masterpiece", "Alt Duo"),
+            ("Leona", "Singer"),
+            ("Chameleon", "Jazz Trio"),
+            ("Mahadeva", "Vocalist"),
+            ("Devotional Chant", "Choir"),
+        ] {
+            assert_eq!(
+                detect_track_language(title, artist),
+                TrackLanguage::Unknown,
+                "false positive on {title} / {artist}"
+            );
+        }
+
+        // Exact artist names still detect cleanly
+        assert_eq!(
+            detect_track_language("Hukum", "Anirudh"),
+            TrackLanguage::Tamil
+        );
+        assert_eq!(
+            detect_track_language("Leo Theme", "Anirudh"),
+            TrackLanguage::Tamil
+        );
+        assert_eq!(
+            detect_track_language("Devara Part 1", "Composer"),
+            TrackLanguage::Telugu
+        );
+
+        // split_artists splits feat. / feat / ft. / ft / x case-insensitively
+        assert_eq!(
+            split_artists("Anirudh feat. Jonita Gandhi x Sid Sriram"),
+            vec!["Anirudh", "Jonita Gandhi", "Sid Sriram"]
+        );
+        assert_eq!(
+            split_artists("Artist A ft. Artist B feat Artist C FT Artist D"),
+            vec!["Artist A", "Artist B", "Artist C", "Artist D"]
+        );
+
+        // Exact normalized artist exclusion must NOT substring-match unrelated artist names
+        let excl_artists: HashSet<String> = ["anirudh".to_string()].into_iter().collect();
+        let exact_match = Song {
+            id: "1".into(),
+            title: "T".into(),
+            artist: "Anirudh feat. Jonita Gandhi".into(),
+            thumbnail: None,
+            duration: 200,
+        };
+        let substring_only = Song {
+            id: "2".into(),
+            title: "T".into(),
+            artist: "Anirudhish Project".into(),
+            thumbnail: None,
+            duration: 200,
+        };
+        assert!(is_song_excluded(
+            &exact_match,
+            &HashSet::<String>::new(),
+            &excl_artists
+        ));
+        assert!(!is_song_excluded(
+            &substring_only,
+            &HashSet::<String>::new(),
+            &excl_artists
+        ));
     }
 }

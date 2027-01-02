@@ -1,4 +1,4 @@
-use crate::dsp::{AutoMixProcessor, AudioModeProcessor, CustomMixerProcessor};
+use crate::dsp::{AudioModeProcessor, AutoMixProcessor, CustomMixerProcessor};
 use crate::models::{
     AudioMode, DjDeckControls, EngineerParams, EqBandConfig, EqBandFilterType, MixerConfig,
 };
@@ -15,10 +15,20 @@ pub struct SharedAtomics {
     pub deck_playing: [AtomicBool; 2],
     pub deck_eof_reached: [AtomicBool; 2],
     pub deck_finished: [AtomicBool; 2],
+    pub deck_open_failed: [AtomicBool; 2],
+    pub deck_has_first_frame: [AtomicBool; 2],
     pub deck_frames_consumed: [AtomicU64; 2],
     pub deck_flush_epoch: [AtomicU64; 2],
     pub deck_flushed_ack: [AtomicU64; 2],
     pub deck_tempo_rate_bits: [AtomicU32; 2],
+
+    // Lock-free monotonic playback observability timestamps (`0` = unset, never conflated with 0.0 ms).
+    pub deck_generation: [AtomicU64; 2],
+    pub deck_load_origin_ns: [AtomicU64; 2],
+    pub deck_decoder_open_ns: [AtomicU64; 2],
+    pub deck_first_sample_ns: [AtomicU64; 2],
+    pub deck_first_callback_ns: [AtomicU64; 2],
+    pub deck_failure_code: [AtomicU8; 2],
 
     pub master_volume_bits: AtomicU32,
     pub automix_active: AtomicBool,
@@ -64,6 +74,8 @@ pub struct SharedAtomics {
 
     // Lock-free telemetry back to UI / Vinyl Display
     pub telemetry_rms_bits: AtomicU32,
+    pub underrun_count: AtomicU64,
+    pub host_running: AtomicBool,
 }
 
 impl SharedAtomics {
@@ -77,6 +89,8 @@ impl SharedAtomics {
             deck_playing: [AtomicBool::new(false), AtomicBool::new(false)],
             deck_eof_reached: [AtomicBool::new(false), AtomicBool::new(false)],
             deck_finished: [AtomicBool::new(false), AtomicBool::new(false)],
+            deck_open_failed: [AtomicBool::new(false), AtomicBool::new(false)],
+            deck_has_first_frame: [AtomicBool::new(false), AtomicBool::new(false)],
             deck_frames_consumed: [AtomicU64::new(0), AtomicU64::new(0)],
             deck_flush_epoch: [AtomicU64::new(0), AtomicU64::new(0)],
             deck_flushed_ack: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -84,6 +98,12 @@ impl SharedAtomics {
                 AtomicU32::new(1.0_f32.to_bits()),
                 AtomicU32::new(1.0_f32.to_bits()),
             ],
+            deck_generation: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_load_origin_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_decoder_open_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_first_sample_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_first_callback_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            deck_failure_code: [AtomicU8::new(0), AtomicU8::new(0)],
             master_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             automix_active: AtomicBool::new(false),
             automix_progress_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -136,6 +156,8 @@ impl SharedAtomics {
             dj_bass_swap_hz_bits: AtomicU32::new((default_dj.bass_swap_hz as f32).to_bits()),
             dj_tempo_nudge_bits: AtomicU32::new((default_dj.tempo_nudge as f32).to_bits()),
             telemetry_rms_bits: AtomicU32::new(0.0_f32.to_bits()),
+            underrun_count: AtomicU64::new(0),
+            host_running: AtomicBool::new(false),
         });
         atomics.write_mixer_config(&default_cfg);
         atomics.write_engineer_params(&default_eng);
@@ -149,7 +171,8 @@ impl SharedAtomics {
         let odd = cur.wrapping_add(1) | 1;
         self.mixer_seq.store(odd, Ordering::Release);
 
-        self.audio_mode.store(cfg.audio_mode as u8, Ordering::Relaxed);
+        self.audio_mode
+            .store(cfg.audio_mode as u8, Ordering::Relaxed);
         self.mixer_preamp_bits
             .store((cfg.preamp_db as f32).to_bits(), Ordering::Relaxed);
         self.mixer_gain_bits
@@ -190,9 +213,11 @@ impl SharedAtomics {
 
         for i in 0..10 {
             cfg.bands[i] = EqBandConfig {
-                freq_hz: f32::from_bits(self.mixer_band_freq_bits[i].load(Ordering::Relaxed)) as f64,
+                freq_hz: f32::from_bits(self.mixer_band_freq_bits[i].load(Ordering::Relaxed))
+                    as f64,
                 q: f32::from_bits(self.mixer_band_q_bits[i].load(Ordering::Relaxed)) as f64,
-                gain_db: f32::from_bits(self.mixer_band_gain_bits[i].load(Ordering::Relaxed)) as f64,
+                gain_db: f32::from_bits(self.mixer_band_gain_bits[i].load(Ordering::Relaxed))
+                    as f64,
                 filter_type: EqBandFilterType::from_u8(
                     self.mixer_band_type[i].load(Ordering::Relaxed),
                 ),
@@ -287,18 +312,28 @@ impl SharedAtomics {
 
         self.dj_manual_active
             .store(dj.manual_active, Ordering::Relaxed);
-        self.dj_deck_a_gain_bits
-            .store((dj.deck_a_gain.clamp(0.0, 1.5) as f32).to_bits(), Ordering::Relaxed);
-        self.dj_deck_b_gain_bits
-            .store((dj.deck_b_gain.clamp(0.0, 1.5) as f32).to_bits(), Ordering::Relaxed);
-        self.dj_crossfade_bits
-            .store((dj.crossfade.clamp(0.0, 1.0) as f32).to_bits(), Ordering::Relaxed);
+        self.dj_deck_a_gain_bits.store(
+            (dj.deck_a_gain.clamp(0.0, 1.5) as f32).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.dj_deck_b_gain_bits.store(
+            (dj.deck_b_gain.clamp(0.0, 1.5) as f32).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.dj_crossfade_bits.store(
+            (dj.crossfade.clamp(0.0, 1.0) as f32).to_bits(),
+            Ordering::Relaxed,
+        );
         self.dj_bass_swap_enabled
             .store(dj.bass_swap_enabled, Ordering::Relaxed);
-        self.dj_bass_swap_hz_bits
-            .store((dj.bass_swap_hz.clamp(100.0, 350.0) as f32).to_bits(), Ordering::Relaxed);
-        self.dj_tempo_nudge_bits
-            .store((dj.tempo_nudge.clamp(-0.08, 0.08) as f32).to_bits(), Ordering::Relaxed);
+        self.dj_bass_swap_hz_bits.store(
+            (dj.bass_swap_hz.clamp(100.0, 350.0) as f32).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.dj_tempo_nudge_bits.store(
+            (dj.tempo_nudge.clamp(-0.08, 0.08) as f32).to_bits(),
+            Ordering::Relaxed,
+        );
 
         self.dj_seq.store(odd.wrapping_add(1), Ordering::Release);
     }
@@ -346,6 +381,7 @@ pub struct AudioCallbackProcessor {
     local_mode: u8,
     local_eng_bass_swap_hz: f64,
     local_dj: DjDeckControls,
+    in_underrun: [bool; 2],
     smoothed_rms: f32,
 }
 
@@ -368,6 +404,7 @@ impl AudioCallbackProcessor {
             local_mode: 0,
             local_eng_bass_swap_hz: 200.0,
             local_dj: DjDeckControls::default(),
+            in_underrun: [false, false],
             smoothed_rms: 0.0,
         }
     }
@@ -380,6 +417,7 @@ impl AudioCallbackProcessor {
         }
 
         // 1. Wait-free ring buffer drain if controller requested a flush (seek/stop)
+        let active_for_flush = (self.atomics.active_deck.load(Ordering::Relaxed) as usize) & 1;
         for idx in 0..2 {
             let target_epoch = self.atomics.deck_flush_epoch[idx].load(Ordering::Acquire);
             if target_epoch != self.local_flush_epoch[idx] {
@@ -388,8 +426,11 @@ impl AudioCallbackProcessor {
                     self.consumers[idx].skip(avail);
                 }
                 self.local_flush_epoch[idx] = target_epoch;
+                self.in_underrun[idx] = false;
                 self.atomics.deck_flushed_ack[idx].store(target_epoch, Ordering::Release);
-                self.automix.reset();
+                if idx == active_for_flush {
+                    self.automix.reset();
+                }
             }
         }
 
@@ -406,7 +447,8 @@ impl AudioCallbackProcessor {
         if cur_eng_seq != self.local_eng_seq {
             if let Some((seq, eng)) = self.atomics.try_read_engineer_params() {
                 self.mode_proc.apply_engineer_params(&eng);
-                self.mixer_proc.set_limiter_ceiling_db(eng.limiter_ceiling_db);
+                self.mixer_proc
+                    .set_limiter_ceiling_db(eng.limiter_ceiling_db);
                 self.local_eng_bass_swap_hz = eng.bass_swap_hz;
                 if !self.local_dj.manual_active {
                     self.automix.set_crossover_hz(eng.bass_swap_hz);
@@ -438,22 +480,53 @@ impl AudioCallbackProcessor {
         let incoming = 1 - active;
         let active_playing = self.atomics.deck_playing[active].load(Ordering::Relaxed);
         let incoming_playing = self.atomics.deck_playing[incoming].load(Ordering::Relaxed);
+
+        // Fast-path silence bypass: skip biquad/compressor/limiter DSP when both decks are idle.
+        if !active_playing && !incoming_playing {
+            output.fill(0.0);
+            self.in_underrun[active] = false;
+            self.in_underrun[incoming] = false;
+            self.smoothed_rms *= 0.65;
+            self.atomics
+                .telemetry_rms_bits
+                .store(self.smoothed_rms.to_bits(), Ordering::Relaxed);
+            return;
+        }
+
         let automix_active = self.atomics.automix_active.load(Ordering::Relaxed);
         let mix_progress =
             f32::from_bits(self.atomics.automix_progress_bits.load(Ordering::Relaxed)) as f64;
         let master_vol =
             f32::from_bits(self.atomics.master_volume_bits.load(Ordering::Relaxed)) as f64;
-        let dj_active = self.local_dj.manual_active && !automix_active;
+        let dj_active = self.local_dj.manual_active && !automix_active && incoming_playing;
 
         let mut consumed_a: u64 = 0;
         let mut consumed_b: u64 = 0;
+        let mut underruns: u64 = 0;
         let mut sq_sum: f64 = 0.0;
         let mut frame_count: u64 = 0;
+        let active_eof = self.atomics.deck_eof_reached[active].load(Ordering::Acquire);
+        let active_has_first_frame =
+            self.atomics.deck_has_first_frame[active].load(Ordering::Acquire);
+        let mut was_underrun = self.in_underrun[active];
 
         for frame in output.chunks_exact_mut(channels) {
             let (al, ar) = if active_playing {
-                Self::pop_stereo_frame(&mut self.consumers[active], &mut consumed_a)
+                match Self::pop_stereo_frame(&mut self.consumers[active], &mut consumed_a) {
+                    Some(pair) => {
+                        was_underrun = false;
+                        pair
+                    }
+                    None => {
+                        if !active_eof && active_has_first_frame && !was_underrun {
+                            underruns += 1;
+                            was_underrun = true;
+                        }
+                        (0.0, 0.0)
+                    }
+                }
             } else {
+                was_underrun = false;
                 (0.0, 0.0)
             };
 
@@ -461,6 +534,7 @@ impl AudioCallbackProcessor {
                 && incoming_playing
             {
                 Self::pop_stereo_frame(&mut self.consumers[incoming], &mut consumed_b)
+                    .unwrap_or((0.0, 0.0))
             } else {
                 (0.0, 0.0)
             };
@@ -502,11 +576,27 @@ impl AudioCallbackProcessor {
             }
         }
 
+        self.in_underrun[active] = was_underrun;
+
         if consumed_a > 0 {
             self.atomics.deck_frames_consumed[active].fetch_add(consumed_a, Ordering::Relaxed);
+            // Wait-free first-callback timestamp: zero alloc, zero lock, zero logging.
+            if self.atomics.deck_first_callback_ns[active].load(Ordering::Relaxed) == 0 {
+                let _ = self.atomics.deck_first_callback_ns[active].compare_exchange(
+                    0,
+                    crate::perf::monotonic_now_ns(),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
         }
         if consumed_b > 0 {
             self.atomics.deck_frames_consumed[incoming].fetch_add(consumed_b, Ordering::Relaxed);
+        }
+        if underruns > 0 {
+            self.atomics
+                .underrun_count
+                .fetch_add(underruns, Ordering::Relaxed);
         }
 
         // 3. Notify controller if a deck drained after reaching decoder EOF
@@ -530,14 +620,14 @@ impl AudioCallbackProcessor {
     }
 
     #[inline(always)]
-    fn pop_stereo_frame(cons: &mut HeapCons<f32>, frames_counter: &mut u64) -> (f64, f64) {
+    fn pop_stereo_frame(cons: &mut HeapCons<f32>, frames_counter: &mut u64) -> Option<(f64, f64)> {
         let mut pair = [0.0f32; 2];
         let popped = cons.pop_slice(&mut pair);
         if popped == 2 {
             *frames_counter += 1;
-            (pair[0] as f64, pair[1] as f64)
+            Some((pair[0] as f64, pair[1] as f64))
         } else {
-            (0.0, 0.0)
+            None
         }
     }
 }
@@ -683,5 +773,69 @@ mod tests {
             "manual DJ bass swap should suppress Deck A 60Hz kick, got rms {}",
             tail_sq.sqrt()
         );
+    }
+
+    #[test]
+    fn underrun_count_waits_for_first_frame_and_counts_rising_edges() {
+        let sr = 48_000.0;
+        let rb_a = HeapRb::<f32>::new(1024 * 2);
+        let rb_b = HeapRb::<f32>::new(1024 * 2);
+        let (mut prod_a, cons_a) = rb_a.split();
+        let (_prod_b, cons_b) = rb_b.split();
+
+        let atomics = SharedAtomics::new(sr as u32);
+        atomics.active_deck.store(0, Ordering::Relaxed);
+        atomics.deck_playing[0].store(true, Ordering::Relaxed);
+
+        let mut proc = AudioCallbackProcessor::new([cons_a, cons_b], atomics.clone(), sr);
+        let mut out = vec![0.0f32; 256 * 2];
+
+        // Before first decoded frame arrives, starvation must NOT increment underrun_count.
+        proc.process_block(&mut out, 2);
+        assert_eq!(atomics.underrun_count.load(Ordering::Relaxed), 0);
+
+        // First decoded frames arrive (10 stereo frames), then buffer runs dry for the rest of the block.
+        atomics.deck_has_first_frame[0].store(true, Ordering::Release);
+        for _ in 0..10 {
+            prod_a.try_push(0.25).unwrap();
+            prod_a.try_push(0.25).unwrap();
+        }
+        proc.process_block(&mut out, 2);
+        assert_eq!(
+            atomics.underrun_count.load(Ordering::Relaxed),
+            1,
+            "starving across 246 consecutive frames should count as 1 underrun event"
+        );
+
+        // Remaining starved across the next block must still count as the same event.
+        proc.process_block(&mut out, 2);
+        assert_eq!(atomics.underrun_count.load(Ordering::Relaxed), 1);
+
+        // Recovery followed by a second starvation triggers a second rising-edge event.
+        for _ in 0..4 {
+            prod_a.try_push(0.1).unwrap();
+            prod_a.try_push(0.1).unwrap();
+        }
+        proc.process_block(&mut out, 2);
+        assert_eq!(atomics.underrun_count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn silence_bypass_decays_rms_and_zeros_output_when_idle() {
+        let sr = 48_000.0;
+        let rb_a = HeapRb::<f32>::new(256 * 2);
+        let rb_b = HeapRb::<f32>::new(256 * 2);
+        let (_prod_a, cons_a) = rb_a.split();
+        let (_prod_b, cons_b) = rb_b.split();
+
+        let atomics = SharedAtomics::new(sr as u32);
+        let mut proc = AudioCallbackProcessor::new([cons_a, cons_b], atomics.clone(), sr);
+        proc.smoothed_rms = 1.0;
+
+        let mut out = vec![0.5f32; 128 * 2];
+        proc.process_block(&mut out, 2);
+
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!((atomics.rms_amplitude() - 0.65).abs() < 1e-5);
     }
 }

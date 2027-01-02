@@ -78,14 +78,24 @@ fn extract_ytimg_video_id(url: &str) -> Option<&str> {
     let idx = url.find("i.ytimg.com/vi/")?;
     let rest = &url[idx + "i.ytimg.com/vi/".len()..];
     let id = rest.split(['/', '?', '#']).next()?;
-    if id.is_empty() { None } else { Some(id) }
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
 }
 
 /// Rewrites a YouTube / Google thumbnail URL cleanly for the requested pixel size,
 /// rejecting unsafe non-http(s) schemes and preserving query strings on non-sized hosts.
 pub fn upgrade_artwork_url(url: Option<&str>, video_id: Option<&str>, size: u32) -> String {
     let clean_size = size.clamp(64, 1200);
-    let quality = if clean_size <= 96 { 60 } else if clean_size <= 240 { 85 } else { 90 };
+    let quality = if clean_size <= 96 {
+        60
+    } else if clean_size <= 240 {
+        85
+    } else {
+        90
+    };
 
     if let Some(raw) = url.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -105,7 +115,13 @@ pub fn upgrade_artwork_url(url: Option<&str>, video_id: Option<&str>, size: u32)
                             &base_and_params[..eq_idx]
                         );
                     }
-                    if param.starts_with('s') && param[1..].chars().take_while(|c| c.is_ascii_digit()).count() > 0 {
+                    if param.starts_with('s')
+                        && param[1..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .count()
+                            > 0
+                    {
                         return format!(
                             "{}=s{clean_size}{query_suffix}",
                             &base_and_params[..eq_idx]

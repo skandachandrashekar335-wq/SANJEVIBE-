@@ -16,6 +16,13 @@
       "tintColor": "269FD6",
       "versions": [
         {
+          "version": "2.0.0",
+          "date": "2026-12-29",
+          "localizedDescription": "v2.0.0: Playback reliability, progressive streaming, and recommendation intelligence release. Fixes stale timestamps across track switches, pause-at-0:00 loading states, generation-guarded cancellation and task slots, Opus/WebM filtering, truncated progressive download handling, AutoMix transitions, Android auth bridge reload safety and back-button handling, idle CPU/battery usage, outcome-isolated taste learning, and MMR exploration diversity.",
+          "downloadURL": "https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0/SanjeVibe-v2.0.0-ios-unsigned.ipa",
+          "size": 7678018
+        },
+        {
           "version": "1.8.2",
           "date": "2026-12-27",
           "localizedDescription": "v1.8.2: Security hardening release. Removes raw session cookie exposure from React/IPC and secondary windows, adds AndroidKeyStore AES-256-GCM encrypted session storage with legacy migration, eliminates plaintext SQLite session fallback (OS Keychain required on macOS/Windows/iOS), hardens Google/YouTube sign-in WebView origin guards, fixes Windows OAuth browser launch and loopback validation, adds schema/size-validated firestore.rules and emulator tests, bounds download/import/lyrics/thumbnail sizes and hosts, enforces 0600 SQLite permissions, updates yanked Rust crates, and hardens CI with SHA-pinned actions and fail-closed cargo-audit.",

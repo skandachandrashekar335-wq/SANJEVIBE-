@@ -262,7 +262,6 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   onReconnectYtMusic,
   onAutoMixQueue,
 }: SearchBrowseViewProps) {
-  const downloadStore = useDownloadStore();
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [filter, setFilter] = useState<SearchFilter>("all");
@@ -686,153 +685,53 @@ export const SearchBrowseView = memo(function SearchBrowseView({
     );
   }
 
+  const likedSongs = useMemo(
+    () => libraryTracks.filter((t) => t.liked).map((t) => t.song),
+    [libraryTracks]
+  );
+  const downloadedIds = useMemo(
+    () => new Set(downloads.map((d) => d.song.id)),
+    [downloads]
+  );
+  const filteredTracks = useMemo(
+    () =>
+      mode === "library"
+        ? filterAndSortLibraryTracks(
+            libraryTracks,
+            libraryQuery,
+            libraryFilter === "playlists" ? "all" : libraryFilter,
+            librarySort,
+            downloadedIds
+          )
+        : [],
+    [mode, libraryTracks, libraryQuery, libraryFilter, librarySort, downloadedIds]
+  );
+  const filteredPlaylists = useMemo(
+    () =>
+      mode === "library"
+        ? filterAndSortPlaylists(playlists, libraryQuery, librarySort)
+        : [],
+    [mode, playlists, libraryQuery, librarySort]
+  );
+  const filteredSongs = useMemo(
+    () => filteredTracks.map((t) => t.song),
+    [filteredTracks]
+  );
+
   if (mode === "downloads") {
-    const records = downloadStore.records;
-    const offlineSongs =
-      records.length > 0 ? records.map((r) => r.song) : downloads.map((d) => d.song);
-    const totalBytes = downloadStore.totalBytes;
-
     return (
-      <div className="mx-auto max-w-[1200px] space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272D38] pb-4">
-          <div className="flex items-center gap-3">
-            <span className="flex h-9 w-9 items-center justify-center rounded-[6px] border border-[#272D38] bg-[#12151C] text-[#22C55E]">
-              <HardDrive className="h-4 w-4" />
-            </span>
-            <div>
-              <div className="flex items-center gap-2">
-                <p className="text-sm font-medium text-[#F1F2F5]">
-                  {offlineSongs.length}{" "}
-                  {offlineSongs.length === 1 ? "track" : "tracks"} available offline
-                </p>
-                {offlineSongs.length > 0 && (
-                  <span className="rounded-full border border-[#22C55E]/35 bg-[#22C55E]/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#22C55E]">
-                    Offline Ready
-                  </span>
-                )}
-              </div>
-              <p className="text-xs tabular-nums text-[#9299A6]">
-                Total local storage used: {formatBytes(totalBytes)} · Atomic local
-                files play before streaming
-              </p>
-            </div>
-          </div>
-          {offlineSongs.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onPlaySongs(offlineSongs, 0)}
-              className="flex items-center gap-2 rounded-[5px] bg-[#269FD6] px-5 py-2 text-xs font-semibold text-[#07080B] hover:opacity-90"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              Play Offline
-            </button>
-          )}
-        </div>
-
-        {records.length > 0 ? (
-          <div className="divide-y divide-[#272D38] rounded-[10px] border border-[#272D38] bg-[#12151C]">
-            {records.map((rec, idx) => (
-              <div
-                key={rec.song.id}
-                className="group flex items-center gap-3.5 px-4 py-2.5 transition-colors hover:bg-[#191E28]"
-              >
-                <button
-                  type="button"
-                  onClick={() => onPlaySongs(offlineSongs, idx)}
-                  aria-label={`Play ${rec.song.title} offline`}
-                  className="relative h-10 w-10 shrink-0 overflow-hidden rounded-[4px] bg-[#07080B]"
-                >
-                  <ArtworkImage
-                    src={rec.song.thumbnail}
-                    videoId={rec.song.id}
-                    size={160}
-                    alt={rec.song.title}
-                    className="h-full w-full object-cover"
-                  />
-                  <span className="absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover:opacity-100">
-                    <Play className="h-4 w-4 fill-[#F1F2F5] text-[#F1F2F5]" />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onPlaySongs(offlineSongs, idx)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-[13.5px] font-medium text-[#F1F2F5]">
-                      {rec.song.title}
-                    </span>
-                    <span className="shrink-0 rounded bg-[#22C55E]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#22C55E]">
-                      Offline Ready
-                    </span>
-                  </div>
-                  <div className="truncate text-xs text-[#9299A6]">
-                    {rec.song.artist}
-                  </div>
-                </button>
-                <div className="hidden items-center gap-2 text-[11px] tabular-nums text-[#626B79] md:flex">
-                  <span className="uppercase">{rec.codec}</span>
-                  {rec.bitrateKbps > 0 && <span>{rec.bitrateKbps} kbps</span>}
-                  <span>{formatBytes(rec.byteSize)}</span>
-                </div>
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onPlayNext(rec.song)}
-                    title="Play Next"
-                    aria-label={`Play ${rec.song.title} next`}
-                    className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#269FD6]"
-                  >
-                    <ListEnd className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onAddToQueue(rec.song)}
-                    title="Add to Queue"
-                    aria-label={`Add ${rec.song.title} to queue`}
-                    className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#269FD6]"
-                  >
-                    <ListPlus className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onToggleLike(rec.song)}
-                    aria-label="Toggle like"
-                    className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#F1F2F5]"
-                  >
-                    <Heart
-                      className={`h-3.5 w-3.5 ${
-                        likedIds.has(rec.song.id)
-                          ? "fill-[#FF3D87] text-[#FF3D87]"
-                          : ""
-                      }`}
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveDownload(rec.song.id)}
-                    title="Delete offline file"
-                    aria-label={`Delete offline file for ${rec.song.title}`}
-                    className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#EF4444]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <SongList
-            songs={offlineSongs}
-            likedIds={likedIds}
-            onPlay={(idx) => onPlaySongs(offlineSongs, idx)}
-            onToggleLike={onToggleLike}
-            onDownloadOffline={onDownloadOffline}
-            onDislike={onDislike}
-            onAddToPlaylist={onAddToPlaylistPrompt}
-          />
-        )}
-      </div>
+      <DownloadsModeView
+        downloads={downloads}
+        likedIds={likedIds}
+        onPlaySongs={onPlaySongs}
+        onPlayNext={onPlayNext}
+        onAddToQueue={onAddToQueue}
+        onToggleLike={onToggleLike}
+        onDownloadOffline={onDownloadOffline}
+        onDislike={onDislike}
+        onAddToPlaylistPrompt={onAddToPlaylistPrompt}
+        onRemoveDownload={onRemoveDownload}
+      />
     );
   }
 
@@ -1156,22 +1055,6 @@ export const SearchBrowseView = memo(function SearchBrowseView({
   }
 
   if (mode === "library") {
-    const likedSongs = libraryTracks.filter((t) => t.liked).map((t) => t.song);
-    const downloadedIds = new Set(downloads.map((d) => d.song.id));
-    const filteredTracks = filterAndSortLibraryTracks(
-      libraryTracks,
-      libraryQuery,
-      libraryFilter === "playlists" ? "all" : libraryFilter,
-      librarySort,
-      downloadedIds
-    );
-    const filteredPlaylists = filterAndSortPlaylists(
-      playlists,
-      libraryQuery,
-      librarySort
-    );
-    const filteredSongs = filteredTracks.map((t) => t.song);
-
     return (
       <div className="mx-auto max-w-[1200px] space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#272D38] pb-4">
@@ -2865,3 +2748,176 @@ function SongList({
     </div>
   );
 }
+
+const DownloadsModeView = memo(function DownloadsModeView({
+  downloads,
+  likedIds,
+  onPlaySongs,
+  onPlayNext,
+  onAddToQueue,
+  onToggleLike,
+  onDownloadOffline,
+  onDislike,
+  onAddToPlaylistPrompt,
+  onRemoveDownload,
+}: {
+  downloads: TrackRecord[];
+  likedIds: Set<string>;
+  onPlaySongs: (songs: Song[], index: number) => void;
+  onPlayNext: (song: Song) => void;
+  onAddToQueue: (song: Song) => void;
+  onToggleLike: (song: Song) => void;
+  onDownloadOffline: (song: Song) => void;
+  onDislike: (song: Song) => void;
+  onAddToPlaylistPrompt: (song: Song) => void;
+  onRemoveDownload: (videoId: string) => void;
+}) {
+  const downloadStore = useDownloadStore();
+  const records = downloadStore.records;
+  const offlineSongs =
+    records.length > 0 ? records.map((r) => r.song) : downloads.map((d) => d.song);
+  const totalBytes = downloadStore.totalBytes;
+
+  return (
+    <div className="mx-auto max-w-[1200px] space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272D38] pb-4">
+        <div className="flex items-center gap-3">
+          <span className="flex h-9 w-9 items-center justify-center rounded-[6px] border border-[#272D38] bg-[#12151C] text-[#22C55E]">
+            <HardDrive className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="flex items-center gap-2">
+              <p className="text-sm font-medium text-[#F1F2F5]">
+                {offlineSongs.length}{" "}
+                {offlineSongs.length === 1 ? "track" : "tracks"} available offline
+              </p>
+              {offlineSongs.length > 0 && (
+                <span className="rounded-full border border-[#22C55E]/35 bg-[#22C55E]/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#22C55E]">
+                  Offline Ready
+                </span>
+              )}
+            </div>
+            <p className="text-xs tabular-nums text-[#9299A6]">
+              Total local storage used: {formatBytes(totalBytes)} · Atomic local
+              files play before streaming
+            </p>
+          </div>
+        </div>
+        {offlineSongs.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onPlaySongs(offlineSongs, 0)}
+            className="flex items-center gap-2 rounded-[5px] bg-[#269FD6] px-5 py-2 text-xs font-semibold text-[#07080B] hover:opacity-90"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Play Offline
+          </button>
+        )}
+      </div>
+
+      {records.length > 0 ? (
+        <div className="divide-y divide-[#272D38] rounded-[10px] border border-[#272D38] bg-[#12151C]">
+          {records.map((rec, idx) => (
+            <div
+              key={rec.song.id}
+              className="group flex items-center gap-3.5 px-4 py-2.5 transition-colors hover:bg-[#191E28]"
+            >
+              <button
+                type="button"
+                onClick={() => onPlaySongs(offlineSongs, idx)}
+                aria-label={`Play ${rec.song.title} offline`}
+                className="relative h-10 w-10 shrink-0 overflow-hidden rounded-[4px] bg-[#07080B]"
+              >
+                <ArtworkImage
+                  src={rec.song.thumbnail}
+                  videoId={rec.song.id}
+                  size={160}
+                  alt={rec.song.title}
+                  className="h-full w-full object-cover"
+                />
+                <span className="absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover:opacity-100">
+                  <Play className="h-4 w-4 fill-[#F1F2F5] text-[#F1F2F5]" />
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onPlaySongs(offlineSongs, idx)}
+                className="min-w-0 flex-1 text-left"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-[13.5px] font-medium text-[#F1F2F5]">
+                    {rec.song.title}
+                  </span>
+                  <span className="shrink-0 rounded bg-[#22C55E]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#22C55E]">
+                    Offline Ready
+                  </span>
+                </div>
+                <div className="truncate text-xs text-[#9299A6]">
+                  {rec.song.artist}
+                </div>
+              </button>
+              <div className="hidden items-center gap-2 text-[11px] tabular-nums text-[#626B79] md:flex">
+                <span className="uppercase">{rec.codec}</span>
+                {rec.bitrateKbps > 0 && <span>{rec.bitrateKbps} kbps</span>}
+                <span>{formatBytes(rec.byteSize)}</span>
+              </div>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => onPlayNext(rec.song)}
+                  title="Play Next"
+                  aria-label={`Play ${rec.song.title} next`}
+                  className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#269FD6]"
+                >
+                  <ListEnd className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddToQueue(rec.song)}
+                  title="Add to Queue"
+                  aria-label={`Add ${rec.song.title} to queue`}
+                  className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#269FD6]"
+                >
+                  <ListPlus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleLike(rec.song)}
+                  aria-label="Toggle like"
+                  className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#F1F2F5]"
+                >
+                  <Heart
+                    className={`h-3.5 w-3.5 ${
+                      likedIds.has(rec.song.id)
+                        ? "fill-[#FF3D87] text-[#FF3D87]"
+                        : ""
+                    }`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemoveDownload(rec.song.id)}
+                  title="Delete offline file"
+                  aria-label={`Delete offline file for ${rec.song.title}`}
+                  className="rounded-[5px] p-1.5 text-[#9299A6] hover:bg-[#202633] hover:text-[#EF4444]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <SongList
+          songs={offlineSongs}
+          likedIds={likedIds}
+          onPlay={(idx) => onPlaySongs(offlineSongs, idx)}
+          onToggleLike={onToggleLike}
+          onDownloadOffline={onDownloadOffline}
+          onDislike={onDislike}
+          onAddToPlaylist={onAddToPlaylistPrompt}
+        />
+      )}
+    </div>
+  );
+});
