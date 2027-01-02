@@ -1,53 +1,45 @@
-# SanjeVibe
+# SanjeVibe — Endgame
 
 ![SanjeVibe • Open source music player](docs/sanjevibe.svg)
 
 [![Latest release](https://img.shields.io/github/v/release/skandachandrashekar335-wq/SANJEVIBE-?color=087e97)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest)
-[![v1.8.2 pipeline](https://img.shields.io/badge/v1.8.2%20CI-9%2F9%20passed-238636)](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/actions/runs/52063950239)
+
 [![License](https://img.shields.io/badge/license-GPL--3.0-315b94)](LICENSE)
 
 SanjeVibe is an independent YouTube Music client for Android, Apple Silicon Macs, Windows and experimental iOS. Start in guest mode, build a queue and tune the sound with a 10-band equalizer. A shared Rust engine handles playback and mixing across devices.
 
 **[Download](#download)** · [Install](#install) · [First listen](#first-listen) · [Features](#features) · [Build from source](#build-from-source) · [Troubleshooting](#troubleshooting)
 
+Endgame brings progressive playback, adaptive AutoPlay, more responsive seeking and Android lock-screen controls. Start with a single track, enable AutoPlay and add any songs you want to hear first to the manual queue.
+
 ## Download
 
-Choose **one** installer for your device. These links are pinned to [v1.8.2](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v1.8.2). Check [Latest release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) for newer versions.
+Choose one package from the [latest stable release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest). Match your device to the file extension below. The release title identifies the edition.
 
 | Device | Download | Compatibility and signing |
 | --- | --- | --- |
-| Android | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe-v1.8.2-android.apk) | ARM64 and ARMv7 · signed · version code 20 |
-| macOS | [Disk image](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_aarch64.dmg) | Apple Silicon · ad-hoc signature · no notarization |
-| Windows | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_x64-setup.exe) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe_1.8.2_x64_en-US.msi) | x64 · unsigned |
-| iOS | [IPA](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SanjeVibe-v1.8.2-ios-unsigned.ipa) · [AltStore source](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/altstore.json) | Experimental · requires signing · Google Sign-In disabled |
+| Android | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | ARM64 and ARMv7 · signed |
+| macOS | [Disk image](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | Apple Silicon · ad-hoc signature · no notarization |
+| Windows | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | x64 · unsigned |
+| iOS | [IPA](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) · [AltStore source](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) | Experimental · requires signing · Google Sign-In disabled |
 
 GitHub’s **Source code** archives contain the project files. For normal installation, use the table above.
 
-### Beta download (Pre-release)
-
-Testing the latest fixes before the next stable release? Try the [v2.0.0-rc3 pre-release](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/tag/v2.0.0-rc3) (**v1.8.2 above remains the latest stable release**). Verify downloads with [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SHA256SUMS.txt).
-
-| Device | Download | Compatibility and signing |
-| --- | --- | --- |
-| Android (Beta) | [APK](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe-v2.0.0-rc3-android.apk) | ARM64 and ARMv7 · signed (same key as v1.8.2) · version code 23 · MediaSession + Opus |
-| macOS (Beta) | [DMG](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_aarch64.dmg) | Apple Silicon · ad-hoc signature · no notarization |
-| Windows (Beta) | [Setup EXE](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_x64-setup.exe) or [MSI](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v2.0.0-rc3/SanjeVibe_2.0.0_x64_en-US.msi) | x64 · unsigned |
-
 ### Verify your download
 
-Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/download/v1.8.2/SHA256SUMS.txt) from the same release. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
+Download [SHA256SUMS.txt](https://github.com/skandachandrashekar335-wq/SANJEVIBE-/releases/latest) from the same release. The examples use Endgame filenames. Substitute your downloaded filename if it differs. In your download folder, run the command for your file and compare the entire hash with its entry in the manifest.
 
 ```sh
 # macOS
-shasum -a 256 SanjeVibe_1.8.2_aarch64.dmg
+shasum -a 256 SanjeVibe_2.0.0_aarch64.dmg
 
 # Linux, for an APK before transferring it to your phone
-sha256sum SanjeVibe-v1.8.2-android.apk
+sha256sum SanjeVibe-v2.0.0-android.apk
 ```
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\SanjeVibe_1.8.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\SanjeVibe_2.0.0_x64-setup.exe -Algorithm SHA256
 ```
 
 > [!IMPORTANT]

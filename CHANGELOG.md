@@ -2,7 +2,14 @@
 
 All notable changes to **SanjeVibe** are documented in this file.
 
-### Unreleased (`rebuild/rust-session-engine` — up to `cfac98a` / QA `vc31`)
+## SanjeVibe — Endgame
+
+- Playback can start while a track downloads. Switching to a prefetched song can reuse the bytes already saved.
+- Improved recovery when an audio device changes, a download is interrupted or a track ends earlier than its metadata suggests.
+- Android media controls use a native bridge. Progress and seeking now reconcile with the Rust engine after resuming.
+- Automated tests exercise queue replenishment from a single song and cancellation during prefetch. Physical lock-screen and Bluetooth coverage remains incomplete.
+
+### Rust playback and AutoPlay
 - **Rust Session & AutoPlay Engine:** Unified `radio.rs` recommendation planner with concurrent source fetching, serialized track selection (`lib.rs`), adaptive initial buffering (`cache/downloader.rs`), atomic SQLite taste seeding (`cache/db.rs`), graduated multi-source RRF (`k=60`) and contextual duration filtering (`taste/ranker.rs`, `taste/filter.rs`), non-blocking urgent fallback, and bounded `PlaybackCoordinator` worker tickets.
 - **Lock-Free Playback Telemetry & State Machine (`perf.rs`, `audio/{callback,decoder,engine}.rs`, `src/lib/{playback-store,playback-change}.ts`):** Added monotonic lock-free `decoder_open_ms`, `first_sample_ms`, `first_output_callback_ms`, true `250 ms` underrun-free `stabilized_ms`, separated cancellation ack timing (`cancel_requested_ms` / `cancel_dispatched_ms` / `cancel_completed_ms`), gated `PlaybackPhase::Playing` on actual PCM readiness, rejected stale same-generation telemetry (`telGen === pbGen && telSeq < pbSeq`), and fixed duplicate synthetic `onChange` seeks in `MobileNowPlaying.tsx`.
 - **Streaming, EOF & Audio Device Recovery (`cache/progressive.rs`, `cache/downloader.rs`, `audio/{decoder,callback,engine}.rs`):**

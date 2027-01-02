@@ -212,7 +212,10 @@ async fn download_progressive_inner(
 
     let mut offset = start_offset;
     let known_total = buf.total_bytes();
-    if known_total > 0 && offset >= known_total {
+    if known_total > 0 && offset > known_total {
+        return Err(CoreError::InvalidState("resume past end of audio".into()));
+    }
+    if known_total > 0 && offset == known_total {
         buf.mark_complete();
         return Ok(offset);
     }
@@ -314,7 +317,7 @@ async fn download_progressive_inner(
             )
             .await;
         }
-        Err(CoreError::Http { status: 416, .. }) if start_offset > 0 => {
+        Err(CoreError::Http { status: 416, .. }) if start_offset > 0 && known_total == 0 => {
             buf.mark_complete();
             return Ok(offset);
         }
@@ -649,6 +652,17 @@ async fn fetch_chunk_with_fallback_cancel(
     }
 }
 
+// Only accept a range rejection as EOF when the server confirms our exact offset.
+fn confirmed_range_end(headers: &HeaderMap, offset: u64) -> bool {
+    let Some(value) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((unit, size)) = value.split_once(" */") else {
+        return false;
+    };
+    offset > 0 && unit.eq_ignore_ascii_case("bytes") && size.parse::<u64>() == Ok(offset)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_range_once_cancel(
     http: &reqwest::Client,
@@ -681,6 +695,9 @@ async fn fetch_range_once_cancel(
         match resp_res {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 416 && !confirmed_range_end(resp.headers(), from) {
+                    return Err(CoreError::InvalidState("unverified range end".into()));
+                }
                 if status == 200 && from > 0 {
                     let diag = format_response_diag(resp.headers());
                     return Err(CoreError::Http {
@@ -1272,6 +1289,9 @@ async fn fetch_range_once(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 416 && !confirmed_range_end(resp.headers(), from) {
+                    return Err(CoreError::InvalidState("unverified range end".into()));
+                }
                 if status == 200 && from > 0 {
                     let diag = format_response_diag(resp.headers());
                     return Err(CoreError::Http {
@@ -1712,6 +1732,18 @@ pub async fn download_hls_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_rejection_requires_exact_confirmed_length() {
+        let mut headers = HeaderMap::new();
+        assert!(!confirmed_range_end(&headers, 32));
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */64"));
+        assert!(!confirmed_range_end(&headers, 32));
+        assert!(!confirmed_range_end(&headers, 96));
+        assert!(confirmed_range_end(&headers, 64));
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */*"));
+        assert!(!confirmed_range_end(&headers, 64));
+    }
 
     #[test]
     fn parses_content_range_header() {

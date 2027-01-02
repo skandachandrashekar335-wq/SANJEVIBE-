@@ -358,7 +358,7 @@ impl CacheManager {
                 if handoff_clean
                     && !existing_buf.is_failed()
                     && known_total > 0
-                    && start_off >= known_total
+                    && start_off == known_total
                 {
                     existing_buf.mark_complete();
                     if existing_buf.is_complete() && entry.audio_path.exists() {
