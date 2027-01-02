@@ -12,7 +12,7 @@ pub use adaptive::{
 };
 pub use filter::{
     canonical_track_key, extract_movie_or_album_tag, filter_and_dedupe_autoplay, is_autoplay_junk,
-    is_unwanted_remix,
+    is_autoplay_junk_with_prefs, is_unwanted_remix,
 };
 pub use ranker::{
     fuse_and_rank_autoplay, fuse_dual_graph_mix, is_multilanguage_profile, rerank_tier2_on_skip,
@@ -24,8 +24,12 @@ use crate::models::{
     PageRef, RefKind, Song, TasteProfile, TrackRecord,
 };
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::OnceLock;
 
 /// Detected primary language of a track from Unicode script ranges and artist/title tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,7 +101,7 @@ fn default_home_recommendation_mode() -> RecommendationMode {
 }
 
 fn default_radio_recommendation_mode() -> RecommendationMode {
-    RecommendationMode::ExactYoutubeOrder
+    RecommendationMode::AdaptiveTasteMix
 }
 
 fn default_exploration_ratio() -> f64 {
@@ -112,7 +116,7 @@ impl Default for TastePreferences {
             lock_autoplay_language: true,
             auto_follow_session_language: true,
             home_recommendation_mode: RecommendationMode::AdaptiveTasteMix,
-            radio_recommendation_mode: RecommendationMode::ExactYoutubeOrder,
+            radio_recommendation_mode: default_radio_recommendation_mode(),
             exploration_ratio: 0.20,
         }
     }
@@ -147,10 +151,21 @@ pub(crate) fn has_word_phrase(hay: &str, phrase: &str) -> bool {
     false
 }
 
+fn build_lang_regex(tokens: &[&str]) -> Regex {
+    let joined = tokens
+        .iter()
+        .map(|t| regex::escape(t))
+        .collect::<Vec<_>>()
+        .join("|");
+    Regex::new(&format!(
+        r"(?i)(?:^|[^[:alnum:]])(?:{joined})(?:$|[^[:alnum:]])"
+    ))
+    .expect("valid language token regex")
+}
+
 /// Detects track language deterministically from Unicode script ranges first, then artist/title tokens.
 pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
-    let combined = format!("{title} {artist}");
-    for ch in combined.chars() {
+    for ch in title.chars().chain(artist.chars()) {
         match ch as u32 {
             0x0B80..=0x0BFF => return TrackLanguage::Tamil,
             0x0C00..=0x0C7F => return TrackLanguage::Telugu,
@@ -160,134 +175,152 @@ pub fn detect_track_language(title: &str, artist: &str) -> TrackLanguage {
             _ => {}
         }
     }
-    let hay = combined.to_lowercase();
-    const TAMIL_TOKENS: &[&str] = &[
-        "tamil",
-        "kollywood",
-        "anirudh",
-        "sai abhyankkar",
-        "yuvan",
-        "ilaiyaraaja",
-        "harris jayaraj",
-        "g.v. prakash",
-        "gv prakash",
-        "santhosh narayanan",
-        "sid sriram",
-        "dhanush",
-        "a.r. rahman",
-        "ar rahman",
-        "shashaa tirupati",
-        "pradeep kumar",
-        "leon james",
-        "sean roldan",
-        "vijay antony",
-        "hiphop tamizha",
-        "oorum blood",
-        "aasa kooda",
-        "pavazha malli",
-        "radhimaa",
-        "katchi sera",
-        "jailer",
-        "leo",
-        "vikram",
-        "kaithi",
-        "master",
-        "varisu",
-        "vettaiyan",
-        "deva",
-        "karthik",
-        "chinmayi",
-        "andrea jeremiah",
-        "saindhavi",
-    ];
-    if TAMIL_TOKENS.iter().any(|t| has_word_phrase(&hay, t)) {
+    static TAMIL_RE: OnceLock<Regex> = OnceLock::new();
+    let tamil_re = TAMIL_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "tamil",
+            "kollywood",
+            "anirudh",
+            "sai abhyankkar",
+            "yuvan",
+            "ilaiyaraaja",
+            "harris jayaraj",
+            "g.v. prakash",
+            "gv prakash",
+            "santhosh narayanan",
+            "sid sriram",
+            "dhanush",
+            "a.r. rahman",
+            "ar rahman",
+            "shashaa tirupati",
+            "pradeep kumar",
+            "leon james",
+            "sean roldan",
+            "vijay antony",
+            "hiphop tamizha",
+            "oorum blood",
+            "aasa kooda",
+            "pavazha malli",
+            "radhimaa",
+            "katchi sera",
+            "jailer",
+            "leo",
+            "vikram",
+            "kaithi",
+            "master",
+            "varisu",
+            "vettaiyan",
+            "deva",
+            "karthik",
+            "chinmayi",
+            "andrea jeremiah",
+            "saindhavi",
+        ])
+    });
+    if tamil_re.is_match(title) || tamil_re.is_match(artist) {
         return TrackLanguage::Tamil;
     }
-    const HINDI_TOKENS: &[&str] = &[
-        "hindi",
-        "bollywood",
-        "arijit",
-        "pritam",
-        "kishore kumar",
-        "lata mangeshkar",
-        "mohammed rafi",
-        "mukesh",
-        "kumar sanu",
-        "udit narayan",
-        "alka yagnik",
-        "sonu nigam",
-        "shreya ghoshal",
-        "sunidhi chauhan",
-        "neha kakkar",
-        "badshah",
-        "diljit",
-        "jubin nautiyal",
-        "atif aslam",
-        "vishal-shekhar",
-        "shankar-ehsaan-loy",
-        "amit trivedi",
-        "r.d. burman",
-        "rd burman",
-        "qawwali",
-        "mehfil",
-        "ishq",
-        "tum hi ho",
-        "khamoshiyan",
-        "tujhe dekha",
-        "pehla nasha",
-        "lag ja gale",
-        "aashiqui",
-        "pyaar",
-        "dil hai",
-        "tere naam",
-        "zindagi",
-        "mohabbat",
-    ];
-    if HINDI_TOKENS.iter().any(|t| has_word_phrase(&hay, t)) {
+
+    static HINDI_RE: OnceLock<Regex> = OnceLock::new();
+    let hindi_re = HINDI_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "hindi",
+            "bollywood",
+            "arijit",
+            "pritam",
+            "kishore kumar",
+            "lata mangeshkar",
+            "mohammed rafi",
+            "mukesh",
+            "kumar sanu",
+            "udit narayan",
+            "alka yagnik",
+            "sonu nigam",
+            "shreya ghoshal",
+            "sunidhi chauhan",
+            "neha kakkar",
+            "badshah",
+            "diljit",
+            "jubin nautiyal",
+            "atif aslam",
+            "vishal-shekhar",
+            "shankar-ehsaan-loy",
+            "amit trivedi",
+            "r.d. burman",
+            "rd burman",
+            "qawwali",
+            "mehfil",
+            "ishq",
+            "tum hi ho",
+            "khamoshiyan",
+            "tujhe dekha",
+            "pehla nasha",
+            "lag ja gale",
+            "aashiqui",
+            "pyaar",
+            "dil hai",
+            "tere naam",
+            "zindagi",
+            "mohabbat",
+        ])
+    });
+    if hindi_re.is_match(title) || hindi_re.is_match(artist) {
         return TrackLanguage::Hindi;
     }
-    const TELUGU_TOKENS: &[&str] = &[
-        "telugu",
-        "tollywood",
-        "devi sri prasad",
-        "thaman",
-        "keeravani",
-        "ram miriyala",
-        "mangli",
-        "pushpa",
-        "rrr",
-        "devara",
-    ];
-    if TELUGU_TOKENS.iter().any(|t| has_word_phrase(&hay, t)) {
+
+    static TELUGU_RE: OnceLock<Regex> = OnceLock::new();
+    let telugu_re = TELUGU_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "telugu",
+            "tollywood",
+            "devi sri prasad",
+            "thaman",
+            "keeravani",
+            "ram miriyala",
+            "mangli",
+            "pushpa",
+            "rrr",
+            "devara",
+        ])
+    });
+    if telugu_re.is_match(title) || telugu_re.is_match(artist) {
         return TrackLanguage::Telugu;
     }
-    const KANNADA_TOKENS: &[&str] = &[
-        "kannada",
-        "sandalwood",
-        "ravi basrur",
-        "charan raj",
-        "raghu dixit",
-        "sanjith hegde",
-        "kgf",
-        "kantara",
-        "vijay prakash",
-    ];
-    if KANNADA_TOKENS.iter().any(|t| has_word_phrase(&hay, t)) {
+
+    static KANNADA_RE: OnceLock<Regex> = OnceLock::new();
+    let kannada_re = KANNADA_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "kannada",
+            "sandalwood",
+            "ravi basrur",
+            "charan raj",
+            "raghu dixit",
+            "sanjith hegde",
+            "kgf",
+            "kantara",
+            "vijay prakash",
+        ])
+    });
+    if kannada_re.is_match(title) || kannada_re.is_match(artist) {
         return TrackLanguage::Kannada;
     }
-    const MALAYALAM_TOKENS: &[&str] = &[
-        "malayalam",
-        "mollywood",
-        "sushin shyam",
-        "jakes bejoy",
-        "hesham abdul",
-        "vineeth sreenivasan",
-        "k.s. chithra",
-        "yesudas",
-        "aavesham",
-        "premam",
-    ];
-    if MALAYALAM_TOKENS.iter().any(|t| has_word_phrase(&hay, t)) {
+
+    static MALAYALAM_RE: OnceLock<Regex> = OnceLock::new();
+    let malayalam_re = MALAYALAM_RE.get_or_init(|| {
+        build_lang_regex(&[
+            "malayalam",
+            "mollywood",
+            "sushin shyam",
+            "jakes bejoy",
+            "hesham abdul",
+            "vineeth sreenivasan",
+            "k.s. chithra",
+            "yesudas",
+            "aavesham",
+            "premam",
+        ])
+    });
+    if malayalam_re.is_match(title) || malayalam_re.is_match(artist) {
         return TrackLanguage::Malayalam;
     }
     TrackLanguage::Unknown
@@ -1038,12 +1071,12 @@ pub fn build_personalized_home_sections(
     }
 }
 
-pub(crate) fn is_song_excluded<S: AsRef<str>>(
+pub(crate) fn is_song_excluded<S: Borrow<str> + Eq + Hash>(
     song: &Song,
     excl_tracks: &HashSet<S>,
     excl_artists: &HashSet<String>,
 ) -> bool {
-    if excl_tracks.iter().any(|t| t.as_ref() == song.id) {
+    if excl_tracks.contains(song.id.as_str()) {
         return true;
     }
     if excl_artists.is_empty() {

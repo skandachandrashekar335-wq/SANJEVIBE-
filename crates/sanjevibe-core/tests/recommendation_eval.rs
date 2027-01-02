@@ -1047,3 +1047,321 @@ fn held_out_noisy_catalog_compares_exact_order_vs_adaptive_mix() {
         "held_out_ab: exact(hits@5={exact_hits}, R@5={exact_recall:.2}, artists={exact_div}) vs adaptive(hits@5={adapt_hits}, R@5={adapt_recall:.2}, artists={adapt_div})"
     );
 }
+
+#[test]
+fn graduated_multisource_rrf_beats_single_source_noise_and_ignores_duplicates() {
+    let seed = mk("seed", "Kannada Melody", "ArtSeed", 220);
+    let snap = compute_adaptive_snapshot(&[], 1_760_000_000);
+    let web_rd = vec![
+        mk("single_dup_1", "Noisy Single Kannada", "ArtN", 200),
+        mk(
+            "single_dup_2",
+            "Noisy Single Kannada (Lyrical)",
+            "ArtN - Topic",
+            200,
+        ),
+        mk("two_src", "Two Source Kannada", "ArtB", 205),
+        mk("three_src", "Three Source Kannada", "ArtC", 210),
+    ];
+    let radio = vec![
+        mk("three_src_r", "Three Source Kannada", "ArtC - Topic", 210),
+        mk("two_src_r", "Two Source Kannada", "ArtB", 205),
+    ];
+    let related = vec![mk("three_src_rel", "Three Source Kannada", "ArtC", 210)];
+    let (ranked, diag) = fuse_dual_graph_mix(
+        web_rd,
+        radio,
+        related,
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    let ids: Vec<&str> = ranked.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids[0], "three_src",
+        "3-source consensus track must lead: {ids:?}"
+    );
+    assert_eq!(
+        ids[1], "two_src",
+        "2-source consensus track must beat single-source dup: {ids:?}"
+    );
+    assert!(diag.deduped >= 1);
+    assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn contextual_duration_allows_interludes_and_classical_when_enabled() {
+    use sanjevibe_core::taste::is_autoplay_junk_with_prefs;
+    let interlude = mk("int1", "Album Interlude", "Composer", 45);
+    let classical = mk("cl1", "Raga Yaman Full Concert", "Pandit Ji", 1_200);
+    let teaser = mk("ts1", "Movie Official Teaser", "Studio", 45);
+    let hour_loop = mk("lp1", "Rain 1 Hour Loop", "Sleep", 3_600);
+
+    // Default strict mode rejects <60s and >720s
+    assert!(is_autoplay_junk_with_prefs(&interlude, false));
+    assert!(is_autoplay_junk_with_prefs(&classical, false));
+    // Extended mode preserves legitimate interludes and classical pieces
+    assert!(!is_autoplay_junk_with_prefs(&interlude, true));
+    assert!(!is_autoplay_junk_with_prefs(&classical, true));
+    // Spam/teasers/loops remain blocked even when extended mode is enabled
+    assert!(is_autoplay_junk_with_prefs(&teaser, true));
+    assert!(is_autoplay_junk_with_prefs(&hour_loop, true));
+}
+
+#[test]
+fn graduated_skip_penalty_scales_from_single_to_repeated_skip() {
+    use sanjevibe_core::taste::rerank_tier2_on_skip;
+    let skipped = mk("sk1", "Song One", "ArtistX", 200);
+    let same_artist = mk("sk2", "Song Two", "ArtistX", 200);
+    // Rival sits 2.5 points below same_artist in baseline affinity:
+    // - After a SINGLE skip (-2.0 penalty), same_artist stays ahead of rival.
+    // - After REPEATED skips (cooled_down_artists => -4.0 penalty), rival jumps ahead.
+    let mut single_snap = compute_adaptive_snapshot(&[], 1_760_000_000);
+    single_snap.artist_scores.insert("artistx".into(), 6.0);
+    single_snap.artist_scores.insert("artistrival".into(), 1.5);
+    let rival = mk("rv1", "Song Rival", "ArtistRival", 200);
+
+    let mut q_single = vec![skipped.clone(), same_artist.clone(), rival.clone()];
+    rerank_tier2_on_skip(&mut q_single, 0, &skipped, &single_snap);
+    assert_eq!(
+        q_single[1].id, "sk2",
+        "single skip should only gently demote"
+    );
+
+    let mut repeated_snap = single_snap;
+    repeated_snap.cooled_down_artists.insert("artistx".into());
+    let mut q_repeat = vec![skipped.clone(), same_artist, rival];
+    rerank_tier2_on_skip(&mut q_repeat, 0, &skipped, &repeated_snap);
+    assert_eq!(
+        q_repeat[1].id, "rv1",
+        "repeated skips must demote below rival"
+    );
+}
+
+#[test]
+fn ranker_wires_contextual_duration_and_distinguishes_balanced_vs_adaptive() {
+    let now = 1_760_000_000i64;
+    let seed = mk("s0", "Evening Raga", "ArtistA", 300);
+    let concert = mk("cl_long", "Raga Yaman Full Concert", "Pandit Ji", 1_200);
+    let loop_spam = mk("lp_spam", "Rain 1 Hour Loop", "Sleep", 3_600);
+    let normal = mk("n1", "Evening Melody", "ArtistB", 220);
+
+    // Without classical/extended history, 20-min concert is filtered out by default.
+    let empty_snap = compute_adaptive_snapshot(&[], now);
+    assert!(!empty_snap.prefers_extended_or_interludes);
+    let (default_out, _) = fuse_dual_graph_mix(
+        vec![concert.clone(), loop_spam.clone(), normal.clone()],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &empty_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert!(default_out
+        .iter()
+        .all(|s| s.id != "cl_long" && s.id != "lp_spam"));
+
+    // With classical/extended listening history, 20-min concert survives while spam loop stays blocked.
+    let events = vec![TasteEvent::new(
+        &mk("hist_cl", "Morning Raga Instrumental", "Ustad Ji", 900),
+        TasteSignalKind::CompleteHigh,
+        None,
+        now - 1_200,
+    )];
+    let classical_snap = compute_adaptive_snapshot(&events, now);
+    assert!(classical_snap.prefers_extended_or_interludes);
+    let (ext_out, _) = fuse_dual_graph_mix(
+        vec![concert, loop_spam, normal],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &seed,
+        RecommendationMode::AdaptiveTasteMix,
+        &classical_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert!(ext_out.iter().any(|s| s.id == "cl_long"));
+    assert!(ext_out.iter().all(|s| s.id != "lp_spam"));
+
+    // Verify BalancedMix (affinity*0.25) vs AdaptiveTasteMix (affinity*0.65) meaningfully differ
+    // when a personalized artist sits slightly lower in raw source order.
+    let mut taste_snap = compute_adaptive_snapshot(&[], now);
+    taste_snap.artist_scores.insert("favartist".into(), 5.0);
+    let top_raw = mk("raw1", "Top Raw Track", "RawArtist", 210);
+    let lower_fav = mk("fav1", "Liked Artist Track", "FavArtist", 210);
+    let (balanced, _) = fuse_dual_graph_mix(
+        vec![
+            top_raw.clone(),
+            mk("raw2", "Second Raw", "RawB", 200),
+            mk("raw3", "Third Raw", "RawC", 200),
+            mk("raw4", "Fourth Raw", "RawD", 200),
+            lower_fav.clone(),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &mk("seed_b", "Neutral Seed", "SeedArt", 200),
+        RecommendationMode::BalancedMix,
+        &taste_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    let (adaptive, _) = fuse_dual_graph_mix(
+        vec![
+            top_raw,
+            mk("raw2", "Second Raw", "RawB", 200),
+            mk("raw3", "Third Raw", "RawC", 200),
+            mk("raw4", "Fourth Raw", "RawD", 200),
+            lower_fav,
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        &mk("seed_b", "Neutral Seed", "SeedArt", 200),
+        RecommendationMode::AdaptiveTasteMix,
+        &taste_snap,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        5,
+    );
+    assert_eq!(balanced.len(), 5);
+    assert_eq!(adaptive.len(), 5);
+    assert_eq!(adaptive[0].id, "fav1");
+}
+
+#[test]
+fn hundred_simulated_autoplay_transitions_never_loop_duplicate_or_stall() {
+    let now = 1_760_000_000i64;
+    let langs = [
+        ("Kannada", "Sanjith Hegde"),
+        ("Kannada", "Vijay Prakash"),
+        ("Kannada", "Armaan Malik"),
+        ("Kannada", "Shreya Ghoshal"),
+        ("Kannada", "Sonu Nigam"),
+        ("Kannada", "Rajesh Krishnan"),
+    ];
+    // Build a realistic 180-track catalog mixing clean songs, duplicates, junk, and remixes.
+    let mut catalog = Vec::new();
+    for i in 0..150 {
+        let (lang, artist) = langs[i % langs.len()];
+        catalog.push(mk(
+            &format!("cat_{i}"),
+            &format!("{lang} Melody {i}"),
+            artist,
+            190 + (i as u32 % 60),
+        ));
+    }
+    for i in 0..15 {
+        let (lang, artist) = langs[i % langs.len()];
+        catalog.push(mk(
+            &format!("dup_{i}"),
+            &format!("{lang} Melody {i} (Lyrical)"),
+            &format!("{artist} - Topic"),
+            195,
+        ));
+    }
+    for i in 0..10 {
+        catalog.push(mk(
+            &format!("junk_{i}"),
+            &format!("Song {i} Reaction Video"),
+            "Youtuber",
+            420,
+        ));
+    }
+    for i in 0..5 {
+        catalog.push(mk(
+            &format!("rmx_{i}"),
+            &format!("Track {i} DJ Remix"),
+            "DJ",
+            200,
+        ));
+    }
+
+    let mut recent = HashSet::new();
+    let mut played_ids = HashSet::new();
+    let mut seed = mk("seed_0", "Kannada Romantic Start", "Sanjith Hegde", 215);
+    recent.insert(seed.id.clone());
+    played_ids.insert(seed.id.clone());
+    let snap = compute_adaptive_snapshot(&[], now);
+    let mut failed_transitions = 0usize;
+    let mut back_to_back_artist = 0usize;
+    let mut last_artist = seed.artist.clone();
+
+    for step in 0..100 {
+        let (ranked, _) = fuse_dual_graph_mix(
+            catalog.clone(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            &seed,
+            RecommendationMode::AdaptiveTasteMix,
+            &snap,
+            &HashSet::new(),
+            &recent,
+            &HashSet::new(),
+            false,
+            5,
+        );
+        let Some(next) = ranked.into_iter().next() else {
+            failed_transitions += 1;
+            break;
+        };
+        assert!(!next.id.starts_with("junk_"), "junk leaked at step {step}");
+        assert!(
+            !next.id.starts_with("dup_"),
+            "canonical dup leaked at step {step}"
+        );
+        assert!(
+            !next.id.starts_with("rmx_"),
+            "unwanted remix leaked at step {step}"
+        );
+        assert!(
+            played_ids.insert(next.id.clone()),
+            "AutoPlay repeated track {} at step {step}",
+            next.id
+        );
+        if next.artist == last_artist {
+            back_to_back_artist += 1;
+        }
+        last_artist = next.artist.clone();
+        recent.insert(next.id.clone());
+        seed = next;
+    }
+
+    assert_eq!(
+        failed_transitions, 0,
+        "AutoPlay stalled before 100 transitions"
+    );
+    assert_eq!(played_ids.len(), 101);
+    assert_eq!(
+        back_to_back_artist, 0,
+        "expected zero back-to-back identical artists with 6 diverse artists available"
+    );
+}

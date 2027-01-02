@@ -60,6 +60,7 @@ pub fn select_lru_evictions(
 }
 
 /// Manages bounded compressed local audio files and their companion `.analysis.json` files.
+#[derive(Clone)]
 pub struct CacheLru {
     dir: PathBuf,
     limit_bytes: u64,

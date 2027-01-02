@@ -929,8 +929,26 @@ impl LibraryDb {
     /// Inserts an adaptive taste event, increments artist/track/genre weights,
     /// and prunes history to the latest `MAX_TASTE_EVENTS` (500) rows.
     pub fn record_taste_event(&self, event: &TasteEvent) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        self.write_events(std::slice::from_ref(event), false)
+    }
+
+    /// Seed at most once, even if an interactive like or another refresh won the race.
+    pub(crate) fn seed_empty_taste(&self, events: &[TasteEvent]) -> Result<()> {
+        self.write_events(events, true)
+    }
+
+    fn write_events(&self, events: &[TasteEvent], require_empty: bool) -> Result<()> {
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction()?;
+        if require_empty
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM taste_events)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(());
+        }
+        for event in events {
+            conn.execute(
             "INSERT INTO taste_events (video_id, title, artist, genre_tag, signal, weight, created_at_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -943,18 +961,18 @@ impl LibraryDb {
                 event.created_at_epoch,
             ],
         )?;
-        conn.execute(
-            "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
+            conn.execute(
+                "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
              VALUES ('track', ?1, ?2, ?3)
              ON CONFLICT(entity_type, entity_key) DO UPDATE SET
                score = score + excluded.score,
                updated_at_epoch = excluded.updated_at_epoch",
-            params![event.video_id, event.weight, event.created_at_epoch],
-        )?;
-        for artist in split_artists(&event.artist) {
-            let key = artist.trim().to_lowercase();
-            if key.len() >= 2 {
-                conn.execute(
+                params![event.video_id, event.weight, event.created_at_epoch],
+            )?;
+            for artist in split_artists(&event.artist) {
+                let key = artist.trim().to_lowercase();
+                if key.len() >= 2 {
+                    conn.execute(
                     "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
                      VALUES ('artist', ?1, ?2, ?3)
                      ON CONFLICT(entity_type, entity_key) DO UPDATE SET
@@ -962,12 +980,12 @@ impl LibraryDb {
                        updated_at_epoch = excluded.updated_at_epoch",
                     params![key, event.weight, event.created_at_epoch],
                 )?;
+                }
             }
-        }
-        if let Some(ref g) = event.genre_tag {
-            let key = g.trim().to_lowercase();
-            if !key.is_empty() {
-                conn.execute(
+            if let Some(ref g) = event.genre_tag {
+                let key = g.trim().to_lowercase();
+                if !key.is_empty() {
+                    conn.execute(
                     "INSERT INTO taste_weights (entity_type, entity_key, score, updated_at_epoch)
                      VALUES ('genre', ?1, ?2, ?3)
                      ON CONFLICT(entity_type, entity_key) DO UPDATE SET
@@ -975,6 +993,7 @@ impl LibraryDb {
                        updated_at_epoch = excluded.updated_at_epoch",
                     params![key, event.weight, event.created_at_epoch],
                 )?;
+                }
             }
         }
         conn.execute(
@@ -989,6 +1008,7 @@ impl LibraryDb {
             )",
             params![MAX_TASTE_WEIGHTS as i64],
         )?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -2052,6 +2072,45 @@ mod tests {
         assert_eq!(db.record_remote_history(&history, 6).unwrap(), 0);
         assert_eq!(db.get_track("histNew").unwrap().expect("row").play_count, 1);
         assert_eq!(db.get_track("histOld").unwrap().expect("row").play_count, 1);
+    }
+
+    #[test]
+    fn concurrent_seed_cannot_duplicate_feedback_or_overwrite_local_events() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let event = TasteEvent::new(
+            &song("one", "First", "Artist A", 180),
+            TasteSignalKind::Like,
+            None,
+            100,
+        );
+        db.record_taste_event(&event).unwrap();
+        db.seed_empty_taste(&[event]).unwrap();
+        assert_eq!(db.list_taste_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_seed_rolls_back_tracks_and_weights() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_second BEFORE INSERT ON taste_events WHEN NEW.video_id='two' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        let events = ["one", "two"].map(|id| {
+            TasteEvent::new(
+                &song(id, "Test", "Artist A", 180),
+                TasteSignalKind::Like,
+                None,
+                100,
+            )
+        });
+        assert!(db.seed_empty_taste(&events).is_err());
+        assert!(db.list_taste_events(10).unwrap().is_empty());
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM taste_weights", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

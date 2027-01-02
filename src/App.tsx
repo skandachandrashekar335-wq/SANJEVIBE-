@@ -60,11 +60,11 @@ import {
 } from "./lib/playback-store";
 import { mergeTastePreferences } from "./lib/taste-sync";
 import {
+  getDownloadSnapshot,
   publishDownloadProgress,
   removeDownloadFromStore,
   setDownloadRecords,
   upsertDownloadRecord,
-  useDownloadStore,
 } from "./lib/downloads-store";
 import {
   isTauriRuntime,
@@ -223,7 +223,6 @@ export default function App() {
   const [authDiagnostics, setAuthDiagnostics] =
     useState<AuthDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const downloadStore = useDownloadStore();
 
   // Auto-dismiss floating toast after 3 seconds
   useEffect(() => {
@@ -381,11 +380,10 @@ export default function App() {
       if (pList.length > 0) setPresets(pList);
       setAuthState(auth);
       setAuthDiagnostics(diag);
-      await refreshAudioState();
     } catch {
       // Non-fatal during initial mount
     }
-  }, [refreshAudioState]);
+  }, []);
 
   const refreshTasteSelection = useCallback(async (forceSync = false) => {
     if (!isTauriRuntime()) return;
@@ -654,11 +652,37 @@ export default function App() {
       }
       if (!isVinylMode) {
         void refreshLibrary();
+        void refreshAudioState();
         // Fast local hero preview first, then live InnerTube full-Home taste sync in background
         void refreshTasteSelection(false).then(() => refreshTasteSelection(true));
       }
     }
+    // A suspended WebView may miss events. Reconcile from real Rust position
+    // on resume and when playback advances without fresh telemetry.
+    let reconciling = false;
+    let lastPosition = -1;
+    let lastMotion = performance.now();
+    const observeMotion = subscribeTelemetry((event) => {
+      if (event.positionSec !== lastPosition) {
+        lastPosition = event.positionSec;
+        lastMotion = performance.now();
+      }
+    });
+    const reconcilePlayer = () => {
+      if (cancelled || reconciling || !isTauriRuntime() || isVinylMode) return;
+      reconciling = true;
+      void sanjeVibeApi.getPlaybackState()
+        .then((snap) => { if (!cancelled) applyPlaybackSnapshot(snap); })
+        .catch(() => {})
+        .finally(() => { reconciling = false; });
+    };
+    const positionWatch = window.setInterval(() => {
+      const pb = playbackRef.current;
+      if (!document.hidden && (pb.isPlaying || pb.isLoading || getLatestTelemetry().isPlaying)
+          && performance.now() - lastMotion > 1100) reconcilePlayer();
+    }, 750);
     const handleResumeReconcile = () => {
+      reconcilePlayer();
       if (!isTauriRuntime() || isVinylMode) return;
       const epoch = homeEpochRef.current;
       void refreshLibrary();
@@ -717,9 +741,6 @@ export default function App() {
         phase === "buffering" ||
         phase === "recovering";
       const isPlaying = !isBusy && (tel.generation >= (pb.generation ?? 0) ? tel.isPlaying : pb.isPlaying);
-      if (hasTrack && !isPlaying && (phase === "resolving" || phase === "connecting")) {
-        return;
-      }
       const posSec = Math.max(0, tel.generation >= (pb.generation ?? 0) ? tel.positionSec : pb.positionSec);
       const durSec = Math.max(
         0,
@@ -814,6 +835,8 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearInterval(positionWatch);
+      observeMotion();
       document.removeEventListener("visibilitychange", onVisibility);
       delete (window as unknown as { __SANJEVIBE_ON_RESUME__?: () => void })
         .__SANJEVIBE_ON_RESUME__;
@@ -842,16 +865,26 @@ export default function App() {
     [libraryTracks]
   );
 
-  const selectedPlaylist =
-    playlists.find((p) => p.id === selectedPlaylistId) ?? null;
+  const librarySongById = useMemo(() => {
+    const map = new Map<string, Song>();
+    for (const item of libraryTracks) {
+      map.set(item.song.id, item.song);
+    }
+    return map;
+  }, [libraryTracks]);
+
+  const selectedPlaylist = useMemo(
+    () => playlists.find((p) => p.id === selectedPlaylistId) ?? null,
+    [playlists, selectedPlaylistId]
+  );
   const playlistSongs: Song[] = useMemo(
     () =>
       selectedPlaylist
         ? selectedPlaylist.trackIds
-            .map((id) => libraryTracks.find((t) => t.song.id === id)?.song)
+            .map((id) => librarySongById.get(id))
             .filter((s): s is Song => Boolean(s))
         : [],
-    [selectedPlaylist, libraryTracks]
+    [selectedPlaylist, librarySongById]
   );
 
   const handleSelectTab = useCallback((tab: NavTab) => {
@@ -1046,7 +1079,7 @@ export default function App() {
 
   const handleDownloadOffline = useCallback(
     (song: Song) => {
-      if (downloadStore.downloadedIds.has(song.id)) {
+      if (getDownloadSnapshot().downloadedIds.has(song.id)) {
         handleRemoveDownload(song.id);
         return;
       }
@@ -1062,12 +1095,13 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [downloadStore.downloadedIds, handleRemoveDownload, refreshLibrary]
+    [handleRemoveDownload, refreshLibrary]
   );
 
   const handleDownloadCollection = useCallback(
     (songs: Song[]) => {
-      const pending = songs.filter((s) => !downloadStore.downloadedIds.has(s.id));
+      const { downloadedIds } = getDownloadSnapshot();
+      const pending = songs.filter((s) => !downloadedIds.has(s.id));
       if (pending.length === 0) {
         setStatusMessage("All tracks in this collection are already available offline.");
         return;
@@ -1086,7 +1120,7 @@ export default function App() {
           setStatusMessage(e instanceof Error ? e.message : String(e))
         );
     },
-    [downloadStore.downloadedIds, refreshLibrary]
+    [refreshLibrary]
   );
 
   const handleDislike = useCallback(
@@ -1180,8 +1214,28 @@ export default function App() {
 
   const handleNext = useCallback(() => {
     const reqId = ++playReqIdRef.current;
-    const nextTrack = playback.manualQueue[0] ?? playback.queue[playback.queueIndex + 1];
-    resetPlaybackTelemetry(nextTrack?.duration ?? 0, "resolving");
+    const pb = playbackRef.current;
+    const nextTrack =
+      pb.manualQueue[0] ??
+      (!pb.shuffleEnabled && pb.repeatMode !== "one"
+        ? pb.queue[pb.queueIndex + 1]
+        : undefined);
+    if (nextTrack) {
+      resetPlaybackTelemetry(nextTrack.duration ?? 0, "resolving");
+      setPlayback((prev) => ({
+        ...prev,
+        track: nextTrack,
+        artworkUrl: upgradeArtworkUrl(nextTrack.thumbnail, nextTrack.id, 1200),
+        isLoading: true,
+        isPlaying: false,
+        isMixing: false,
+        positionSec: 0,
+        bufferRatio: 0,
+        phase: "resolving",
+        durationSec: nextTrack.duration ?? 0,
+        error: null,
+      }));
+    }
     void sanjeVibeApi
       .nextTrack()
       .then((snap) => {
@@ -1192,13 +1246,40 @@ export default function App() {
         if (reqId !== playReqIdRef.current) return;
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not skip track: ${msg}`);
+        void sanjeVibeApi
+          .getPlaybackState()
+          .then((snap) => {
+            if (reqId === playReqIdRef.current) applyPlaybackSnapshot(snap);
+          })
+          .catch(() => {
+            if (reqId === playReqIdRef.current) setPlayback(pb);
+          });
       });
-  }, [applyPlaybackSnapshot, playback.manualQueue, playback.queue, playback.queueIndex]);
+  }, [applyPlaybackSnapshot]);
 
   const handlePrevious = useCallback(() => {
     const reqId = ++playReqIdRef.current;
-    const prevTrack = playback.queue[playback.queueIndex - 1] ?? playback.track;
-    resetPlaybackTelemetry(prevTrack?.duration ?? 0, "resolving");
+    const pb = playbackRef.current;
+    const prevTrack =
+      !pb.shuffleEnabled && pb.queueIndex > 0 && pb.positionSec <= 3
+        ? pb.queue[pb.queueIndex - 1]
+        : undefined;
+    if (prevTrack) {
+      resetPlaybackTelemetry(prevTrack.duration ?? 0, "resolving");
+      setPlayback((prev) => ({
+        ...prev,
+        track: prevTrack,
+        artworkUrl: upgradeArtworkUrl(prevTrack.thumbnail, prevTrack.id, 1200),
+        isLoading: true,
+        isPlaying: false,
+        isMixing: false,
+        positionSec: 0,
+        bufferRatio: 0,
+        phase: "resolving",
+        durationSec: prevTrack.duration ?? 0,
+        error: null,
+      }));
+    }
     void sanjeVibeApi
       .previousTrack()
       .then((snap) => {
@@ -1209,8 +1290,16 @@ export default function App() {
         if (reqId !== playReqIdRef.current) return;
         const msg = formatErrorMessage(err);
         setStatusMessage(`Could not play previous track: ${msg}`);
+        void sanjeVibeApi
+          .getPlaybackState()
+          .then((snap) => {
+            if (reqId === playReqIdRef.current) applyPlaybackSnapshot(snap);
+          })
+          .catch(() => {
+            if (reqId === playReqIdRef.current) setPlayback(pb);
+          });
       });
-  }, [applyPlaybackSnapshot, playback.queue, playback.queueIndex, playback.track]);
+  }, [applyPlaybackSnapshot]);
 
   const handleVolumeChange = useCallback(
     (vol: number) =>
@@ -2151,7 +2240,7 @@ export default function App() {
                 lastTasteSyncAt={lastTasteSyncAt}
                 autoplaySimilarSongs={playback.autoplaySimilarSongs ?? true}
                 trackCount={libraryTracks.length}
-                downloadCount={downloadStore.records.length || downloads.length}
+                downloadCount={getDownloadSnapshot().records.length || downloads.length}
                 playlistCount={playlists.length}
                 onToggleAutoplaySimilarSongs={handleToggleAutoplaySimilarSongs}
                 onSaveBrandPageId={handleSaveBrandPageId}

@@ -7,7 +7,8 @@
 use crate::models::Song;
 use crate::taste::adaptive::{score_song_affinity, AdaptiveTasteSnapshot, RecommendationMode};
 use crate::taste::filter::{
-    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk, is_unwanted_remix,
+    canonical_track_key, extract_movie_or_album_tag, is_autoplay_junk_with_prefs,
+    is_unwanted_remix, write_canonical_track_key,
 };
 use crate::taste::{detect_track_language, is_song_excluded, split_artists, TrackLanguage};
 use serde::{Deserialize, Serialize};
@@ -151,25 +152,26 @@ pub fn fuse_dual_graph_mix(
         .collect();
 
     if mode == RecommendationMode::ExactYoutubeOrder {
-        let primary = if !web_rd_songs.is_empty() {
-            web_rd_songs
-        } else {
-            radio_songs
-        };
         let mut seen = HashSet::new();
-        let kept: Vec<Song> = primary
-            .into_iter()
-            .filter(|s| {
-                let canon = canonical_track_key(s);
-                s.id != seed_song.id
-                    && !snapshot.hard_blocked_ids.contains(&s.id)
-                    && !is_song_excluded(s, blocked_ids, &excl_lower)
-                    && !recent_played_ids.contains(&s.id)
-                    && !recent_played_ids.contains(&canon)
-                    && seen.insert(s.id.clone())
-            })
-            .take(limit)
-            .collect();
+        let mut kept = Vec::new();
+        for primary in [web_rd_songs, radio_songs] {
+            kept = primary
+                .into_iter()
+                .filter(|s| {
+                    let canon = canonical_track_key(s);
+                    s.id != seed_song.id
+                        && !snapshot.hard_blocked_ids.contains(&s.id)
+                        && !is_song_excluded(s, blocked_ids, &excl_lower)
+                        && !recent_played_ids.contains(&s.id)
+                        && !recent_played_ids.contains(&canon)
+                        && seen.insert(s.id.clone())
+                })
+                .take(limit)
+                .collect();
+            if !kept.is_empty() {
+                break;
+            }
+        }
         diag.final_count = kept.len();
         diag.language_coherence_pct = 100;
         return (kept, diag);
@@ -185,6 +187,33 @@ pub fn fuse_dual_graph_mix(
     let mut main_pool: Vec<(f64, Song)> = Vec::new();
     let mut crossover_pool: Vec<(f64, Song)> = Vec::new();
 
+    // Graduated multi-source agreement + bounded Reciprocal Rank Fusion (RRF, k=60)
+    // across distinct candidate sources. Duplicate uploads inside one source never stack.
+    let mut source_hits: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut rrf_scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for source in [
+        &web_rd_songs,
+        &radio_songs,
+        &transition_songs,
+        &rdmm_songs,
+        &related_songs,
+    ] {
+        let mut seen_in_source = HashSet::new();
+        for (rank_idx, song) in source.iter().take(40).enumerate() {
+            let key = canonical_track_key(song);
+            if seen_in_source.insert(key.clone()) {
+                *source_hits.entry(key.clone()).or_insert(0) += 1;
+                *rrf_scores.entry(key).or_insert(0.0) += 1.0 / (60.0 + (rank_idx as f64 + 1.0));
+            }
+        }
+    }
+    let affinity_weight = match mode {
+        RecommendationMode::BalancedMix => 0.25,
+        RecommendationMode::AdaptiveTasteMix => 0.65,
+        RecommendationMode::ExactYoutubeOrder => 0.0,
+    };
+    let mut key_buf = String::with_capacity(64);
     let mut ingest = |songs: Vec<Song>, source_base: f64, rank_decay: f64, is_rdmm: bool| {
         for (idx, s) in songs.into_iter().enumerate() {
             if snapshot.hard_blocked_ids.contains(&s.id)
@@ -193,18 +222,30 @@ pub fn fuse_dual_graph_mix(
                 diag.excluded_count += 1;
                 continue;
             }
-            if is_autoplay_junk(&s) {
+            if is_autoplay_junk_with_prefs(&s, snapshot.prefers_extended_or_interludes) {
                 diag.junk_filtered += 1;
                 continue;
             }
-            let canon = canonical_track_key(&s);
-            if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&canon) {
+            write_canonical_track_key(&s, &mut key_buf);
+            if recent_played_ids.contains(&s.id) || recent_played_ids.contains(&key_buf) {
                 continue;
             }
-            if !seen_ids.insert(s.id.clone()) || !seen_keys.insert(canon) {
+            let hits = source_hits.get(&key_buf).copied().unwrap_or(1);
+            let agreement = match hits {
+                0 | 1 => 0.0,
+                2 => 0.35,
+                _ => 0.65,
+            };
+            let rrf_bonus = if hits >= 2 {
+                (rrf_scores.get(&key_buf).copied().unwrap_or(0.0) * 12.0).min(0.50)
+            } else {
+                0.0
+            };
+            if !seen_ids.insert(s.id.clone()) || seen_keys.contains(&key_buf) {
                 diag.deduped += 1;
                 continue;
             }
+            seen_keys.insert(key_buf.clone());
 
             let cand_lang = detect_track_language(&s.title, &s.artist);
             let is_cross_lang = seed_lang != TrackLanguage::Unknown
@@ -229,7 +270,12 @@ pub fn fuse_dual_graph_mix(
                 }
                 crossover_pool.push((rank_prior + affinity * 0.6 + remix_penalty, s));
             } else {
-                let score = rank_prior + lang_bonus + affinity * 0.45 + remix_penalty;
+                let score = rank_prior
+                    + agreement
+                    + rrf_bonus
+                    + lang_bonus
+                    + affinity * affinity_weight
+                    + remix_penalty;
                 main_pool.push((score, s));
             }
         }
@@ -274,19 +320,6 @@ pub fn fuse_dual_graph_mix(
         }
 
         let best_score = main_pool[0].0;
-        let window_artists: HashSet<&str> = recent_artists
-            .iter()
-            .rev()
-            .take(3)
-            .map(String::as_str)
-            .filter(|a| !a.is_empty())
-            .collect();
-        let window_movies: HashSet<&str> = recent_movies
-            .iter()
-            .rev()
-            .take(2)
-            .filter_map(|m| m.as_deref())
-            .collect();
 
         // Lightweight Maximal Marginal Relevance (MMR) selection over top candidate slice:
         // balances relevance score against artist, movie/album, and language redundancy.
@@ -301,7 +334,12 @@ pub fn fuse_dual_graph_mix(
         let mut best_mmr_val = f64::NEG_INFINITY;
         for (i, (sc, s)) in main_pool.iter().take(search_limit).enumerate() {
             let a = primary_artist_key(s);
-            let is_repeat_artist = !a.is_empty() && window_artists.contains(a.as_str());
+            let is_repeat_artist = !a.is_empty()
+                && recent_artists
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|wa| !wa.is_empty() && wa == &a);
             let score_floor = if is_repeat_artist {
                 best_score - 2.5
             } else {
@@ -321,7 +359,14 @@ pub fn fuse_dual_graph_mix(
             if is_repeat_artist {
                 max_sim = max_sim.max(0.85);
             }
-            if mv.as_deref().is_some_and(|m| window_movies.contains(m)) {
+            if mv.as_deref().is_some_and(|m| {
+                recent_movies
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .flatten()
+                    .any(|wm| wm == m)
+            }) {
                 max_sim = max_sim.max(0.90);
             }
             // Genuine MMR trade-off: exploration_ratio = 0.0 is pure relevance (lambda = 1.0),
@@ -410,19 +455,27 @@ pub fn rerank_tier2_on_skip(
         return;
     }
     let skipped_artist = primary_artist_key(skipped_song);
+    // Graduated penalty: a single skip gently demotes the artist (-2.0), whereas repeated
+    // session skips (tracked via cooled_down_artists) apply a stronger penalty (-4.0).
+    let artist_penalty =
+        if !skipped_artist.is_empty() && snapshot.cooled_down_artists.contains(&skipped_artist) {
+            4.0
+        } else {
+            2.0
+        };
     let tail = &mut items[start..];
     tail.sort_by(|a, b| {
         let sa = score_song_affinity(a, snapshot)
             - if a.id == skipped_song.id { 20.0 } else { 0.0 }
             - if !skipped_artist.is_empty() && primary_artist_key(a) == skipped_artist {
-                3.5
+                artist_penalty
             } else {
                 0.0
             };
         let sb = score_song_affinity(b, snapshot)
             - if b.id == skipped_song.id { 20.0 } else { 0.0 }
             - if !skipped_artist.is_empty() && primary_artist_key(b) == skipped_artist {
-                3.5
+                artist_penalty
             } else {
                 0.0
             };
@@ -581,6 +634,35 @@ mod tests {
                 song("second", "Second", "D", 200),
             ],
             vec![],
+            vec![],
+            vec![],
+            vec![],
+            &song("seed", "Seed", "E", 200),
+            RecommendationMode::ExactYoutubeOrder,
+            &AdaptiveTasteSnapshot::default(),
+            &HashSet::new(),
+            &HashSet::from(["queued".into()]),
+            &HashSet::from(["b".into()]),
+            false,
+            20,
+        );
+        assert_eq!(
+            tracks.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn exact_order_uses_radio_when_web_is_filtered() {
+        let (tracks, _) = fuse_dual_graph_mix(
+            vec![
+                song("queued", "Queued", "A", 200),
+                song("blocked", "Blocked", "B", 200),
+            ],
+            vec![
+                song("first", "First", "C", 200),
+                song("second", "Second", "D", 200),
+            ],
             vec![],
             vec![],
             vec![],

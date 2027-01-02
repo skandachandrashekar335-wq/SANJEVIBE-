@@ -249,6 +249,17 @@ impl ProgressiveBuffer {
     }
 
     pub fn open_reader(self: &Arc<Self>) -> io::Result<ProgressiveReader> {
+        self.open_reader_inner(self.is_complete())
+    }
+
+    /// Opens a seekable reader (used for explicit user seeks or non-zero initial offsets).
+    /// Initial playback uses `open_reader()` so Symphonia's `isomp4` demuxer stops at the
+    /// first `sidx`/`mdat` atom instead of scanning to EOF before emitting PCM frame #1.
+    pub fn open_seekable_reader(self: &Arc<Self>) -> io::Result<ProgressiveReader> {
+        self.open_reader_inner(true)
+    }
+
+    fn open_reader_inner(self: &Arc<Self>, seekable: bool) -> io::Result<ProgressiveReader> {
         self.active_readers.fetch_add(1, Ordering::AcqRel);
         let path = self.active_path().to_path_buf();
         let file = open_shared_read(&path).or_else(|e| {
@@ -264,6 +275,7 @@ impl ProgressiveBuffer {
                 buf: self.clone(),
                 file: f,
                 pos: 0,
+                seekable,
             }),
             Err(e) => {
                 self.active_readers.fetch_sub(1, Ordering::AcqRel);
@@ -291,6 +303,7 @@ pub struct ProgressiveReader {
     buf: Arc<ProgressiveBuffer>,
     file: File,
     pos: u64,
+    seekable: bool,
 }
 
 impl Drop for ProgressiveReader {
@@ -420,6 +433,24 @@ impl Seek for ProgressiveReader {
                     .unwrap_or_else(|| "stream download failed".into()),
             ));
         }
+        let known_total = {
+            let t = self.buf.total_bytes();
+            if t > 0 {
+                Some(t)
+            } else if self.buf.is_complete() {
+                Some(self.buf.bytes_written())
+            } else {
+                None
+            }
+        };
+        if let Some(total) = known_total {
+            if target_u64 > total {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("seek offset {target_u64} exceeds media length {total}"),
+                ));
+            }
+        }
         self.pos = target_u64;
         let _ = self.file.seek(SeekFrom::Start(self.pos));
         Ok(self.pos)
@@ -428,7 +459,10 @@ impl Seek for ProgressiveReader {
 
 impl MediaSource for ProgressiveReader {
     fn is_seekable(&self) -> bool {
-        self.buf.total_bytes() > 0 || self.buf.is_complete()
+        // Return true only when complete or explicitly opened seekable; returning true while
+        // fragmented MP4 is still downloading makes Symphonia's `isomp4` scan to EOF before
+        // emitting frame #1 (observed 447-970 ms stall on physical Galaxy A73 Wi-Fi).
+        self.seekable || self.buf.is_complete()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -463,6 +497,11 @@ mod tests {
         pb.record_written(5);
 
         let mut reader = pb.open_reader().unwrap();
+        assert!(
+            !reader.is_seekable(),
+            "incomplete progressive reader must report non-seekable so isomp4 decodes from first sidx/mdat"
+        );
+        assert!(pb.open_seekable_reader().unwrap().is_seekable());
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).unwrap();
         assert_eq!(&first, b"HELLO");
@@ -479,6 +518,7 @@ mod tests {
         let mut second = [0u8; 5];
         reader.read_exact(&mut second).unwrap();
         assert_eq!(&second, b"WORLD");
+        assert!(reader.is_seekable());
         assert_eq!(reader.read(&mut [0u8; 4]).unwrap(), 0);
         drop(reader);
         handle.join().unwrap();

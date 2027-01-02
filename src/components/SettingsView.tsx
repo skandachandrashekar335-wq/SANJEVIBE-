@@ -9,6 +9,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { memo, useEffect, useState } from "react";
+import { useDownloadStore } from "../lib/downloads-store";
 import type { FirebaseTasteUser } from "../lib/firebase";
 import {
   sanjeVibeApi,
@@ -54,6 +55,8 @@ export const SettingsView = memo(function SettingsView({
   onOpenExternalDisplay,
   onResetAllSettings,
 }: SettingsViewProps) {
+  const downloadStore = useDownloadStore();
+  const liveDownloadCount = downloadStore.records.length || downloadCount;
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [pageIdDraft, setPageIdDraft] = useState(
     authDiagnostics?.pageId ?? authState.pageId ?? ""
@@ -64,7 +67,7 @@ export const SettingsView = memo(function SettingsView({
     lockAutoplayLanguage: true,
     autoFollowSessionLanguage: true,
     homeRecommendationMode: "adaptiveTasteMix",
-    radioRecommendationMode: "exactYoutubeOrder",
+    radioRecommendationMode: "adaptiveTasteMix",
   });
   const [autoplayDiag, setAutoplayDiag] = useState<AutoPlayDiagnostics | null>(
     null
@@ -372,7 +375,7 @@ export const SettingsView = memo(function SettingsView({
           <SettingCard
             icon={Download}
             title="Backup & Restore (JSON)"
-            desc={`${trackCount} tracks, ${playlistCount} playlists, and ${downloadCount} offline items indexed locally. Export a portable JSON archive compatible across platforms.`}
+            desc={`${trackCount} tracks, ${playlistCount} playlists, and ${liveDownloadCount} offline items indexed locally. Export a portable JSON archive compatible across platforms.`}
             actionLabel="Export JSON"
             onAction={onExportBackup}
           />

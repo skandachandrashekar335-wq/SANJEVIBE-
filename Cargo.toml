@@ -14,3 +14,8 @@ license = "GPL-3.0"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep local multi-target caches smaller. Use CARGO_INCREMENTAL=1 when iterating.
+[profile.dev]
+debug = 1
+incremental = false

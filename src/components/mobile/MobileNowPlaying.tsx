@@ -84,6 +84,8 @@ export function MobileNowPlaying({
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
   const seekDragRef = useRef<number | null>(null);
+  const pointer = useRef<number | null>(null);
+  const suppressNextChange = useRef(false);
   const lastTapRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
 
   const runDeduped = useCallback((key: string, fn: () => void) => {
@@ -98,6 +100,7 @@ export function MobileNowPlaying({
   // Clear stale lyrics & active drag state whenever the track changes.
   useEffect(() => {
     setLyrics([]);
+    pointer.current = null;
     setSeekDrag(null);
     seekDragRef.current = null;
   }, [track?.id]);
@@ -127,7 +130,24 @@ export function MobileNowPlaying({
   }, [onSeek]);
 
   const dur = ui.durationSec;
-  const pos = seekDrag !== null ? Math.min(Math.max(1, dur), seekDrag) : ui.positionSec;
+  const pos = seekDrag !== null ? Math.min(dur > 0 ? dur : 0, Math.max(0, seekDrag)) : ui.positionSec;
+  const previewSeek = (el: HTMLInputElement, clientX: number) => {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const value = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * dur;
+    seekDragRef.current = value;
+    setSeekDrag(value);
+  };
+  const cancelSeek = () => {
+    pointer.current = null;
+    seekDragRef.current = null;
+    setSeekDrag(null);
+  };
+  useEffect(() => {
+    const reset = () => { if (document.hidden) cancelSeek(); };
+    document.addEventListener("visibilitychange", reset);
+    return () => document.removeEventListener("visibilitychange", reset);
+  }, []);
   const showErrorBanner = Boolean(playback.error) && !errorDismissed;
 
   const handlePrimaryTransport = useCallback(() => {
@@ -339,19 +359,42 @@ export function MobileNowPlaying({
           type="range"
           min={0}
           max={Math.max(1, dur)}
-          step={0.5}
+          step={0.1}
           value={pos}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            seekDragRef.current = val;
-            setSeekDrag(val);
+          disabled={!(dur > 0)}
+          onPointerDown={(e) => {
+            if (!e.isPrimary || e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            pointer.current = e.pointerId;
+            previewSeek(e.currentTarget, e.clientX);
           }}
-          onPointerUp={commitSeek}
-          onMouseUp={commitSeek}
-          onTouchEnd={commitSeek}
-          onKeyUp={commitSeek}
-          onBlur={commitSeek}
-          className="sv-slider w-full"
+          onPointerMove={(e) => {
+            if (pointer.current === e.pointerId) previewSeek(e.currentTarget, e.clientX);
+          }}
+          onPointerUp={(e) => {
+            if (pointer.current !== e.pointerId) return;
+            previewSeek(e.currentTarget, e.clientX);
+            suppressNextChange.current = true;
+            commitSeek();
+            pointer.current = null;
+          }}
+          onPointerCancel={cancelSeek}
+          onLostPointerCapture={(e) => {
+            if (pointer.current === e.pointerId) cancelSeek();
+          }}
+          onChange={(e) => {
+            if (suppressNextChange.current) {
+              suppressNextChange.current = false;
+              return;
+            }
+            if (pointer.current === null && seekDragRef.current === null) {
+              onSeek(Number(e.currentTarget.value));
+            }
+          }}
+          onBlur={cancelSeek}
+          className="sv-slider sv-mobile-seek w-full"
+          style={{ background: "linear-gradient(to right, #269fd6 " + (dur > 0 ? 100 * pos / dur : 0) + "%, #202633 0) center / 100% 4px no-repeat" }}
           aria-label="Seek position"
         />
         <div className="mt-1.5 flex justify-between text-[12px] tabular-nums text-[#8896AA]">

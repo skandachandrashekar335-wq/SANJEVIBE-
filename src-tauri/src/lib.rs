@@ -522,8 +522,8 @@ async fn play_song(
     song: Song,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.play_song(song).await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -539,8 +539,8 @@ async fn play_queue(
         .play_queue(songs, start_index)
         .await
         .map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -551,8 +551,8 @@ async fn toggle_play_pause(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.toggle_play_pause().await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -564,8 +564,8 @@ async fn set_playing(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.set_playing(playing).await.map_err(map_err)?;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -576,8 +576,8 @@ async fn stop_playback(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.stop_playback().await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -589,8 +589,8 @@ async fn seek_to(
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.seek(seconds).await;
     state.core.tick_notify().notify_one();
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -600,8 +600,8 @@ async fn next_track(
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.next_track().await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -611,8 +611,8 @@ async fn previous_track(
     state: State<'_, AppState>,
 ) -> Result<PlaybackStateEvent, String> {
     let snap = state.core.previous_track().await.map_err(map_err)?;
-    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     media_controls::sync_snapshot(&app, &snap, true);
+    let _ = app.emit(PLAYBACK_EVENT_NAME, &snap);
     Ok(snap)
 }
 
@@ -878,14 +878,14 @@ async fn download_collection(
             },
         );
     }
+    let app_cb = app.clone();
+    let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
+    });
     for s in songs {
-        let app_cb = app.clone();
-        let on_event: Arc<dyn Fn(DownloadProgressEvent) + Send + Sync> = Arc::new(move |ev| {
-            let _ = app_cb.emit(DOWNLOAD_PROGRESS_EVENT_NAME, &ev);
-        });
         if let Ok(rec) = state
             .core
-            .download_track_with_progress(&s, Some(on_event))
+            .download_track_with_progress(&s, Some(Arc::clone(&on_event)))
             .await
         {
             completed.push(rec);
@@ -1545,9 +1545,11 @@ pub fn run() {
 
             let restore_core = core.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = restore_core.restore_auth().await;
-                // Background DNS/TLS/VISIONOS visitorData pre-warm so cold first-play starts fast
-                restore_core.innertube.prewarm().await;
+                // Parallelize keychain/SQLite auth restore with VISIONOS + YT Music DNS/TLS prewarm.
+                let (_, _) = tokio::join!(
+                    restore_core.restore_auth(),
+                    restore_core.innertube.prewarm()
+                );
             });
 
             // Initialize OS MediaControls (macOS F7/F8/F9 & Control Center / Windows SMTC) on main thread
@@ -1565,9 +1567,47 @@ pub fn run() {
             // Emits full `sanjevibe://playback-state` ONLY on coarse state changes and compact
             // ~120 B `sanjevibe://playback-telemetry` throttled by 80 ms wall-clock time during
             // active playback/mixing or Buffering/Connecting/Recovering.
+            // A locked Android WebView can stall event delivery. Never make
+            // end-of-track processing wait on UI IPC. Keep one pending value
+            // per stream so progress cannot overwrite track changes.
+            let (state_tx, mut states) =
+                tokio::sync::watch::channel(None::<Arc<PlaybackStateEvent>>);
+            let (progress_tx, mut progress) =
+                tokio::sync::watch::channel(None::<sanjevibe_core::models::PlaybackTelemetryEvent>);
+            let ui = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = states.changed() => {
+                            if result.is_err() { break; }
+                            let snap = states.borrow_and_update().clone();
+                            if let Some(snap) = snap {
+                                let app = ui.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    // Update Android MediaSession / foreground-service handoff
+                                    // BEFORE WebView emit so a locked/stalled WebView cannot delay
+                                    // wake-lock renewal or media notification transitions.
+                                    media_controls::sync_snapshot(&app, &snap, false);
+                                    let _ = app.emit(PLAYBACK_EVENT_NAME, &*snap);
+                                }).await;
+                            }
+                        }
+                        result = progress.changed() => {
+                            if result.is_err() { break; }
+                            let tel = progress.borrow_and_update().clone();
+                            if let Some(tel) = tel {
+                                let app = ui.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = app.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                                }).await;
+                            }
+                        }
+                    }
+                }
+            });
             let tick_core = core.clone();
             let tick_notify = core.tick_notify();
-            let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_telemetry_at: Option<std::time::Instant> = None;
                 loop {
@@ -1600,8 +1640,7 @@ pub fn run() {
                         }
                     }
                     if let Some(snap) = tick_core.step_coarse_only().await {
-                        let _ = app_handle.emit(PLAYBACK_EVENT_NAME, &snap);
-                        media_controls::sync_snapshot(&app_handle, &snap, false);
+                        state_tx.send_replace(Some(Arc::new(snap)));
                     } else {
                         let now_phase = tick_core.coordinator.phase();
                         let now_active =
@@ -1618,7 +1657,7 @@ pub fn run() {
                         {
                             last_telemetry_at = Some(std::time::Instant::now());
                             let tel = tick_core.telemetry_snapshot().await;
-                            let _ = app_handle.emit(PLAYBACK_TELEMETRY_EVENT_NAME, &tel);
+                            progress_tx.send_replace(Some(tel));
                         }
                     }
                 }

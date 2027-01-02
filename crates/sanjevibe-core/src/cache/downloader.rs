@@ -2,7 +2,8 @@ use crate::cache::progressive::ProgressiveBuffer;
 use crate::error::{CoreError, Result};
 use crate::perf::{jittered_backoff_ms, CancelToken, PlaybackMetrics};
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT, CONNECTION, CONTENT_RANGE, CONTENT_TYPE, ORIGIN, RANGE,
+    REFERER, USER_AGENT,
 };
 use std::io::SeekFrom;
 use std::path::Path;
@@ -68,7 +69,14 @@ pub fn is_allowed_media_url(raw: &str) -> bool {
         .any(|s| host == *s || host.ends_with(&format!(".{s}")))
 }
 
-async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+async fn read_response_capped(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    read_timed(resp, max_bytes, None).await
+}
+async fn read_timed(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length() {
         if cl as usize > max_bytes {
             return Err(CoreError::InvalidState(format!(
@@ -82,6 +90,11 @@ async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> 
             return Err(CoreError::InvalidState(format!(
                 "response body exceeded size limit ({max_bytes})"
             )));
+        }
+        if out.is_empty() && !chunk.is_empty() {
+            if let Some((buf, start)) = timing {
+                buf.record_first_byte_ms(start.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         out.extend_from_slice(&chunk);
     }
@@ -159,7 +172,7 @@ pub async fn download_progressive_with_headers(
         user_agent,
         origin,
         buf,
-        cancel,
+        cancel.clone(),
         metrics,
         start_offset,
         byte_budget,
@@ -167,6 +180,7 @@ pub async fn download_progressive_with_headers(
     .await;
     match &res {
         Ok(_) => guard.disarm(),
+        Err(_) if byte_budget.is_some() && cancel.is_cancelled() => guard.disarm(),
         Err(e) => guard.fail_and_disarm(&e.to_string()),
     }
     res
@@ -197,8 +211,19 @@ async fn download_progressive_inner(
     }
 
     let mut offset = start_offset;
+    let known_total = buf.total_bytes();
+    if known_total > 0 && offset > known_total {
+        return Err(CoreError::InvalidState("resume past end of audio".into()));
+    }
+    if known_total > 0 && offset == known_total {
+        buf.mark_complete();
+        return Ok(offset);
+    }
     let first_end = if offset == 0 {
         let cap = byte_budget
+            .or_else(|| {
+                metrics.map(|m| adaptive_initial_buffer_bytes(m.last_throughput_bps(), false))
+            })
             .unwrap_or(FIRST_CHUNK_BYTES)
             .min(FIRST_CHUNK_BYTES);
         cap.saturating_sub(1)
@@ -216,12 +241,60 @@ async fn download_progressive_inner(
     }
     let chunk_t0 = Instant::now();
     let first_res = fetch_chunk_with_fallback_cancel(
-        http, url, user_agent, origin, offset, first_end, &cancel, metrics,
+        http,
+        url,
+        user_agent,
+        origin,
+        offset,
+        first_end,
+        &cancel,
+        metrics,
+        Some((&buf, chunk_t0)),
     )
     .await;
 
-    let (first_bytes, total_opt) = match first_res {
-        Ok(res) => res,
+    let (offset_after_first, total_opt, mut file) = match first_res {
+        Ok(RangeReply::Partial(bytes, total)) => {
+            if offset.saturating_add(bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
+                return Err(CoreError::InvalidState(format!(
+                    "audio stream exceeds max size cap ({MAX_AUDIO_FILE_BYTES})"
+                )));
+            }
+            if let Some(t) = total {
+                if t > MAX_AUDIO_FILE_BYTES {
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
+                buf.set_total(t);
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(start_offset == 0)
+                .open(buf.part_path())
+                .await?;
+            file.seek(SeekFrom::Start(offset)).await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+            let next_off = offset.saturating_add(bytes.len() as u64);
+            buf.record_written(next_off);
+            (next_off, total, file)
+        }
+        Ok(RangeReply::StreamedPartial(written, total, file)) => {
+            if let Some(t) = total {
+                if t > MAX_AUDIO_FILE_BYTES {
+                    return Err(CoreError::InvalidState(format!(
+                        "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+                    )));
+                }
+                buf.set_total(t);
+            }
+            (offset.saturating_add(written), total, file)
+        }
+        Ok(RangeReply::Full(resp)) => {
+            return stream_body(resp, chunk_t0, buf, cancel, byte_budget).await
+        }
         Err(CoreError::Http {
             status: 403,
             message,
@@ -244,38 +317,19 @@ async fn download_progressive_inner(
             )
             .await;
         }
+        Err(CoreError::Http { status: 416, .. }) if start_offset > 0 && known_total == 0 => {
+            buf.mark_complete();
+            return Ok(offset);
+        }
         Err(e) => return Err(e),
     };
 
-    if offset.saturating_add(first_bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
-        return Err(CoreError::InvalidState(format!(
-            "audio stream exceeds max size cap ({MAX_AUDIO_FILE_BYTES})"
-        )));
-    }
-    if let Some(t) = total_opt {
-        if t > MAX_AUDIO_FILE_BYTES {
-            return Err(CoreError::InvalidState(format!(
-                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
-            )));
-        }
-        buf.set_total(t);
-    }
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(start_offset == 0)
-        .open(buf.part_path())
-        .await?;
-    file.seek(SeekFrom::Start(offset)).await?;
-    file.write_all(&first_bytes).await?;
-    file.flush().await?;
-    offset = offset.saturating_add(first_bytes.len() as u64);
-    buf.record_written(offset);
+    let first_len = offset_after_first.saturating_sub(offset);
+    offset = offset_after_first;
 
     let elapsed_s = chunk_t0.elapsed().as_secs_f64().max(0.001);
-    let measured_bps = first_bytes.len() as f64 / elapsed_s;
-    buf.record_first_byte_ms(chunk_t0.elapsed().as_secs_f64() * 1000.0);
+    let measured_bps = first_len as f64 / elapsed_s;
+
     if let Some(m) = metrics {
         m.record_throughput_bps(measured_bps);
     }
@@ -291,7 +345,7 @@ async fn download_progressive_inner(
         None => {
             // Only finalize chunk 0 when the server returned a genuinely short response;
             // never finalize a full 256 KiB slice just because Content-Range total was "*".
-            if start_offset == 0 && (first_bytes.len() as u64) < requested_first_len {
+            if start_offset == 0 && first_len < requested_first_len {
                 file.sync_all().await?;
                 drop(file);
                 buf.mark_complete();
@@ -349,11 +403,16 @@ async fn download_progressive_inner(
             m.network_requests.fetch_add(1, Ordering::Relaxed);
         }
         match fetch_chunk_with_fallback_cancel(
-            http, url, user_agent, origin, offset, end, &cancel, metrics,
+            http, url, user_agent, origin, offset, end, &cancel, metrics, None,
         )
         .await
         {
-            Ok((bytes, maybe_total)) => {
+            Ok(RangeReply::Full(_)) => {
+                return Err(CoreError::InvalidState(
+                    "unexpected full response on resume".into(),
+                ))
+            }
+            Ok(RangeReply::Partial(bytes, maybe_total)) => {
                 if let Some(t) = maybe_total {
                     if t > MAX_AUDIO_FILE_BYTES {
                         drop(file);
@@ -382,6 +441,9 @@ async fn download_progressive_inner(
                 if total == 0 && got < target_chunk {
                     break;
                 }
+            }
+            Ok(RangeReply::StreamedPartial(..)) => {
+                unreachable!("streamed partial is only returned for chunk 0")
             }
             Err(CoreError::Http { status: 416, .. }) if total == 0 && offset > 0 => {
                 break;
@@ -433,13 +495,14 @@ async fn download_streaming_get_progressive(
         m.network_requests.fetch_add(1, Ordering::Relaxed);
     }
     // Use header timeout (NOT whole-body timeout) so streaming tracks longer than 12s succeed.
+    let sent = Instant::now();
     let send_fut = tokio::time::timeout(
         Duration::from_secs(10),
         http.get(url)
             .headers(build_media_headers(user_agent, origin))
             .send(),
     );
-    let mut resp = tokio::select! {
+    let resp = tokio::select! {
         r = send_fut => match r {
             Ok(inner) => inner?,
             Err(_) => return Err(CoreError::InvalidState("streaming GET header timeout".into())),
@@ -447,6 +510,16 @@ async fn download_streaming_get_progressive(
         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
     };
 
+    stream_body(resp, sent, buf, cancel, byte_budget).await
+}
+
+async fn stream_body(
+    mut resp: reqwest::Response,
+    sent: Instant,
+    buf: Arc<ProgressiveBuffer>,
+    cancel: CancelToken,
+    byte_budget: Option<u64>,
+) -> Result<u64> {
     let status = resp.status().as_u16();
     if status != 200 && status != 206 {
         let diag = format_response_diag(resp.headers());
@@ -487,15 +560,21 @@ async fn download_streaming_get_progressive(
         let Some(chunk) = next else {
             break;
         };
+        if written == 0 && !chunk.is_empty() {
+            buf.record_first_byte_ms(sent.elapsed().as_secs_f64() * 1000.0);
+        }
         if written.saturating_add(chunk.len() as u64) > MAX_AUDIO_FILE_BYTES {
             drop(file);
             return Err(CoreError::InvalidState(
                 "streaming audio exceeded max size cap".into(),
             ));
         }
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-        since_flush += chunk.len() as u64;
+        let take = byte_budget.map_or(chunk.len(), |b| {
+            b.saturating_sub(written).min(chunk.len() as u64) as usize
+        });
+        file.write_all(&chunk[..take]).await?;
+        written += take as u64;
+        since_flush += take as u64;
         if since_flush >= SINGLE_GET_FLUSH_INTERVAL {
             file.flush().await?;
             buf.record_written(written);
@@ -524,6 +603,13 @@ async fn download_streaming_get_progressive(
     Ok(written)
 }
 
+#[derive(Debug)]
+enum RangeReply {
+    Partial(Vec<u8>, Option<u64>),
+    StreamedPartial(u64, Option<u64>, tokio::fs::File),
+    Full(reqwest::Response),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_chunk_with_fallback_cancel(
     http: &reqwest::Client,
@@ -534,8 +620,13 @@ async fn fetch_chunk_with_fallback_cancel(
     to: u64,
     cancel: &CancelToken,
     metrics: Option<&PlaybackMetrics>,
-) -> Result<(Vec<u8>, Option<u64>)> {
-    match fetch_range_once_cancel(http, url, user_agent, origin, from, to, false, cancel).await {
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<RangeReply> {
+    match fetch_range_once_cancel(
+        http, url, user_agent, origin, from, to, false, cancel, timing,
+    )
+    .await
+    {
         Ok(v) => Ok(v),
         Err(CoreError::Http {
             status: 403,
@@ -552,11 +643,24 @@ async fn fetch_chunk_with_fallback_cancel(
                 "HTTP Range header rejected (403) for bytes {from}-{to}: {message}; retrying with &range= query param"
             );
             let range_url = with_range_query_param(url, from, to);
-            fetch_range_once_cancel(http, &range_url, user_agent, origin, from, to, true, cancel)
-                .await
+            fetch_range_once_cancel(
+                http, &range_url, user_agent, origin, from, to, true, cancel, timing,
+            )
+            .await
         }
         Err(e) => Err(e),
     }
+}
+
+// Only accept a range rejection as EOF when the server confirms our exact offset.
+fn confirmed_range_end(headers: &HeaderMap, offset: u64) -> bool {
+    let Some(value) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((unit, size)) = value.split_once(" */") else {
+        return false;
+    };
+    offset > 0 && unit.eq_ignore_ascii_case("bytes") && size.parse::<u64>() == Ok(offset)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -569,7 +673,8 @@ async fn fetch_range_once_cancel(
     to: u64,
     use_query_param_only: bool,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, Option<u64>)> {
+    timing: Option<(&ProgressiveBuffer, Instant)>,
+) -> Result<RangeReply> {
     let mut last_err: Option<CoreError> = None;
     for attempt in 0..2u32 {
         if cancel.is_cancelled() {
@@ -590,6 +695,9 @@ async fn fetch_range_once_cancel(
         match resp_res {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 416 && !confirmed_range_end(resp.headers(), from) {
+                    return Err(CoreError::InvalidState("unverified range end".into()));
+                }
                 if status == 200 && from > 0 {
                     let diag = format_response_diag(resp.headers());
                     return Err(CoreError::Http {
@@ -597,29 +705,65 @@ async fn fetch_range_once_cancel(
                         message: format!("unexpected full-body 200 for range {from}-{to} ({diag})"),
                     });
                 }
-                if status == 206 || status == 200 {
-                    let total = resp
+                // A server ignoring Range can send an entire track. Stream it directly.
+                if status == 200 && from == 0 {
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
+                    return Ok(RangeReply::Full(resp));
+                }
+                if status == 206 {
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
+                    let cr = resp
                         .headers()
                         .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_total)
-                        .or_else(|| {
-                            if status == 200 && from == 0 {
-                                resp.content_length()
-                            } else {
-                                None
+                        .and_then(|v| v.to_str().ok());
+                    if let Some(cr_val) = cr {
+                        if let Some(start) = parse_content_range_start(cr_val) {
+                            if start != from {
+                                return Err(CoreError::InvalidState(format!(
+                                    "mismatched Content-Range start {start} != requested {from}"
+                                )));
                             }
-                        });
+                        }
+                    }
+                    let total = cr.and_then(parse_content_range_total);
+                    if from == 0 {
+                        if let Some((buf, start)) = timing {
+                            return stream_initial_range_to_part(
+                                resp, buf, start, total, from, to, cancel,
+                            )
+                            .await;
+                        }
+                    }
                     let bytes = tokio::select! {
-                        b = read_response_capped(resp, MAX_RANGE_MEM_BYTES) => b?,
+                        b = read_timed(resp, MAX_RANGE_MEM_BYTES,timing) => b?,
                         _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
                     };
-                    if bytes.is_empty() && from > 0 {
+                    if bytes.is_empty() {
                         return Err(CoreError::InvalidState(format!(
                             "empty range response for {from}-{to}"
                         )));
                     }
-                    return Ok((bytes, total));
+                    return Ok(RangeReply::Partial(bytes, total));
                 }
 
                 let diag = format_response_diag(resp.headers());
@@ -645,6 +789,78 @@ async fn fetch_range_once_cancel(
         }
     }
     Err(last_err.unwrap_or_else(|| CoreError::InvalidState("range request failed".into())))
+}
+
+async fn stream_initial_range_to_part(
+    mut resp: reqwest::Response,
+    buf: &ProgressiveBuffer,
+    start: Instant,
+    total: Option<u64>,
+    from: u64,
+    to: u64,
+    cancel: &CancelToken,
+) -> Result<RangeReply> {
+    if let Some(t) = total {
+        if t > MAX_AUDIO_FILE_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "audio stream exceeds max size cap ({t} > {MAX_AUDIO_FILE_BYTES})"
+            )));
+        }
+        buf.set_total(t);
+    }
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_RANGE_MEM_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "response exceeded size limit ({cl} > {MAX_RANGE_MEM_BYTES})"
+            )));
+        }
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(buf.part_path())
+        .await?;
+    let mut written: u64 = 0;
+    let mut unflushed: u64 = 0;
+    loop {
+        let next = tokio::select! {
+            c = resp.chunk() => c?,
+            _ = cancel.cancelled() => return Err(CoreError::InvalidState("download cancelled".into())),
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if written == 0 {
+            buf.record_first_byte_ms(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if written.saturating_add(chunk.len() as u64) > MAX_RANGE_MEM_BYTES as u64 {
+            return Err(CoreError::InvalidState(format!(
+                "response body exceeded size limit ({MAX_RANGE_MEM_BYTES})"
+            )));
+        }
+        file.write_all(&chunk).await?;
+        written = written.saturating_add(chunk.len() as u64);
+        unflushed = unflushed.saturating_add(chunk.len() as u64);
+        if unflushed >= SINGLE_GET_FLUSH_INTERVAL {
+            file.flush().await?;
+            buf.record_written(written);
+            unflushed = 0;
+        }
+    }
+    if written == 0 {
+        return Err(CoreError::InvalidState(format!(
+            "empty range response for {from}-{to}"
+        )));
+    }
+    if unflushed > 0 {
+        file.flush().await?;
+        buf.record_written(written);
+    }
+    Ok(RangeReply::StreamedPartial(written, total, file))
 }
 
 /// Progressively downloads a YouTube HLS audio stream (`itag 234`/`233` ADTS AAC segments),
@@ -1073,6 +1289,9 @@ async fn fetch_range_once(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                if status == 416 && !confirmed_range_end(resp.headers(), from) {
+                    return Err(CoreError::InvalidState("unverified range end".into()));
+                }
                 if status == 200 && from > 0 {
                     let diag = format_response_diag(resp.headers());
                     return Err(CoreError::Http {
@@ -1081,18 +1300,37 @@ async fn fetch_range_once(
                     });
                 }
                 if status == 206 || status == 200 {
-                    let total = resp
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if is_non_media_content_type(ct) {
+                            return Err(CoreError::InvalidState(format!(
+                                "rejected non-media content-type '{ct}'"
+                            )));
+                        }
+                    }
+                    let cr = resp
                         .headers()
                         .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_total)
-                        .or_else(|| {
-                            if status == 200 && from == 0 {
-                                resp.content_length()
-                            } else {
-                                None
+                        .and_then(|v| v.to_str().ok());
+                    if status == 206 {
+                        if let Some(start) = cr.and_then(parse_content_range_start) {
+                            if start != from {
+                                return Err(CoreError::InvalidState(format!(
+                                    "mismatched Content-Range start {start} != requested {from}"
+                                )));
                             }
-                        });
+                        }
+                    }
+                    let total = cr.and_then(parse_content_range_total).or_else(|| {
+                        if status == 200 && from == 0 {
+                            resp.content_length()
+                        } else {
+                            None
+                        }
+                    });
                     let bytes = read_response_capped(resp, MAX_RANGE_MEM_BYTES).await?;
                     if bytes.is_empty() && from > 0 {
                         return Err(CoreError::InvalidState(format!(
@@ -1266,6 +1504,28 @@ fn format_response_diag(headers: &HeaderMap) -> String {
 pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     let (_, total_str) = header_val.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
+}
+
+/// Extracts start byte offset from `Content-Range: bytes 1024-2047/6012345`.
+pub fn parse_content_range_start(header_val: &str) -> Option<u64> {
+    let rest = header_val
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| header_val.trim().strip_prefix("BYTES "))?;
+    let (range_part, _) = rest.split_once('/')?;
+    let (start_str, _) = range_part.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
+}
+
+/// Rejects obvious non-media error responses (HTML/JSON/plain text) before writing to audio cache.
+pub fn is_non_media_content_type(header_val: &str) -> bool {
+    let mime = header_val
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/") || mime == "application/json" || mime == "application/xml"
 }
 
 /// Strips one or more leading ID3v2 tags from an HLS ADTS AAC segment so concatenated
@@ -1474,6 +1734,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn range_rejection_requires_exact_confirmed_length() {
+        let mut headers = HeaderMap::new();
+        assert!(!confirmed_range_end(&headers, 32));
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */64"));
+        assert!(!confirmed_range_end(&headers, 32));
+        assert!(!confirmed_range_end(&headers, 96));
+        assert!(confirmed_range_end(&headers, 64));
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes */*"));
+        assert!(!confirmed_range_end(&headers, 64));
+    }
+
+    #[test]
     fn parses_content_range_header() {
         assert_eq!(
             parse_content_range_total("bytes 0-1048575/6012345"),
@@ -1668,6 +1940,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignored_range_streams_large_body_once_with_exact_prefetch_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for budget in [None, Some(12345_u64)] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let n = MAX_RANGE_MEM_BYTES + 333;
+            let srv = tokio::spawn(async move {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                assert!(socket.read(&mut req).await.unwrap() > 0);
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = socket.write_all(&vec![42u8; n]).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let cancel = CancelToken::new();
+            let pb = ProgressiveBuffer::new(
+                tmp.path().join("track.part"),
+                tmp.path().join("track.bin"),
+                cancel.clone(),
+            );
+            let written = download_progressive_with_headers(
+                &reqwest::Client::new(),
+                &format!("http://{addr}/videoplayback"),
+                "test",
+                None,
+                pb.clone(),
+                cancel,
+                None,
+                0,
+                budget,
+            )
+            .await
+            .unwrap();
+            assert_eq!(written, budget.unwrap_or(n as u64));
+            assert_eq!(pb.is_complete(), budget.is_none());
+            assert_eq!(std::fs::metadata(pb.active_path()).unwrap().len(), written);
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn progressive_streaming_starts_before_full_body_finishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1702,6 +2023,9 @@ mod tests {
                     .parse::<usize>()
                     .unwrap_or(total_size - 1)
                     .min(total_size - 1);
+                if start == 0 {
+                    assert_eq!(end + 1, 192 * 1024);
+                }
                 if start > 0 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -1733,7 +2057,7 @@ mod tests {
                 None,
                 pb_dl,
                 cancel,
-                None,
+                Some(&PlaybackMetrics::default()),
                 0,
                 None,
             )
@@ -1746,6 +2070,7 @@ mod tests {
             .expect("initial playable chunk ready");
         assert!(t0.elapsed() < Duration::from_millis(400));
         assert!(!pb.is_complete());
+        assert!(pb.first_byte_ms() > 0.0);
 
         dl_task
             .await
@@ -1846,6 +2171,7 @@ mod tests {
             2047,
             false,
             &CancelToken::new(),
+            None,
         )
         .await
         .expect_err("200 on offset > 0 must be rejected");
@@ -1882,5 +2208,22 @@ mod tests {
             .expect("wait_for_bytes must not hang when download fails");
         assert!(res.is_err());
         assert!(pb.is_failed());
+    }
+
+    #[test]
+    fn content_range_start_and_non_media_content_type_guards() {
+        assert_eq!(parse_content_range_start("bytes 0-1023/4096"), Some(0));
+        assert_eq!(
+            parse_content_range_start("bytes 65536-131071/*"),
+            Some(65536)
+        );
+        assert_eq!(parse_content_range_start("BYTES 512-1023/2048"), Some(512));
+        assert_eq!(parse_content_range_start("bytes */0"), None);
+        assert!(is_non_media_content_type("text/html; charset=utf-8"));
+        assert!(is_non_media_content_type("text/plain"));
+        assert!(is_non_media_content_type("application/json"));
+        assert!(!is_non_media_content_type("audio/mp4"));
+        assert!(!is_non_media_content_type("audio/webm; codecs=opus"));
+        assert!(!is_non_media_content_type("application/octet-stream"));
     }
 }

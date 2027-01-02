@@ -38,7 +38,7 @@ const DEFAULT_TASTE_PREFS: TastePreferences = {
   lockAutoplayLanguage: true,
   autoFollowSessionLanguage: true,
   homeRecommendationMode: "adaptiveTasteMix",
-  radioRecommendationMode: "exactYoutubeOrder",
+  radioRecommendationMode: "adaptiveTasteMix",
 };
 
 interface MobileToolsProps {

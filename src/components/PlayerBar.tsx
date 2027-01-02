@@ -25,10 +25,85 @@ import { usePlaybackTelemetry } from "../lib/playback-store";
 import {
   formatTime,
   type PlaybackStateEvent,
+  type PlaybackTelemetryEvent,
   type RepeatMode,
   type Song,
 } from "../lib/sanjevibe-api";
+
+const EMPTY_TELEMETRY: PlaybackTelemetryEvent = {
+  generation: 0,
+  seq: 0,
+  phase: "idle",
+  positionSec: 0,
+  durationSec: 0,
+  bufferRatio: 0,
+  rmsAmplitude: 0,
+  beatPulse: 0,
+  isPlaying: false,
+  isMixing: false,
+};
 import { ArtworkImage } from "./ArtworkImage";
+
+const PlayerTopProgressBar = memo(function PlayerTopProgressBar({
+  playback,
+  seekDrag,
+}: {
+  playback: PlaybackStateEvent;
+  seekDrag: number | null;
+}) {
+  const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
+  const maxDur = ui.durationSec > 0 ? ui.durationSec : 1;
+  const displayPos = seekDrag !== null ? seekDrag : ui.positionSec;
+  const pct = Math.min(100, Math.max(0, (displayPos / maxDur) * 100));
+  return (
+    <div className="pointer-events-none absolute top-0 right-0 left-0 h-[2px] bg-[#191E28]">
+      <div
+        className="h-full bg-[#269FD6] transition-[width] duration-150"
+        style={{ width: `${pct}%` }}
+      />
+    </div>
+  );
+});
+
+const PlayerScrubber = memo(function PlayerScrubber({
+  playback,
+  seekDrag,
+  onSeekChange,
+  onCommitSeek,
+}: {
+  playback: PlaybackStateEvent;
+  seekDrag: number | null;
+  onSeekChange: (val: number) => void;
+  onCommitSeek: () => void;
+}) {
+  const telemetry = usePlaybackTelemetry();
+  const ui = deriveTransportUiState(playback, telemetry);
+  const maxDur = ui.durationSec > 0 ? ui.durationSec : 1;
+  const displayPos = seekDrag !== null ? seekDrag : ui.positionSec;
+
+  return (
+    <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[#626B79]">
+      <span className="w-9 text-right">{formatTime(displayPos)}</span>
+      <input
+        type="range"
+        min={0}
+        max={maxDur}
+        step={0.1}
+        value={Math.min(displayPos, maxDur)}
+        onChange={(e) => onSeekChange(Number(e.target.value))}
+        onPointerUp={onCommitSeek}
+        onMouseUp={onCommitSeek}
+        onTouchEnd={onCommitSeek}
+        onKeyUp={onCommitSeek}
+        onBlur={onCommitSeek}
+        aria-label="Seek position"
+        className="sv-slider h-1 flex-1"
+      />
+      <span className="w-9">{formatTime(ui.durationSec)}</span>
+    </div>
+  );
+});
 
 interface PlayerBarProps {
   playback: PlaybackStateEvent;
@@ -74,24 +149,27 @@ export const PlayerBar = memo(function PlayerBar({
   onToggleQueue,
   onOpenExternalDisplay,
 }: PlayerBarProps) {
-  const telemetry = usePlaybackTelemetry();
   const dl = useDownloadEntry(playback.track?.id);
-  const ui = deriveTransportUiState(playback, telemetry);
+  const ui = deriveTransportUiState(playback, EMPTY_TELEMETRY);
   const repeatMode = playback.repeatMode ?? "off";
   const shuffleOn = Boolean(playback.shuffleEnabled);
   const autoplayOn = playback.autoplaySimilarSongs ?? true;
   const nextRepeat: RepeatMode =
     repeatMode === "off" ? "all" : repeatMode === "all" ? "one" : "off";
   const { track, volume } = playback;
-  const maxDur = ui.durationSec > 0 ? ui.durationSec : 1;
 
-  // Local seek drag state so scrubbing is instant and commits on release.
+  // Local seek drag state so scrubbing updates both progress bars without 12.5 Hz telemetry re-renders.
   const [seekDrag, setSeekDrag] = useState<number | null>(null);
   const seekDragRef = useRef<number | null>(null);
   useEffect(() => {
     setSeekDrag(null);
     seekDragRef.current = null;
   }, [track?.id]);
+
+  const handleSeekChange = useCallback((val: number) => {
+    seekDragRef.current = val;
+    setSeekDrag(val);
+  }, []);
 
   const commitSeek = useCallback(() => {
     const val = seekDragRef.current;
@@ -100,9 +178,6 @@ export const PlayerBar = memo(function PlayerBar({
     setSeekDrag(null);
     onSeek(val);
   }, [onSeek]);
-
-  const displayPos = seekDrag !== null ? seekDrag : ui.positionSec;
-  const pct = Math.min(100, Math.max(0, (displayPos / maxDur) * 100));
 
   // Local volume drag state throttled to ~40 ms with trailing flush.
   const [volDrag, setVolDrag] = useState<number | null>(null);
@@ -177,12 +252,7 @@ export const PlayerBar = memo(function PlayerBar({
   return (
     <footer className="relative flex h-20 shrink-0 items-center justify-between gap-4 border-t border-[#272D38] bg-[#0C0E13] px-5">
       {/* Subtle hairline top progress indicator */}
-      <div className="pointer-events-none absolute top-0 right-0 left-0 h-[2px] bg-[#191E28]">
-        <div
-          className="h-full bg-[#269FD6] transition-[width] duration-150"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
+      <PlayerTopProgressBar playback={playback} seekDrag={seekDrag} />
 
       {/* Track metadata */}
       <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -371,29 +441,12 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
         </div>
 
-        <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[#626B79]">
-          <span className="w-9 text-right">{formatTime(displayPos)}</span>
-          <input
-            type="range"
-            min={0}
-            max={maxDur}
-            step={0.1}
-            value={Math.min(displayPos, maxDur)}
-            onChange={(e) => {
-              const val = Number(e.target.value);
-              seekDragRef.current = val;
-              setSeekDrag(val);
-            }}
-            onPointerUp={commitSeek}
-            onMouseUp={commitSeek}
-            onTouchEnd={commitSeek}
-            onKeyUp={commitSeek}
-            onBlur={commitSeek}
-            aria-label="Seek position"
-            className="sv-slider h-1 flex-1"
-          />
-          <span className="w-9">{formatTime(ui.durationSec)}</span>
-        </div>
+        <PlayerScrubber
+          playback={playback}
+          seekDrag={seekDrag}
+          onSeekChange={handleSeekChange}
+          onCommitSeek={commitSeek}
+        />
       </div>
 
       {/* Output & utility controls */}

@@ -23,6 +23,7 @@ pub enum DecoderCmd {
         path: PathBuf,
         progressive: Option<Arc<ProgressiveBuffer>>,
         cancel: Option<CancelToken>,
+        worker: Option<crate::perf::PlaybackWorker>,
         start_sec: f64,
         epoch: u64,
     },
@@ -43,27 +44,36 @@ pub fn spawn_deck_decoder(
     mut prod: HeapProd<f32>,
     atomics: Arc<SharedAtomics>,
     target_sample_rate: u32,
-) -> Sender<DecoderCmd> {
+) -> (Sender<DecoderCmd>, Option<std::thread::JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel::<DecoderCmd>();
-    let _ = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(format!("sanjevibe-decoder-{deck_index}"))
         .spawn(move || {
             decoder_loop(deck_index, &mut prod, &atomics, target_sample_rate, rx);
-        });
-    tx
+        })
+        .ok();
+    (tx, handle)
 }
 
 struct ActiveStream {
+    path: PathBuf,
+    progressive: Option<Arc<ProgressiveBuffer>>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
     src_rate: f64,
+    seekable: bool,
     sample_buf: Option<SampleBuffer<f32>>,
+    _worker: Option<crate::perf::PlaybackWorker>,
 }
 
 /// Pre-allocated WSOLA / linear resampler state (reused across tracks, zero hot-loop allocs).
 struct ResamplerAndTimeStretch {
     out_rate: f64,
+    resample_phase: f64,
+    resample_last_l: f32,
+    resample_last_r: f32,
+    resample_has_prev: bool,
     src_frames_l: Vec<f32>,
     src_frames_r: Vec<f32>,
     resampled_l: Vec<f32>,
@@ -86,6 +96,10 @@ impl ResamplerAndTimeStretch {
     fn new(out_rate: f64) -> Self {
         Self {
             out_rate,
+            resample_phase: 0.0,
+            resample_last_l: 0.0,
+            resample_last_r: 0.0,
+            resample_has_prev: false,
             src_frames_l: Vec::with_capacity(8192),
             src_frames_r: Vec::with_capacity(8192),
             resampled_l: Vec::with_capacity(16384),
@@ -100,7 +114,17 @@ impl ResamplerAndTimeStretch {
         }
     }
 
+    fn set_out_rate(&mut self, out_rate: f64) {
+        if out_rate.is_finite() && out_rate >= 8000.0 {
+            self.out_rate = out_rate;
+        }
+    }
+
     fn reset(&mut self) {
+        self.resample_phase = 0.0;
+        self.resample_last_l = 0.0;
+        self.resample_last_r = 0.0;
+        self.resample_has_prev = false;
         self.wsola_in_len = 0;
         self.wsola_in_pos = 0.0;
         self.wsola_prev_l.fill(0.0);
@@ -118,6 +142,11 @@ impl ResamplerAndTimeStretch {
 
         self.src_frames_l.clear();
         self.src_frames_r.clear();
+        let same_rate = (src_rate - self.out_rate).abs() < 1.0;
+        if !same_rate && self.resample_has_prev {
+            self.src_frames_l.push(self.resample_last_l);
+            self.src_frames_r.push(self.resample_last_r);
+        }
         for f in 0..frames {
             let l = interleaved[f * channels];
             let r = if channels > 1 {
@@ -131,24 +160,41 @@ impl ResamplerAndTimeStretch {
 
         self.resampled_l.clear();
         self.resampled_r.clear();
-        if (src_rate - self.out_rate).abs() < 1.0 {
+        if same_rate {
+            self.resample_phase = 0.0;
+            self.resample_has_prev = false;
             self.resampled_l.extend_from_slice(&self.src_frames_l);
             self.resampled_r.extend_from_slice(&self.src_frames_r);
         } else {
+            let total = self.src_frames_l.len();
+            let last_idx = total - 1;
             let step = src_rate / self.out_rate;
-            let out_len = ((frames as f64) / step).ceil() as usize;
-            for i in 0..out_len {
-                let pos = i as f64 * step;
-                let idx = (pos as usize).min(frames - 1);
-                let next = (idx + 1).min(frames - 1);
-                let frac = (pos - idx as f64) as f32;
-                let l = self.src_frames_l[idx]
-                    + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
-                let r = self.src_frames_r[idx]
-                    + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
-                self.resampled_l.push(l);
-                self.resampled_r.push(r);
+            if last_idx == 0 {
+                // Single-frame packet before any carry: emit once if phase < 1.0, preserve last.
+                if self.resample_phase < 1.0 {
+                    self.resampled_l.push(self.src_frames_l[0]);
+                    self.resampled_r.push(self.src_frames_r[0]);
+                    self.resample_phase += step;
+                }
+            } else {
+                let mut pos = self.resample_phase;
+                while pos < last_idx as f64 {
+                    let idx = pos as usize;
+                    let next = idx + 1;
+                    let frac = (pos - idx as f64) as f32;
+                    let l = self.src_frames_l[idx]
+                        + (self.src_frames_l[next] - self.src_frames_l[idx]) * frac;
+                    let r = self.src_frames_r[idx]
+                        + (self.src_frames_r[next] - self.src_frames_r[idx]) * frac;
+                    self.resampled_l.push(l);
+                    self.resampled_r.push(r);
+                    pos += step;
+                }
+                self.resample_phase = pos - last_idx as f64;
             }
+            self.resample_last_l = self.src_frames_l[last_idx];
+            self.resample_last_r = self.src_frames_r[last_idx];
+            self.resample_has_prev = true;
         }
 
         self.out_interleaved.clear();
@@ -237,6 +283,9 @@ fn decoder_loop(
 ) {
     let mut active: Option<ActiveStream> = None;
     let mut active_cancel: Option<CancelToken> = None;
+    // A seek may supersede Load during open, or arrive after decoder EOF
+    // while the device is still draining buffered audio.
+    let mut source = None;
     let mut pending_cmd: Option<DecoderCmd> = None;
     let mut processor = ResamplerAndTimeStretch::new(target_sample_rate as f64);
     let mut current_epoch: u64 = 0;
@@ -261,26 +310,37 @@ fn decoder_loop(
                     current_epoch = epoch;
                     active = None;
                     active_cancel = None;
+                    source = None;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
                     atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_decoder_open_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_sample_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_callback_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_failure_code[deck_idx].store(0, Ordering::Release);
                     continue;
                 }
                 DecoderCmd::Load {
                     path,
                     progressive,
                     cancel,
+                    worker,
                     start_sec,
                     epoch,
                 } => {
                     current_epoch = epoch;
+                    source = Some((path.clone(), progressive.clone(), cancel.clone()));
                     active_cancel = cancel.clone();
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
                     atomics.deck_finished[deck_idx].store(false, Ordering::Release);
                     atomics.deck_open_failed[deck_idx].store(false, Ordering::Release);
                     atomics.deck_has_first_frame[deck_idx].store(false, Ordering::Release);
+                    atomics.deck_decoder_open_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_sample_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_first_callback_ns[deck_idx].store(0, Ordering::Release);
+                    atomics.deck_failure_code[deck_idx].store(0, Ordering::Release);
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if cancel.as_ref().is_some_and(|c| c.is_cancelled())
                         || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch
@@ -289,7 +349,8 @@ fn decoder_loop(
                         continue;
                     }
                     match open_stream(&path, progressive, start_sec) {
-                        Ok(stream) => {
+                        Ok(mut stream) => {
+                            stream._worker = worker;
                             if cancel.as_ref().is_some_and(|c| c.is_cancelled())
                                 || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire)
                                     != epoch
@@ -297,6 +358,8 @@ fn decoder_loop(
                                 active = None;
                                 continue;
                             }
+                            atomics.deck_decoder_open_ns[deck_idx]
+                                .store(crate::perf::monotonic_now_ns(), Ordering::Release);
                             active = Some(stream);
                         }
                         Err(err) => {
@@ -312,6 +375,7 @@ fn decoder_loop(
                                 path.display()
                             );
                             active = None;
+                            atomics.deck_failure_code[deck_idx].store(1, Ordering::Release);
                             atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                             atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                             atomics.deck_finished[deck_idx].store(true, Ordering::Release);
@@ -320,6 +384,23 @@ fn decoder_loop(
                     continue;
                 }
                 DecoderCmd::Seek { start_sec, epoch } => {
+                    if atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != epoch {
+                        continue;
+                    }
+                    if active.is_none() {
+                        if let Some((path, progressive, cancel)) = source.clone() {
+                            let worker = cancel.as_ref().and_then(CancelToken::register_worker);
+                            pending_cmd = Some(DecoderCmd::Load {
+                                path,
+                                progressive,
+                                cancel,
+                                worker,
+                                start_sec,
+                                epoch,
+                            });
+                        }
+                        continue;
+                    }
                     current_epoch = epoch;
                     processor.reset();
                     atomics.deck_eof_reached[deck_idx].store(false, Ordering::Release);
@@ -329,6 +410,24 @@ fn decoder_loop(
                     wait_for_flush_ack(atomics, deck_idx, epoch);
                     if let Some(ref mut stream) = active {
                         let secs = start_sec.max(0.0);
+                        // Reopen seekably if this stream started in fast non-seekable progressive mode
+                        // so Symphonia's `isomp4` can seek accurately without stalling initial startup.
+                        if !stream.seekable {
+                            let path = stream.path.clone();
+                            let prog = stream.progressive.clone();
+                            match open_stream_with_seekable(&path, prog, secs, true) {
+                                Ok(mut reopened) => {
+                                    reopened._worker = stream._worker.take();
+                                    *stream = reopened;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Deck {deck_idx} seekable reopen to {secs:.2}s failed: {err}"
+                                    );
+                                }
+                            }
+                        }
                         let whole = secs.trunc() as u64;
                         let frac = secs.fract();
                         if let Err(err) = stream.format.seek(
@@ -393,6 +492,8 @@ fn decoder_loop(
                         let rate = f32::from_bits(
                             atomics.deck_tempo_rate_bits[deck_idx].load(Ordering::Relaxed),
                         ) as f64;
+                        let live_out_rate = atomics.sample_rate_hz.load(Ordering::Relaxed) as f64;
+                        processor.set_out_rate(live_out_rate);
                         processor.process(buf.samples(), channels, stream.src_rate, rate);
 
                         // Push into SPSC ring buffer in chunks, aborting promptly if epoch bumped
@@ -407,6 +508,17 @@ fn decoder_loop(
                             }
                             let pushed = prod.push_slice(&slice[offset..]);
                             if pushed > 0 {
+                                if atomics.deck_first_sample_ns[deck_idx].load(Ordering::Relaxed)
+                                    == 0
+                                {
+                                    let _ = atomics.deck_first_sample_ns[deck_idx]
+                                        .compare_exchange(
+                                            0,
+                                            crate::perf::monotonic_now_ns(),
+                                            Ordering::Release,
+                                            Ordering::Relaxed,
+                                        );
+                                }
                                 atomics.deck_has_first_frame[deck_idx]
                                     .store(true, Ordering::Release);
                             }
@@ -430,6 +542,7 @@ fn decoder_loop(
                             continue;
                         }
                         tracing::warn!("Deck {deck_idx} fatal decode error: {e}");
+                        atomics.deck_failure_code[deck_idx].store(2, Ordering::Release);
                         atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                         atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                         atomics.deck_finished[deck_idx].store(true, Ordering::Release);
@@ -443,6 +556,13 @@ fn decoder_loop(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if active_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                    || atomics.deck_flush_epoch[deck_idx].load(Ordering::Acquire) != current_epoch
+                {
+                    active = None;
+                    active_cancel = None;
+                    continue;
+                }
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 active = None;
             }
@@ -455,6 +575,7 @@ fn decoder_loop(
                     continue;
                 }
                 tracing::warn!("Deck {deck_idx} stream packet error: {e}");
+                atomics.deck_failure_code[deck_idx].store(3, Ordering::Release);
                 atomics.deck_open_failed[deck_idx].store(true, Ordering::Release);
                 atomics.deck_eof_reached[deck_idx].store(true, Ordering::Release);
                 atomics.deck_finished[deck_idx].store(true, Ordering::Release);
@@ -485,10 +606,27 @@ fn open_stream(
     progressive: Option<Arc<ProgressiveBuffer>>,
     start_sec: f64,
 ) -> std::result::Result<ActiveStream, String> {
-    let mss = if let Some(pb) = progressive {
-        let reader = pb.open_reader().map_err(|e| e.to_string())?;
+    open_stream_with_seekable(path, progressive, start_sec, start_sec > 0.01)
+}
+
+fn open_stream_with_seekable(
+    path: &PathBuf,
+    progressive: Option<Arc<ProgressiveBuffer>>,
+    start_sec: f64,
+    force_seekable: bool,
+) -> std::result::Result<ActiveStream, String> {
+    let seekable;
+    let mss = if let Some(ref pb) = progressive {
+        let reader = if force_seekable || pb.is_complete() {
+            seekable = true;
+            pb.open_seekable_reader().map_err(|e| e.to_string())?
+        } else {
+            seekable = false;
+            pb.open_reader().map_err(|e| e.to_string())?
+        };
         MediaSourceStream::new(Box::new(reader), Default::default())
     } else {
+        seekable = true;
         let file = File::open(path).map_err(|e| e.to_string())?;
         MediaSourceStream::new(Box::new(file), Default::default())
     };
@@ -530,10 +668,106 @@ fn open_stream(
     }
 
     Ok(ActiveStream {
+        path: path.clone(),
+        progressive,
         format,
         decoder,
         track_id,
         src_rate,
+        seekable,
         sample_buf: None,
+        _worker: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::traits::Split;
+
+    #[test]
+    fn seek_superseding_load_reopens_source_and_produces_pcm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("seek.wav");
+        // Mono PCM16, 44100 Hz, one second of silence.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(88236u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend(88200u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(88200u32.to_le_bytes());
+        wav.resize(88244, 0);
+        std::fs::write(&path, wav).unwrap();
+
+        let state = SharedAtomics::new(44100);
+        state.deck_flush_epoch[0].store(2, Ordering::Release);
+        let (prod, cons) = ringbuf::HeapRb::<f32>::new(65536).split();
+        let (tx, _handle) = spawn_deck_decoder(0, prod, state.clone(), 44100);
+        tx.send(DecoderCmd::Load {
+            path,
+            progressive: None,
+            cancel: None,
+            worker: None,
+            start_sec: 0.0,
+            epoch: 1,
+        })
+        .unwrap();
+        tx.send(DecoderCmd::Seek {
+            start_sec: 0.5,
+            epoch: 2,
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cons.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(DecoderCmd::Shutdown).unwrap();
+        assert!(!cons.is_empty(), "seek left the decoder idle");
+        assert!(!state.deck_open_failed[0].load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resampler_preserves_continuous_phase_across_packet_boundaries() {
+        // 44.1 kHz -> 48 kHz sine wave split into small 137-frame chunks must match
+        // a single contiguous resample (zero packet-boundary phase reset or click).
+        let total_frames = 2048usize;
+        let mut full = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin() * 0.6;
+            full.push(v);
+            full.push(-v);
+        }
+
+        let mut single = ResamplerAndTimeStretch::new(48_000.0);
+        single.process(&full, 2, 44_100.0, 1.0);
+        let single_out = single.out_interleaved.clone();
+
+        let mut chunked = ResamplerAndTimeStretch::new(48_000.0);
+        let mut chunked_out = Vec::new();
+        for chunk in full.chunks(137 * 2) {
+            chunked.process(chunk, 2, 44_100.0, 1.0);
+            chunked_out.extend_from_slice(&chunked.out_interleaved);
+        }
+
+        let cmp_len = single_out.len().min(chunked_out.len());
+        assert!(
+            cmp_len > 4000,
+            "unexpected short resampled output: {cmp_len}"
+        );
+        let max_err = single_out[..cmp_len]
+            .iter()
+            .zip(chunked_out[..cmp_len].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "chunked resampling diverged from contiguous resampling: max_err={max_err}"
+        );
+    }
 }

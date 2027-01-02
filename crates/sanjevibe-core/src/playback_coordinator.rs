@@ -134,6 +134,7 @@ impl PlaybackCoordinator {
             (gen, handles, prev)
         };
 
+        let cancel_t0 = std::time::Instant::now();
         prev_token.cancel();
         let mut cancelled_tasks = 0u64;
         for handle in cancelled_handles.into_iter().flatten() {
@@ -144,6 +145,13 @@ impl PlaybackCoordinator {
             self.metrics
                 .cancelled_requests
                 .fetch_add(cancelled_tasks, Ordering::Relaxed);
+        }
+        if gen > 1 {
+            let dispatched_ms = cancel_t0.elapsed().as_secs_f64() * 1000.0;
+            let prev_gen = gen.saturating_sub(1);
+            self.metrics
+                .record_cancel_dispatched(prev_gen, dispatched_ms);
+            prev_token.finish_dispatch(prev_gen, cancel_t0, &self.metrics);
         }
 
         self.tick_notify.notify_one();
