@@ -8,7 +8,7 @@ description = "Pure Rust shared audio, DSP, InnerTube, cache, lyrics, and analys
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-cpal = "0.15"
+cpal = "0.18"
 opus-decoder = "0.1.1"
 realfft = "3.4"
 regex = "1.11"
